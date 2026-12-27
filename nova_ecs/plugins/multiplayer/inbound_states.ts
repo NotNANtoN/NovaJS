@@ -189,6 +189,7 @@ export function applyInboundEntityStates(ctx: InboundMessageContext, message: Me
                         comms.uuid,
                         isAdmin,
                         existingEntry !== undefined,
+                        world,
                     );
                     const decodedOwner = decodedEntity.components
                         .get(MultiplayerData)?.owner ?? '';

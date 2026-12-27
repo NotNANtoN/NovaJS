@@ -389,6 +389,7 @@ export class PlayerStore implements PlayerStorePort {
             persistedState.shipId = previous.combatResources.shipId;
             if (isArenaMode(previous)) {
                 persistedState.credits = previous.credits;
+                persistedState.kills = previous.kills;
                 persistedState.holds = previous.holds.map(hold => ({ ...hold }));
                 persistedState.cargoCapacity = previous.cargoCapacity;
                 persistedState.gameDate = previous.gameDate;
@@ -501,6 +502,7 @@ export class PlayerStore implements PlayerStorePort {
         cargoCapacity?: number,
         gameDate?: number,
         installedOutfits?: Record<string, number>,
+        kills?: number,
     ): number {
         this.assertWritable(token);
         if (!CombatResourcesCodec.is(balance)) throw new Error('Invalid combat balances');
@@ -546,6 +548,9 @@ export class PlayerStore implements PlayerStorePort {
         }
         if (installedOutfits !== undefined) {
             player.installedOutfits = cloneInstalledOutfitsRecord(installedOutfits);
+        }
+        if (kills !== undefined && Number.isFinite(kills) && kills >= 0) {
+            player.kills = Math.floor(kills);
         }
         if (planetHangar !== undefined) {
             const cleanHangar = clonePlanetHangar(planetHangar);
@@ -685,6 +690,7 @@ export class PlayerStore implements PlayerStorePort {
             if (isArenaMode(player) || isArenaMode(restored)) {
                 restored.holds = player.holds.map(hold => ({ ...hold }));
                 restored.gameDate = player.gameDate;
+                restored.kills = player.kills;
                 if (player.installedOutfits !== undefined) {
                     restored.installedOutfits = cloneInstalledOutfitsRecord(player.installedOutfits);
                 } else {

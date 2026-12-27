@@ -833,6 +833,10 @@ export class DeltaMaker {
             remote: unknown,
         ) => unknown,
         hasMergePolicy?: (component: UnknownComponent) => boolean,
+        sanitizeComponent?: (
+            component: UnknownComponent,
+            remote: unknown,
+        ) => unknown,
     ): Set<UnknownComponent> {
         const missingComponents = new Set<UnknownComponent>();
         const tracking = this.trackedEntities.get(entity);
@@ -897,6 +901,25 @@ export class DeltaMaker {
                             deltaComponent.components.set(component, merged);
                             deltaComponent.snapshots.set(component, remoteBaseline);
                             if (this.isBaselineDirty(deltaFuncs, remoteBaseline, merged)) {
+                                anyTouchedStillDirty = true;
+                            }
+                        }
+                        continue;
+                    }
+                }
+
+                if (!hadLocal && sanitizeComponent) {
+                    const sanitized = sanitizeComponent(component, remote);
+                    if (sanitized !== undefined) {
+                        entity.components.set(component, sanitized);
+                        if (wasTracked && deltaComponent && deltaFuncs) {
+                            if (!deltaComponent.components.has(component)) {
+                                structuralChange = true;
+                            }
+                            const remoteBaseline = this.makeBaseline(deltaFuncs, remote);
+                            deltaComponent.components.set(component, sanitized);
+                            deltaComponent.snapshots.set(component, remoteBaseline);
+                            if (this.isBaselineDirty(deltaFuncs, remoteBaseline, sanitized)) {
                                 anyTouchedStillDirty = true;
                             }
                         }

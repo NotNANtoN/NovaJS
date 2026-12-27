@@ -65,7 +65,7 @@ function resolvePeerPilotName(
 ): string | undefined {
     for (const { entity, data } of entityMap.values()) {
         if (data.owner !== source) continue;
-        const playerStateComp = findEntityComponentByName(entity, 'PlayerState');
+        const playerStateComp = findEntityComponentByName(entity, 'PlayerStateComponent');
         if (!playerStateComp) continue;
         const value = entity.components.get(playerStateComp) as { pilotName?: unknown } | undefined;
         if (typeof value?.pilotName === 'string') {

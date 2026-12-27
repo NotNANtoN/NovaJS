@@ -2048,9 +2048,8 @@ export function stepRlMinerControl(params: {
         const pickupRadius = computeShipPickupRadius(botEntity);
         const magnetRadius = Math.max(
             pickupRadius + 20,
-            tractorCount > 0
-                ? tractorStats.radius
-                : CONQUEST_BASE_MAGNET_RADIUS + botState.tier * 12,
+            tractorStats.radius,
+            CONQUEST_BASE_MAGNET_RADIUS + botState.tier * 12,
         );
 
         // Primary weapon ready

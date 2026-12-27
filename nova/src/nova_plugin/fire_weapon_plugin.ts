@@ -13,7 +13,12 @@ import { EntityMap } from 'nova_ecs/entity_map';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
-import { MovementPhysicsComponent, MovementState, MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
+import {
+    MovementPhysicsComponent,
+    MovementState,
+    MovementStateComponent,
+    MovementType,
+} from 'nova_ecs/plugins/movement_plugin';
 import { replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
 import { AdvanceNetworkPlaybackSystem, MovementPlayback, MovementPlaybackComponent, PeerClock } from 'nova_ecs/plugins/network_timing';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
@@ -504,10 +509,15 @@ export abstract class WeaponEntry {
         if (dx * dx + dy * dy > maxDistance * maxDistance) return undefined;
 
         const physics = shooterEntity.components.get(MovementPhysicsComponent);
-        const maxAccel = Math.max(300, physics?.acceleration ?? 600);
-        const maxSpeed = Math.max(400, physics?.maxVelocity ?? 600);
-        const maxVelDelta = Math.max(250, maxAccel * 0.6 + maxSpeed * 0.5);
-        const maxAllowedSpeed = Math.max(movement.velocity.length + 200, maxSpeed * 2.0);
+        // Browser player ships scale acceleration and turn rate by 1.25x (PLAYER_PHYSICS_MULTIPLIER).
+        const playerPhysicsMult = shooterEntity.components.has(PlayerStateComponent) ? 1.25 : 1.0;
+        const maxAccel = Math.max(300, (physics?.acceleration ?? 600) * playerPhysicsMult);
+        const maxSpeed = Math.max(400, (physics?.maxVelocity ?? 600) * playerPhysicsMult);
+        const isInertialess = physics?.movementType === MovementType.INERTIALESS;
+        const maxVelDelta = isInertialess
+            ? Math.max(450, maxSpeed * 2.2 + 300)
+            : Math.max(350, maxAccel * 0.8 + maxSpeed * 0.75 + 250);
+        const maxAllowedSpeed = Math.max(movement.velocity.length + 350, maxSpeed * 2.2 + 250);
         if (
             shot.sourceVelocity.length > maxAllowedSpeed
             || shot.sourceVelocity.subtract(movement.velocity).length > maxVelDelta
@@ -516,12 +526,17 @@ export abstract class WeaponEntry {
         }
 
         const effectiveLatencySec = Math.min(0.4, Math.max(0.12, Math.abs(age) / 1000 + 0.12));
-        const turnMargin = Math.min(Math.PI / 3, Math.max(1.5, physics?.turnRate ?? 6) * effectiveLatencySec);
+        const maxTurnRate = Math.max(2, (physics?.turnRate ?? 6) * playerPhysicsMult);
+        const turnMargin = Math.min(Math.PI * 0.65, maxTurnRate * effectiveLatencySec);
+        const leadSlack = Math.min(
+            Math.PI / 3,
+            Math.asin(Math.min(0.95, 650 / Math.max(220, this.data.shotSpeed || 600))),
+        );
         const angleDiffFromNose = Math.abs(shot.rotation.subtract(movement.rotation).angle);
         switch (this.data.guidance) {
             case 'turret':
             case 'beamTurret': {
-                const blindAllowance = Math.min(Math.PI / 4, turnMargin);
+                const blindAllowance = Math.min(Math.PI / 3, turnMargin);
                 if (
                     isAngleInTurretBlindSpot(movement.rotation, shot.rotation, this.data.turretBlindSpots)
                     && isAngleInTurretBlindSpot(movement.rotation.add(blindAllowance), shot.rotation, this.data.turretBlindSpots)
@@ -532,14 +547,14 @@ export abstract class WeaponEntry {
                 break;
             }
             case 'frontQuadrant':
-                if (angleDiffFromNose > Math.PI / 4 + turnMargin + accuracyRad + 0.1) return undefined;
+                if (angleDiffFromNose > Math.PI / 4 + leadSlack + turnMargin + accuracyRad + 0.1) return undefined;
                 break;
             case 'sidesQuadrant':
-                if (angleDiffFromNose > (3 * Math.PI) / 4 + turnMargin + accuracyRad + 0.1) return undefined;
+                if (angleDiffFromNose > (3 * Math.PI) / 4 + leadSlack + turnMargin + accuracyRad + 0.1) return undefined;
                 break;
             case 'rearQuadrant': {
                 const angleDiffFromRear = Math.abs(shot.rotation.subtract(movement.rotation.add(Math.PI)).angle);
-                if (angleDiffFromRear > Math.PI / 4 + turnMargin + accuracyRad + 0.1) return undefined;
+                if (angleDiffFromRear > Math.PI / 4 + leadSlack + turnMargin + accuracyRad + 0.1) return undefined;
                 break;
             }
             case 'unguided':
@@ -548,7 +563,7 @@ export abstract class WeaponEntry {
             case 'freefallBomb':
             case 'beam':
             case 'bay':
-                if (angleDiffFromNose > Math.min(Math.PI / 2, turnMargin + accuracyRad + 0.25)) return undefined;
+                if (angleDiffFromNose > Math.min(Math.PI * 0.72, turnMargin + accuracyRad + 0.3)) return undefined;
                 break;
             default:
                 return undefined;

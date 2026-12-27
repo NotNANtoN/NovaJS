@@ -199,13 +199,26 @@ export const CloakEnergyDrainSystem = new System({
         GetEntity,
         Optional(PlatformResource),
         Optional(CombatAuthorityComponent),
+        Optional(CloakDeviceComponent),
+        Optional(OutfitsStateComponent),
     ] as const,
-    step(cloakState, playerState, time, emit, entity, platform, authority) {
+    step(cloakState, playerState, time, emit, entity, platform, authority, device, outfits) {
         // Fuel/energy authority lives on the server ('node'); never drain fuel on browser clients.
         if (platform !== undefined && platform !== 'node') {
             return;
         }
-        if (!cloakState.cloaked || !playerState) {
+        if (!cloakState.cloaked) {
+            return;
+        }
+        // Defense-in-depth: collapse cloak if ship has OutfitsStateComponent without a valid cloaking device.
+        if (outfits && !device?.canCloak) {
+            cloakState.cloaked = false;
+            cloakState.transitionStartedAt = time.time;
+            cloakState.alpha = 1;
+            entity.components.set(CloakStateComponent, cloakState);
+            return;
+        }
+        if (!playerState) {
             return;
         }
         const activeAuthority = authority && !authority.retired ? authority : undefined;

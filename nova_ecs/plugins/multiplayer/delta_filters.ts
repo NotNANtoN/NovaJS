@@ -270,8 +270,11 @@ export function sanitizeInboundEntity(
     localUuid: string,
     localIsAdmin: boolean,
     hasExistingEntity: boolean,
+    world?: World,
 ): Entity {
     const owner = entity.components.get(MultiplayerData)?.owner ?? '';
+    const context = mergeContext(
+        source, peerIsAdmin, localUuid, localIsAdmin, owner, entity, world);
     for (const component of [...entity.components.keys()]) {
         if (!canApplyInbound(
             component.name, source, peerIsAdmin, localUuid, owner)) {
@@ -282,12 +285,21 @@ export function sanitizeInboundEntity(
             if (policyFor(component.name).authority !== 'owning-client'
                 && !(!hasExistingEntity && policyFor(component.name).acceptInitialOwnerState === true)) {
                 entity.components.delete(component);
+                continue;
             }
         } else if (!hasExistingEntity
-            && isOwnerToServer(mergeContext(
-                source, peerIsAdmin, localUuid, localIsAdmin, owner))
+            && isOwnerToServer(context)
             && policyFor(component.name).acceptInitialOwnerState === false) {
             entity.components.delete(component);
+            continue;
+        }
+        const policy = policyFor(component.name);
+        if (policy.sanitizeInbound && entity.components.has(component)) {
+            const current = entity.components.get(component);
+            const sanitized = policy.sanitizeInbound(current, context);
+            if (!Object.is(current, sanitized)) {
+                entity.components.set(component, sanitized);
+            }
         }
     }
     return entity;
@@ -315,7 +327,9 @@ export function mergeInboundState(
             const localData = localEntity.components.get(component);
             const merged = localData !== undefined && policy.merge
                 ? policy.merge(localData, data, context)
-                : data;
+                : (localData === undefined && policy.sanitizeInbound
+                    ? policy.sanitizeInbound(data, context)
+                    : data);
             if (localData !== undefined && Object.is(localData, merged)) {
                 continue;
             }

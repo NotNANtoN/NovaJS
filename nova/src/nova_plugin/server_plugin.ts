@@ -326,6 +326,56 @@ export function captureAndFlushDisconnectedPeer(
     roomPeerTokens?.delete(removedPeer);
 }
 
+export async function flushOnlinePilotsForShutdown(
+    rootWorld: World | undefined,
+    playerStore: PlayerStorePort,
+): Promise<void> {
+    if (!rootWorld) {
+        return;
+    }
+    const savePromises: Array<Promise<unknown>> = [];
+    for (const roomEntity of rootWorld.entities.values()) {
+        const room = roomEntity.components.get(SystemComponent);
+        if (!room) continue;
+        const snapshots = room.resources.get(PlayerStateSnapshots);
+        const systemId = room.resources.get(SystemIdResource);
+        for (const [uuid, entity] of room.entities) {
+            const owner = entity.components.get(MultiplayerData)?.owner;
+            const state = entity.components.get(PlayerStateComponent);
+            if (!owner || owner === 'server' || !state) continue;
+            const token = playerStore.getTokenForPeer(owner) ?? snapshots?.get(uuid)?.token;
+            if (!token) continue;
+            const authority = entity.components.get(CombatAuthorityComponent);
+            // Never overwrite persisted records with unvalidated pre-authority arrival state.
+            if (playerStore.saveCombatResources && (!authority || authority.retired)) {
+                continue;
+            }
+            authority?.capture(entity);
+            const persisted = toPersistentPlayerState(authority ? authority.state : state);
+            if (!persisted.currentSystem && systemId) {
+                persisted.currentSystem = systemId;
+            }
+            const record = snapshots?.get(uuid);
+            const expected = record?.token === token ? record.revision : authority?.storeRevision;
+            if (playerStore.saveFlightState) {
+                const flightRecord = flightRecordFor(token, authority, record);
+                savePromises.push(
+                    queueFlightSave(playerStore, flightRecord, persisted).catch(error => {
+                        log.warn(`Skipped live pilot flush during shutdown:`, error);
+                    }),
+                );
+            } else {
+                savePromises.push(
+                    saveConditionally(playerStore, token, persisted, expected).catch(error => {
+                        log.warn(`Skipped live pilot flush during shutdown:`, error);
+                    }),
+                );
+            }
+        }
+    }
+    await Promise.all(savePromises);
+}
+
 export const ManageClientsSystem = new System({
     name: 'ManageClients',
     events: [RemovedPeerEvent],

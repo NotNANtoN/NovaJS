@@ -1119,6 +1119,8 @@ function resolvePlayerRespawn(
                     } else {
                         authority.installedOutfits.delete(death.escapePodOutfitId);
                     }
+                    authority.state.installedOutfits = authority.installedOutfitsRecord();
+                    authority.commit();
                     if (currentOutfits) {
                         const nextOutfits = new Map(currentOutfits);
                         const nextCount = authority.installedOutfits.get(death.escapePodOutfitId) ?? 0;
@@ -1129,6 +1131,7 @@ function resolvePlayerRespawn(
                         }
                         entity.components.set(OutfitsStateComponent, nextOutfits);
                     }
+                    authority.project(entity);
                 } else if (currentOutfits) {
                     const nextOutfits = new Map(currentOutfits);
                     const podEntry = nextOutfits.get(death.escapePodOutfitId);

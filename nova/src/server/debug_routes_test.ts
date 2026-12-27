@@ -403,10 +403,12 @@ describe('/debug routes', () => {
         authority.clearLandingState();
 
         // Post-round mutation MUST still persist cleanly without hitting conflicted=true!
-        // Note: Arena gameDate is server-authoritative (incremented on 'open' from 0 -> 1),
-        // so flight saves persist kills & exploredSystems while preserving authoritative gameDate.
+        // Note: Arena gameDate & kills are server-authoritative (persisted via CombatAuthority.commit()),
+        // so flight saves persist exploredSystems while preserving authoritative kills & gameDate.
+        authority.state.kills = 3;
+        authority.commit();
         const liveState = entity.components.get(PlayerStateComponent)!;
-        liveState.kills = 3;
+        liveState.kills = 99;
         liveState.exploredSystems = ['nova:128', 'nova:129'];
         liveState.gameDate = 42;
         roomWorld.step();

@@ -531,9 +531,8 @@ function tractorScoopAndSelectBestOre(
     const pickupRadiusSq = pickupRadius * pickupRadius;
     const magnetRadius = Math.max(
         pickupRadius + 20,
-        tractorCount > 0
-            ? tractorStats.radius
-            : CONQUEST_BASE_MAGNET_RADIUS + botState.tier * 12,
+        tractorStats.radius,
+        CONQUEST_BASE_MAGNET_RADIUS + botState.tier * 12,
     );
     const magnetRadiusSq = magnetRadius * magnetRadius;
     const maxRadiusSq = scanRadius * scanRadius;

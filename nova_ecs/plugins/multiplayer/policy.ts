@@ -67,6 +67,14 @@ export interface ReplicationPolicy<T = unknown, Intent = unknown> {
         remote: T,
         context: ReplicationMergeContext,
     ) => T;
+    /**
+     * Optional inbound validator for freshly added components (when no local
+     * component exists yet on the receiving entity, so `merge` does not run).
+     */
+    readonly sanitizeInbound?: (
+        remote: T,
+        context: ReplicationMergeContext,
+    ) => T;
     readonly captureClientIntent?: (value: T) => Intent | undefined;
     readonly restoreClientIntent?: (value: T, intent: Intent) => void;
     readonly projectStateForPeer?: (

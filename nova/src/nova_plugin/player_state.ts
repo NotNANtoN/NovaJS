@@ -619,6 +619,7 @@ export interface PlayerStorePort {
         cargoCapacity?: number,
         gameDate?: number,
         installedOutfits?: Record<string, number>,
+        kills?: number,
     ): number | void;
         /** Rebase only over intervening combat writes, preserving their balances. */
         saveFlightState?(token: string, state: PersistentPlayerState, expectedRevision?: number): Promise<number | void>;

@@ -2011,7 +2011,7 @@ describe('Multiplayer Plugin', () => {
             c.peers.current.next(peerSet);
         }
 
-        const PlayerStateStub = new Component<{ pilotName: string }>('PlayerState');
+        const PlayerStateStub = new Component<{ pilotName: string }>('PlayerStateComponent');
         const server = new World('server-chat-sec');
         server.addPlugin(multiplayer(serverComm, msg => warnings.push(msg)));
         server.addComponent(PlayerStateStub);

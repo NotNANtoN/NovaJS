@@ -534,8 +534,25 @@ class GameDataServer {
                 const baseline = existing ?? await this.playerStore!.startingState();
                 // Before the first flight migration, only the existing disk
                 // record is a trusted legacy ammo seed, never an HTTP upload.
-                const protectedState = { ...state, fuel: baseline.fuel,
-                    shipId: baseline.shipId, combatResources: existing?.combatResources };
+                const protectedState = {
+                    ...state,
+                    fuel: baseline.fuel,
+                    shipId: baseline.shipId,
+                    ...(isArenaMode(baseline)
+                        ? {
+                            credits: baseline.credits,
+                            kills: baseline.kills,
+                            holds: baseline.holds,
+                            cargoCapacity: baseline.cargoCapacity,
+                            escorts: cloneEscorts(baseline.escorts),
+                            gameDate: baseline.gameDate,
+                            ...(baseline.installedOutfits !== undefined
+                                ? { installedOutfits: { ...baseline.installedOutfits } }
+                                : {}),
+                        }
+                        : {}),
+                    combatResources: existing?.combatResources,
+                };
                 const ship = req.body?.ship;
                 let decodedShip: EncodedEntity | undefined;
                 if (ship !== undefined) {

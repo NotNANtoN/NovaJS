@@ -947,6 +947,9 @@ export function getHangarDiscountHintForOutfit(
     const best = candidates[0]!;
     const have = getStockTonsForMaterial(stock, best.name);
     const savedCredits = Math.max(0, basePrice - Math.round(basePrice * (1 - best.discountPercent / 100)));
+    if (savedCredits < MIN_HANGAR_DISCOUNT_SAVINGS_CR) {
+        return undefined;
+    }
     return {
         active: false,
         material: best.name,

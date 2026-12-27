@@ -223,6 +223,12 @@ export function applyInboundEntityDeltas(ctx: InboundMessageContext, message: Me
                                     return undefined;
                                 },
                                 component => Boolean(policyFor(component.name).merge),
+                                (component, remote) => {
+                                    const policy = policyFor(component.name);
+                                    return policy.sanitizeInbound
+                                        ? policy.sanitizeInbound(remote, context)
+                                        : undefined;
+                                },
                             );
                             if (missingComponents.size > 0) {
                                 fullStateRequests.get(source).add(uuid);

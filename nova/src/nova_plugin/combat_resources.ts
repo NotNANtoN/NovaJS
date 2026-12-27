@@ -913,24 +913,51 @@ export class CombatAuthority {
         if (isArenaMode(this.state) && state.gameDate !== this.state.gameDate) {
             state.gameDate = this.state.gameDate;
         }
+        if (isArenaMode(this.state)) {
+            const authKills = Math.max(0, Math.floor(this.state.kills ?? 0));
+            if (state.kills !== authKills) {
+                state.kills = authKills;
+            }
+            const curInstalled = state.installedOutfits;
+            let installedDiffers = curInstalled === undefined
+                || Object.keys(curInstalled).length !== this.installedOutfits.size;
+            if (!installedDiffers && curInstalled) {
+                for (const [id, count] of this.installedOutfits) {
+                    if (curInstalled[id] !== count) {
+                        installedDiffers = true;
+                        break;
+                    }
+                }
+            }
+            if (installedDiffers) {
+                state.installedOutfits = this.installedOutfitsRecord();
+            }
+        }
         const outfits = entity.components.get(OutfitsStateComponent);
         if (outfits) {
             if (isArenaMode(this.state)) {
                 const expected = new Map<string, number>(this.authoritativeOutfitEntries());
-                let outfitsChanged = false;
+                let nonAmmoChanged = false;
                 for (const [id] of [...outfits.entries()]) {
                     if (!expected.has(id)) {
                         outfits.delete(id);
-                        outfitsChanged = true;
+                        if (!ammoIds.has(id)) {
+                            nonAmmoChanged = true;
+                        }
                     }
                 }
                 for (const [id, count] of expected) {
                     if (outfits.get(id)?.count !== count) {
                         outfits.set(id, { count });
-                        outfitsChanged = true;
+                        if (!ammoIds.has(id)) {
+                            nonAmmoChanged = true;
+                        }
                     }
                 }
-                if (outfitsChanged) {
+                // Only replace the OutfitsStateComponent map reference when non-ammo
+                // gear changed; ammo-only decrements mutate in place so firing missiles
+                // does not trigger reactive ship/weapon providers or full-component relays.
+                if (nonAmmoChanged) {
                     entity.components.set(OutfitsStateComponent, new Map(outfits));
                 }
             } else {
@@ -1536,6 +1563,7 @@ export class CombatLedger {
             cargoCapacityToSave,
             isArenaMode(authority.state) ? authority.state.gameDate : undefined,
             isArenaMode(authority.state) ? authority.installedOutfitsRecord() : undefined,
+            isArenaMode(authority.state) ? Math.max(0, Math.floor(authority.state.kills ?? 0)) : undefined,
         );
         if (typeof revision === 'number') authority.storeRevision = revision;
     }

@@ -7,17 +7,22 @@ import { Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
 import { Entity } from 'nova_ecs/entity';
 import { DeltaPlugin } from 'nova_ecs/plugins/delta_plugin';
+import { MockCommunicator } from 'nova_ecs/plugins/mock_communicator';
 import {
     MovementPhysicsComponent,
     MovementStateComponent,
     MovementType,
 } from 'nova_ecs/plugins/movement_plugin';
 import {
+    ChatMessageEvent,
+    Comms,
+    multiplayer,
     MultiplayerData,
     replicationPolicies,
 } from 'nova_ecs/plugins/multiplayer_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
-import { World } from 'nova_ecs/world';
+import { System } from 'nova_ecs/system';
+import { SingletonComponent, World } from 'nova_ecs/world';
 import { getDefaultOutfitData } from 'novadatainterface/OutfitData';
 import { getDefaultPlanetData } from 'novadatainterface/PlanetData';
 import { getDefaultShipData } from 'novadatainterface/ShipData';
@@ -57,6 +62,7 @@ import {
 import {
     CombatAuthorityComponent,
     CombatLedger,
+    consumeShot,
     mergeCombatOutfits,
     mergeCombatPlayerState,
 } from './combat_resources';
@@ -78,6 +84,7 @@ import {
 import { ControlStateEvent } from './control_state_event';
 import {
     AppliedDamageEvent,
+    DeathPlugin,
     DisabledComponent,
     PlayerDeathComponent,
 } from './death_plugin';
@@ -95,7 +102,8 @@ import { GameDataResource } from './game_data_resource';
 import { GovernmentRelationResource, GovernmentRelationStore } from './govt_relations';
 import { ArmorComponent } from './health_plugin';
 import { NpcAIComponent } from './npc_components';
-import { OutfitsStateComponent, outfitsStateFromRecord } from './outfit_plugin';
+import { OutfitsStateComponent, OutfitPlugin, outfitsStateFromRecord } from './outfit_plugin';
+import { SystemComponent } from './nova_plugin';
 import {
     HarvestBeamStateComponent,
     harvestIntervalMs,
@@ -112,6 +120,7 @@ import {
 } from './player_state';
 import { ProjectilePlugin } from './projectile_plugin';
 import { RealmModeResource } from './realm';
+import { flushOnlinePilotsForShutdown } from './server_plugin';
 import { ShipComponent, ShipDataComponent } from './ship_plugin';
 import { Stat } from './stat';
 import { SurrenderOutcomeComponent, SurrenderPlugin, SurrenderRequestComponent } from './surrender_plugin';
@@ -737,5 +746,372 @@ describe('FFA stability, authority, economy, controls, and UI bugfixes', () => {
             planetName: 'Earth',
             remainingSec: 11.2,
         })).toContain('(12s)');
+    });
+
+    it('derives chat fromName from the real PlayerStateComponent across live multiplayer worlds', async () => {
+        const serverComm = new MockCommunicator('server');
+        const senderComm = new MockCommunicator('sender');
+        const observerComm = new MockCommunicator('observer');
+        const peersMap = new Map([
+            ['server', serverComm],
+            ['sender', senderComm],
+            ['observer', observerComm],
+        ]);
+        const peerSet = new Set(['server', 'sender', 'observer']);
+        for (const c of peersMap.values()) {
+            c.mockPeers = peersMap;
+            c.peers.current.next(peerSet);
+        }
+
+        const server = new World('chat-real-server');
+        await server.addPlugin(multiplayer(serverComm));
+        server.addComponent(PlayerStateComponent);
+        server.singletonEntity.components.get(Comms)!.admins = new Set(['server']);
+
+        const realState = createInitialPlayerState();
+        realState.pilotName = 'Commander Real';
+        server.entities.set('sender-ship', new Entity('sender-ship')
+            .addComponent(MultiplayerData, { owner: 'sender' })
+            .addComponent(PlayerStateComponent, realState));
+
+        const observer = new World('chat-real-observer');
+        await observer.addPlugin(multiplayer(observerComm));
+        observer.singletonEntity.components.get(Comms)!.admins = new Set(['server']);
+
+        const received: Array<{ from: string; fromName: string }> = [];
+        observer.addSystem(new System({
+            name: 'ObserveRealChat',
+            events: [ChatMessageEvent],
+            args: [ChatMessageEvent, SingletonComponent] as const,
+            step(entry) {
+                received.push({ from: entry.from, fromName: entry.fromName });
+            },
+        }));
+
+        server.singletonEntity.components.get(Comms)!.messages.push({
+            source: 'sender',
+            message: {
+                chat: [{
+                    id: 'real-1',
+                    from: 'server',
+                    fromName: 'Impersonated Admin',
+                    to: 'all',
+                    text: 'hello space',
+                    time: 123,
+                    kind: 'chat',
+                }],
+            },
+        });
+        server.step();
+        observer.step();
+
+        expect(received).toEqual([{ from: 'sender', fromName: 'Commander Real' }]);
+    });
+
+    it('blocks forged CloakStateComponent via initial entity state AND fresh delta addition in real multiplayer worlds', async () => {
+        const serverComm = new MockCommunicator('server');
+        const cheaterComm = new MockCommunicator('cheater');
+        const observerComm = new MockCommunicator('observer');
+        const peersMap = new Map([
+            ['server', serverComm],
+            ['cheater', cheaterComm],
+            ['observer', observerComm],
+        ]);
+        const peerSet = new Set(['server', 'cheater', 'observer']);
+        for (const c of peersMap.values()) {
+            c.mockPeers = peersMap;
+            c.peers.current.next(peerSet);
+        }
+
+        const gd = new MockGameData();
+        gd.data.Outfit.map.set('nova:128', { ...getDefaultOutfitData(), id: 'nova:128', cloak: false });
+        gd.data.Outfit.map.set('nova:cloak', { ...getDefaultOutfitData(), id: 'nova:cloak', cloak: true });
+
+        const makeWorld = async (name: string, comm: MockCommunicator, platform: 'node' | 'browser') => {
+            const w = new World(name);
+            w.resources.set(GameDataResource, gd);
+            w.resources.set(PlatformResource, platform);
+            w.resources.set(TimeResource, { time: 1_000, delta_ms: 16, delta_s: 0.016, frame: 1 });
+            await w.addPlugin(multiplayer(comm));
+            await w.addPlugin(OutfitPlugin);
+            await w.addPlugin(CloakingPlugin);
+            w.singletonEntity.components.get(Comms)!.admins = new Set(['server']);
+            return w;
+        };
+
+        const server = await makeWorld('cloak-sec-server', serverComm, 'node');
+        const cheater = await makeWorld('cloak-sec-cheater', cheaterComm, 'browser');
+        const observer = await makeWorld('cloak-sec-observer', observerComm, 'browser');
+
+        // Case A: Cheater spawns an entity with forged CloakStateComponent in initial message.state
+        const cheaterShip = new Entity('cheater-ship')
+            .addComponent(MultiplayerData, { owner: 'cheater' })
+            .addComponent(OutfitsStateComponent, outfitsStateFromRecord({ 'nova:128': 1 }))
+            .addComponent(CloakStateComponent, { cloaked: true, transitionStartedAt: 0, alpha: 0.12 });
+        cheater.entities.set('cheater-ship', cheaterShip);
+
+        for (let i = 0; i < 4; i++) {
+            cheater.step();
+            server.step();
+            observer.step();
+        }
+        const serverShip = server.entities.get('cheater-ship')!;
+        expect(serverShip).toBeDefined();
+        expect(serverShip.components.get(CloakStateComponent)?.cloaked ?? false).toBeFalse();
+        expect(observer.entities.get('cheater-ship')?.components.get(CloakStateComponent)?.cloaked ?? false).toBeFalse();
+
+        // Case B: Cheater on an uncloaked ship WITHOUT CloakStateComponent on server sends a fresh delta adding cloaked=true
+        const freshCheater = new Entity('fresh-cheater')
+            .addComponent(MultiplayerData, { owner: 'cheater' })
+            .addComponent(OutfitsStateComponent, outfitsStateFromRecord({ 'nova:128': 1 }));
+        cheater.entities.set('fresh-cheater', freshCheater);
+        for (let i = 0; i < 4; i++) {
+            cheater.step();
+            server.step();
+            observer.step();
+        }
+        const serverFresh = server.entities.get('fresh-cheater')!;
+        expect(serverFresh.components.has(CloakStateComponent)).toBeFalse();
+
+        freshCheater.components.set(CloakStateComponent, { cloaked: true, transitionStartedAt: 500, alpha: 0.12 });
+        for (let i = 0; i < 4; i++) {
+            cheater.step();
+            server.step();
+            observer.step();
+        }
+        expect(serverFresh.components.get(CloakStateComponent)?.cloaked).toBeFalse();
+        expect(serverFresh.components.get(CloakStateComponent)?.alpha).toBe(1);
+        expect(observer.entities.get('fresh-cheater')?.components.get(CloakStateComponent)?.cloaked ?? false).toBeFalse();
+
+        // Case C: Legitimate pilot WITH a cloaking device CAN freshly attach CloakStateComponent and cloak for observers
+        const legitShip = new Entity('legit-cloaker')
+            .addComponent(MultiplayerData, { owner: 'cheater' })
+            .addComponent(OutfitsStateComponent, outfitsStateFromRecord({ 'nova:cloak': 1 }));
+        cheater.entities.set('legit-cloaker', legitShip);
+        for (let i = 0; i < 4; i++) {
+            cheater.step();
+            server.step();
+            observer.step();
+        }
+        expect(server.entities.get('legit-cloaker')?.components.get(CloakDeviceComponent)?.canCloak).toBeTrue();
+        legitShip.components.set(CloakStateComponent, { cloaked: true, transitionStartedAt: 600, alpha: 0.8 });
+        for (let i = 0; i < 4; i++) {
+            cheater.step();
+            server.step();
+            observer.step();
+        }
+        expect(server.entities.get('legit-cloaker')?.components.get(CloakStateComponent)?.cloaked).toBeTrue();
+        expect(observer.entities.get('legit-cloaker')?.components.get(CloakStateComponent)?.cloaked).toBeTrue();
+    });
+
+    it('preserves OutfitsStateComponent map identity on Arena ammo shots, projects kills/installedOutfits, and persists consumed Escape Pods & Arena kills across reload', async () => {
+        const gd = new MockGameData();
+        const missileWeapon = {
+            ...getDefaultProjectileWeaponData(),
+            id: 'nova:134',
+            ammoType: ['outfit', 'nova:135'] as ['outfit', string],
+        };
+        const launcher = { ...getDefaultOutfitData(), id: 'nova:134', weapons: { 'nova:134': 1 } };
+        const ammo = { ...getDefaultOutfitData(), id: 'nova:135', max: 20 };
+        const pod = { ...getDefaultOutfitData(), id: 'nova:219', name: 'Escape Pod', escapePod: true, max: 1 };
+        const shuttle = {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            outfits: { 'nova:134': 1, 'nova:135': 5 },
+        };
+        gd.data.Weapon.map.set(missileWeapon.id, missileWeapon);
+        gd.data.Outfit.map.set(launcher.id, launcher);
+        gd.data.Outfit.map.set(ammo.id, ammo);
+        gd.data.Outfit.map.set(pod.id, pod);
+        gd.data.Ship.map.set(shuttle.id, shuttle);
+
+        const storePath = path.join(tmpDir, 'arena-ammo-pod-kills.json');
+        const store1 = new PlayerStore(storePath);
+        stores.push(store1);
+        const token = 'pilot-ammo-pod';
+        const initial = createInitialPlayerState();
+        initial.gameMode = 'ffa_mega';
+        initial.shipId = shuttle.id;
+        initial.installedOutfits = { 'nova:134': 1, 'nova:219': 1 };
+        await store1.save(token, toPersistentPlayerState(initial));
+
+        const ledger1 = new CombatLedger(store1, gd);
+        await ledger1.ready;
+        const auth1 = await ledger1.get(token);
+        auth1.state.kills = 7;
+        auth1.commit();
+
+        const outfitsMap = outfitsStateFromRecord({ 'nova:134': 1, 'nova:135': 5, 'nova:219': 1 });
+        const playerEntity = new Entity('p-ammo')
+            .addComponent(CombatAuthorityComponent, auth1)
+            .addComponent(OutfitsStateComponent, outfitsMap)
+            .addComponent(PlayerStateComponent, createInitialPlayerState())
+            .addComponent(ShipComponent, { id: shuttle.id })
+            .addComponent(MovementStateComponent, {
+                position: new Position(500, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                turning: 0,
+                turnBack: false,
+                accelerating: 0,
+            });
+        auth1.project(playerEntity);
+
+        // 1. Firing a missile in Arena mutates OutfitsStateComponent in-place (preserving Map identity!)
+        const beforeRef = playerEntity.components.get(OutfitsStateComponent)!;
+        expect(consumeShot(playerEntity, ['outfit', 'nova:135'])).toBeTrue();
+        const afterRef = playerEntity.components.get(OutfitsStateComponent)!;
+        expect(Object.is(beforeRef, afterRef)).toBeTrue();
+        expect(afterRef.get('nova:135')?.count).toBe(4);
+        // Kills & installedOutfits projected onto live PlayerStateComponent
+        expect(playerEntity.components.get(PlayerStateComponent)?.kills).toBe(7);
+        expect(playerEntity.components.get(PlayerStateComponent)?.installedOutfits?.['nova:219']).toBe(1);
+
+        // 2. Consuming Arena Escape Pod commits immediately and stays gone across PlayerStore reload
+        const deathWorld = new World('escape-pod-durability');
+        deathWorld.resources.set(GameDataResource, gd);
+        deathWorld.resources.set(PlatformResource, 'node');
+        deathWorld.resources.set(TimeResource, { time: 10_000, delta_ms: 16, delta_s: 0.016, frame: 1 });
+        await deathWorld.addPlugin(DeltaPlugin);
+        await deathWorld.addPlugin(DeathPlugin);
+        playerEntity.components.set(PlayerDeathComponent, {
+            wreckPosition: [500, 0],
+            visualFallbackAt: 8_000,
+            messageAt: 8_000,
+            respawnAt: 9_000,
+            outcome: 'escaped',
+            escapePodOutfitId: 'nova:219',
+        });
+        deathWorld.entities.set('p-ammo', playerEntity);
+        deathWorld.step();
+        expect(auth1.installedOutfits.has('nova:219')).toBeFalse();
+        await store1.flush();
+
+        // Reload from disk: Escape Pod stays consumed, kills=7 persisted, and snapshot restore cannot inflate kills!
+        const store2 = new PlayerStore(storePath);
+        stores.push(store2);
+        const reloaded = await store2.get(token);
+        expect(reloaded?.installedOutfits?.['nova:219']).toBeUndefined();
+        expect(reloaded?.kills).toBe(7);
+
+        const forgedSnap = { ...toPersistentPlayerState(reloaded!), kills: 999 };
+        const snap = await store2.archiveSnapshot(token, forgedSnap, undefined, 'manual');
+        const restored = await store2.restoreSnapshot(token, snap.id);
+        expect(restored?.kills).toBe(7);
+    });
+
+    it('accepts high-agility fighter turns, inertialess velocity reversals, and lead-aimed quadrant shots in fireFromPose', async () => {
+        const gd = new MockGameData();
+        const fixedWeapon = {
+            ...getDefaultProjectileWeaponData(),
+            id: 'nova:128',
+            guidance: 'unguided' as const,
+            accuracy: 2,
+            shotSpeed: 600,
+        };
+        const frontQuad = {
+            ...getDefaultProjectileWeaponData(),
+            id: 'nova:132',
+            guidance: 'frontQuadrant' as const,
+            accuracy: 0,
+            shotSpeed: 400,
+        };
+        gd.data.Weapon.map.set(fixedWeapon.id, fixedWeapon);
+        gd.data.Weapon.map.set(frontQuad.id, frontQuad);
+
+        const world = new World('fire-pose-agility');
+        world.resources.set(GameDataResource, gd);
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(TimeResource, { time: 1_000, delta_ms: 16, delta_s: 0.016, frame: 1 });
+        await world.addPlugin(DeltaPlugin);
+        await world.addPlugin(EntityBudgetPlugin);
+        await world.addPlugin(FireWeaponPlugin);
+        await world.addPlugin(ProjectilePlugin);
+
+        const fighter = new Entity('agile-fighter')
+            .addComponent(PlayerStateComponent, createInitialPlayerState())
+            .addComponent(MovementStateComponent, {
+                position: new Position(0, 0),
+                velocity: new Vector(650, 0),
+                rotation: new Angle(0),
+                turning: 0,
+                turnBack: false,
+                accelerating: 0,
+            })
+            .addComponent(MovementPhysicsComponent, {
+                acceleration: 500,
+                maxVelocity: 700,
+                turnRate: 8,
+                movementType: MovementType.INERTIALESS,
+            })
+            .addComponent(
+                (await import('./animation_plugin')).AnimationComponent,
+                getDefaultShipData().animation,
+            );
+        world.entities.set('agile-fighter', fighter);
+        const entries = world.resources.get(WeaponEntries)!;
+        const fixed = (await entries.get(fixedWeapon.id))!;
+        const quad = (await entries.get(frontQuad.id))!;
+
+        // 1. High-agility player fighter at 200ms latency turning ~105 deg + inertialess full reversal (+650 -> -650)
+        expect(fixed.fireFromPose('agile-fighter', {
+            seed: 10, exitIndex: 0, at: 800,
+            position: new Position(40, 0), rotation: new Angle(1.83),
+            sourceVelocity: new Vector(-650, 0), inaccuracy: 0, entityId: 'shot-agile-rev',
+        }, 1_000, 1_000, 400)).toBeDefined();
+
+        // 2. Lead-aimed frontQuadrant shot at ~70 deg off nose passes
+        expect(quad.fireFromPose('agile-fighter', {
+            seed: 11, exitIndex: 0, at: 960,
+            position: new Position(0, 0), rotation: new Angle(1.22),
+            sourceVelocity: new Vector(650, 0), inaccuracy: 0, entityId: 'shot-quad-lead',
+        }, 1_000, 1_000, 400)).toBeDefined();
+    });
+
+    it('flushes only authority-attached pilots during graceful shutdown without clobbering pre-authority arrivals', async () => {
+        const gd = new MockGameData();
+        gd.data.Ship.map.set('nova:128', { ...getDefaultShipData(), id: 'nova:128', outfits: {} });
+        const store = new PlayerStore(path.join(tmpDir, 'shutdown-flush.json'));
+        stores.push(store);
+
+        const goodState = createInitialPlayerState();
+        goodState.pilotName = 'Authorized Pilot';
+        goodState.currentSystem = 'nova:130';
+        await store.save('tok-good', toPersistentPlayerState(goodState));
+        store.bindPeer('peer-good', 'tok-good');
+
+        const unauthSaved = createInitialPlayerState();
+        unauthSaved.pilotName = 'Persisted Story Pilot';
+        unauthSaved.credits = 500_000;
+        await store.save('tok-unauth', toPersistentPlayerState(unauthSaved));
+        store.bindPeer('peer-unauth', 'tok-unauth');
+
+        const ledger = new CombatLedger(store, gd);
+        await ledger.ready;
+        const goodAuth = await ledger.get('tok-good');
+        goodAuth.state.currentSystem = 'nova:129';
+
+        const rootWorld = new World('root');
+        const roomWorld = new World('room-sol');
+        const goodEnt = new Entity('p-good')
+            .addComponent(MultiplayerData, { owner: 'peer-good' })
+            .addComponent(CombatAuthorityComponent, goodAuth)
+            .addComponent(PlayerStateComponent, { ...goodAuth.state, currentSystem: 'nova:129' });
+        const unauthArrival = createInitialPlayerState();
+        unauthArrival.pilotName = 'Corrupted Unvalidated Arrival';
+        unauthArrival.credits = 1;
+        const unauthEnt = new Entity('p-unauth')
+            .addComponent(MultiplayerData, { owner: 'peer-unauth' })
+            .addComponent(PlayerStateComponent, unauthArrival);
+        roomWorld.entities.set('p-good', goodEnt);
+        roomWorld.entities.set('p-unauth', unauthEnt);
+        rootWorld.entities.set('room-sol', new Entity('room-sol').addComponent(SystemComponent, roomWorld));
+
+        await flushOnlinePilotsForShutdown(rootWorld, store);
+        await store.flush();
+
+        expect((await store.get('tok-good'))?.currentSystem).toBe('nova:129');
+        expect((await store.get('tok-unauth'))?.pilotName).toBe('Persisted Story Pilot');
+        expect((await store.get('tok-unauth'))?.credits).toBe(500_000);
     });
 });

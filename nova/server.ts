@@ -15,18 +15,14 @@ import { Worker } from "worker_threads";
 import { CommunicatorServer } from "./src/communication/CommunicatorServer";
 import { MultiRoom } from './src/communication/multi_room_communicator';
 import { SocketChannelServer } from "./src/communication/SocketChannelServer";
-import { CombatAuthorityComponent } from './src/nova_plugin/combat_resources';
 import { GameDataResource } from './src/nova_plugin/game_data_resource';
 import { makeShip } from "./src/nova_plugin/make_ship";
 import { MultiRoomResource, NovaPlugin, SystemComponent } from './src/nova_plugin/nova_plugin';
-import {
-    PlayerStateComponent,
-    PlayerStoreResource,
-    toPersistentPlayerState,
-} from './src/nova_plugin/player_state';
+import { PlayerStoreResource } from './src/nova_plugin/player_state';
 import {
     ArenaAutoWarmRealmsResource,
     ArenaRealmHandlesResource,
+    flushOnlinePilotsForShutdown,
     ServerPlugin,
 } from "./src/nova_plugin/server_plugin";
 import { ArenaStateStoreResource } from './src/nova_plugin/conquest_match';
@@ -131,31 +127,9 @@ async function shutdown(signal: 'SIGINT' | 'SIGTERM') {
             arenaHandles.ffa_mega.persistState?.(now);
             arenaHandles.conquest.persistState?.(now);
         }
-        const liveSavePromises: Array<Promise<unknown>> = [];
-        if (world) {
-            for (const roomEntity of world.entities.values()) {
-                const room = roomEntity.components.get(SystemComponent);
-                if (!room) continue;
-                for (const entity of room.entities.values()) {
-                    const owner = entity.components.get(MultiplayerData)?.owner;
-                    const state = entity.components.get(PlayerStateComponent);
-                    if (!owner || owner === 'server' || !state) continue;
-                    const token = playerStore.getTokenForPeer(owner);
-                    if (!token) continue;
-                    const authority = entity.components.get(CombatAuthorityComponent);
-                    if (authority?.retired) continue;
-                    authority?.capture(entity);
-                    const persisted = toPersistentPlayerState(state);
-                    liveSavePromises.push(
-                        playerStore.saveFlightState(token, persisted, authority?.storeRevision).catch(error => {
-                            log.warn(`Skipped live pilot flush during ${signal}:`, error);
-                        }),
-                    );
-                }
-            }
-        }
         await Promise.race([
-            Promise.all(liveSavePromises).then(() => Promise.all([playerStore.flush(), arenaStateStore.flush()])),
+            flushOnlinePilotsForShutdown(world, playerStore)
+                .then(() => Promise.all([playerStore.flush(), arenaStateStore.flush()])),
             new Promise<never>((_, reject) => {
                 timeout = setTimeout(() => {
                     reject(new Error('Timed out flushing player/arena data'));
