@@ -423,19 +423,37 @@ export class Bar extends MissionBoard {
         this.renderFlavor();
     }
 
-    private positionChatInput(): void {
+    /**
+     * Re-anchors the Lounge Chat input flush beneath PICT 8504.
+     * When explicit `(centerX, centerY)` are supplied (from `SpaceportResizeSystem`
+     * or viewport resize), uses them directly so single-shot resizes never read a
+     * stale pre-step `container.getGlobalPosition()`.
+     */
+    repositionChatInput(centerX?: number, centerY?: number): void {
         const form = this.chatFormEl;
         if (!form) return;
-        let anchorCenterX = typeof window !== 'undefined' ? window.innerWidth / 2 : 0;
-        let anchorBottomY = typeof window !== 'undefined' ? (window.innerHeight / 2 + BAR_FRAME.height / 2 - 1) : 0;
-        try {
-            const globalPos = this.container.getGlobalPosition?.();
-            if (globalPos && Number.isFinite(globalPos.x) && Number.isFinite(globalPos.y) && globalPos.x > 0 && globalPos.y > 0) {
-                anchorCenterX = globalPos.x;
-                anchorBottomY = globalPos.y + BAR_FRAME.height / 2 - 1;
+        const hasExplicit = typeof centerX === 'number'
+            && typeof centerY === 'number'
+            && Number.isFinite(centerX)
+            && Number.isFinite(centerY)
+            && centerX > 0
+            && centerY > 0;
+        let anchorCenterX = hasExplicit
+            ? centerX
+            : (typeof window !== 'undefined' ? window.innerWidth / 2 : 0);
+        let anchorBottomY = hasExplicit
+            ? (centerY + BAR_FRAME.height / 2 - 1)
+            : (typeof window !== 'undefined' ? (window.innerHeight / 2 + BAR_FRAME.height / 2 - 1) : 0);
+        if (!hasExplicit) {
+            try {
+                const globalPos = this.container.getGlobalPosition?.();
+                if (globalPos && Number.isFinite(globalPos.x) && Number.isFinite(globalPos.y) && globalPos.x > 0 && globalPos.y > 0) {
+                    anchorCenterX = globalPos.x;
+                    anchorBottomY = globalPos.y + BAR_FRAME.height / 2 - 1;
+                }
+            } catch {
+                // Fall back to viewport center in headless environments
             }
-        } catch {
-            // Fall back to viewport center in headless environments
         }
         if (typeof window !== 'undefined' && window.innerHeight > 0) {
             anchorBottomY = Math.min(window.innerHeight - 36, Math.max(8, anchorBottomY));
@@ -523,9 +541,15 @@ export class Bar extends MissionBoard {
         document.body.appendChild(form);
         this.chatFormEl = form;
         this.chatInputEl = input;
-        this.positionChatInput();
+        this.repositionChatInput();
         if (typeof window !== 'undefined') {
-            this.chatResizeHandler = () => this.positionChatInput();
+            // Pass the new viewport center explicitly because browser.ts queues
+            // ResizeEvent for the next ECS step, so getGlobalPosition() is stale
+            // during the synchronous window 'resize' callback.
+            this.chatResizeHandler = () => this.repositionChatInput(
+                window.innerWidth / 2,
+                window.innerHeight / 2,
+            );
             window.addEventListener('resize', this.chatResizeHandler);
         }
     }

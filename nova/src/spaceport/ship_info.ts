@@ -120,7 +120,7 @@ export class ShipInfo extends Menu<Entity> {
             this.systemName,
             this.ladders,
             id => getMegaHubSpec(id)?.name
-                ?? this.gameData.data.Planet.getCached(id)?.name
+                ?? this.gameData.data.Planet?.getCached?.(id)?.name
                 ?? this.planetNames.get(id)
                 ?? id,
         );
@@ -156,7 +156,7 @@ export class ShipInfo extends Menu<Entity> {
                     }
                 }),
             ...Object.keys(planetHangar ?? {})
-                .filter(id => !getMegaHubSpec(id) && !this.planetNames.has(id) && !this.gameData.data.Planet.getCached(id))
+                .filter(id => !getMegaHubSpec(id) && !this.planetNames.has(id) && !this.gameData.data.Planet?.getCached?.(id))
                 .map(async id => {
                     try {
                         const planet = await this.gameData.data.Planet?.get(id);

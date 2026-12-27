@@ -160,4 +160,74 @@ describe('retail Bar + pict layout', () => {
             bar.destroy();
         }
     });
+
+    it('re-anchors Lounge Chat input to new viewport center during single-shot window resize without reading stale getGlobalPosition()', () => {
+        const fakeGameData = {
+            spriteFromPict: () => new PIXI.Sprite(PIXI.Texture.EMPTY),
+            textureFromPict: () => PIXI.Texture.EMPTY,
+            textureFromPictAsync: async () => PIXI.Texture.EMPTY,
+            data: { Sound: { get: async () => ({ play: () => undefined }) } },
+        };
+        const bar = new Bar(fakeGameData as any, 'nova:128', EMPTY);
+        // Simulate stale pre-resize PIXI position (1440x900 -> center 720, 450)
+        bar.container.getGlobalPosition = (() => new PIXI.Point(720, 450)) as typeof bar.container.getGlobalPosition;
+
+        const created: Array<{ tag: string; style: Record<string, string>; attrs: Record<string, string> }> = [];
+        const resizeListeners = new Set<() => void>();
+        const fakeWin = {
+            innerWidth: 1440,
+            innerHeight: 900,
+            addEventListener(ev: string, fn: () => void) {
+                if (ev === 'resize') resizeListeners.add(fn);
+            },
+            removeEventListener(ev: string, fn: () => void) {
+                if (ev === 'resize') resizeListeners.delete(fn);
+            },
+        };
+        const prevDoc = (globalThis as { document?: unknown }).document;
+        const prevWin = (globalThis as { window?: unknown }).window;
+        (globalThis as { document?: unknown }).document = {
+            createElement(tag: string) {
+                const node = {
+                    tag,
+                    style: {} as Record<string, string>,
+                    attrs: {} as Record<string, string>,
+                    setAttribute(k: string, v: string) { this.attrs[k] = v; },
+                    addEventListener() {},
+                    append() {},
+                    remove() {},
+                };
+                created.push(node);
+                return node;
+            },
+            body: { appendChild() {} },
+        };
+        (globalThis as { window?: unknown }).window = fakeWin;
+        try {
+            (bar as any).mountChatInput();
+            const form = created.find(el => el.tag === 'form')!;
+            expect(form.style.left).toBe('720px');
+            expect(form.style.top).toBe(`${450 + BAR_FRAME.height / 2 - 1}px`);
+            expect(resizeListeners.size).toBe(1);
+
+            // Single-shot snap to 720x600 while PIXI getGlobalPosition() is still stale (720, 450)
+            fakeWin.innerWidth = 720;
+            fakeWin.innerHeight = 600;
+            for (const fn of resizeListeners) fn();
+            expect(form.style.left).toBe('360px');
+            expect(form.style.top).toBe(`${300 + BAR_FRAME.height / 2 - 1}px`);
+
+            // Direct SpaceportResizeSystem -> Spaceport.onResize -> Bar.repositionChatInput(cx, cy)
+            bar.repositionChatInput(500, 400);
+            expect(form.style.left).toBe('500px');
+            expect(form.style.top).toBe(`${400 + BAR_FRAME.height / 2 - 1}px`);
+
+            (bar as any).unmountChatInput();
+            expect(resizeListeners.size).toBe(0);
+        } finally {
+            (globalThis as { document?: unknown }).document = prevDoc;
+            (globalThis as { window?: unknown }).window = prevWin;
+            bar.destroy();
+        }
+    });
 });

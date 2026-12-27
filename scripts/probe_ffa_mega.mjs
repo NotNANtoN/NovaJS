@@ -3,7 +3,8 @@
  *
  * Verifies real PixiJS/WebGL rendering, zero uncaught page exceptions or
  * console errors, WebSocket sync, `[M]` Sol Mega-System Map, `[F2]` Standings,
- * and Spaceport / Outfitter / Hangar UI inside a real browser context.
+ * `[F1]` Flight Controls Guide, and Earth Spaceport landing UI inside a real
+ * browser context.
  *
  * Usage:
  *   node scripts/probe_ffa_mega.mjs --serve [--port 8099] [--screenshot-dir /tmp/ffa_shots] [--headful]

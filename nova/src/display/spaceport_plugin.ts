@@ -479,8 +479,12 @@ const SpaceportResizeSystem = new System({
     events: [ResizeEvent],
     args: [ResizeEvent, SpaceportComponent] as const,
     step({ x, y }, spaceport) {
-        spaceport.container.position.x = x / 2;
-        spaceport.container.position.y = y / 2;
+        if (typeof spaceport.onResize === 'function') {
+            spaceport.onResize(x, y);
+        } else {
+            spaceport.container.position.x = x / 2;
+            spaceport.container.position.y = y / 2;
+        }
     }
 });
 

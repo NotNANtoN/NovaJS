@@ -1333,6 +1333,16 @@ export class Spaceport extends Menu<Entity> {
         }
     }
 
+    onResize(width: number, height: number): void {
+        const cx = width / 2;
+        const cy = height / 2;
+        if (this.container && !this.container.destroyed) {
+            this.container.position.x = cx;
+            this.container.position.y = cy;
+        }
+        this.bar.repositionChatInput(cx, cy);
+    }
+
     cancelLandingPresentation(): void {
         this.clearPendingDone();
         this.stopLandedRepairTicker();
