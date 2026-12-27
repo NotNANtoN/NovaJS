@@ -1988,9 +1988,18 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
     out[43] = clamp(Math.log2(totalWorth / 25_000 + 1) / 6, 0, 1.5);
     out[44] = clamp(p.ffaRankNorm, 0, 1);
 
-    // 5. Top-4 Hostile Ships (respects enemy cloaking beyond 280u!)
+    // 5. Top-4 Hostile Ships (respects enemy cloaking beyond 280u!) + full-roster safeOrbit hazard check
     let sCnt = 0;
     let anyShipWithin950 = false;
+    let anySafeOrbitShipInWeaponRange = false;
+    const shotSpeed = Math.max(450, caps.primaryShotSpeed || 850);
+    const primRangeCore = Math.max(250, caps.primaryRange);
+    const safeFireCheckRange = Math.max(
+        Math.min(1_600, primRangeCore * 1.15),
+        hasFighterBay > 0.5 ? 1_450 : 0,
+        secondaryReady > 0.5 ? 1_350 : 0,
+    );
+    const safeFireCheckRangeSq = safeFireCheckRange * safeFireCheckRange;
     for (let i = 0; i < p.hostileShips.length; i++) {
         const hs = p.hostileShips[i]!;
         if (hs.uuid === p.botUuid) continue;
@@ -2001,6 +2010,13 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         if (dSq > 280 * 280) {
             const cloak = p.entities.get(hs.uuid)?.components.get(CloakStateComponent);
             if (cloak?.cloaked && cloak.alpha < 0.35) continue;
+        }
+        if (hs.safeOrbit && dSq <= safeFireCheckRangeSq) {
+            const dSafe = Math.sqrt(dSq);
+            const egoDySafe = dx * sinT - dy * cosT;
+            if (caps.hasTurret > 0.5 || hasFighterBay > 0.5 || egoDySafe > 0.45 * dSafe) {
+                anySafeOrbitShipInWeaponRange = true;
+            }
         }
         if (dSq <= 950 * 950) anyShipWithin950 = true;
         // Prioritize closer ships (slight boost for dangerous/weak targets nearby)
@@ -2020,9 +2036,6 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
     out[shipCntOff] = sCnt;
     let nearestHostileUuid: string | undefined;
     let maxNearbyThreatRating = 0;
-    let anySafeOrbitShipInWeaponRange = false;
-    const shotSpeed = Math.max(450, caps.primaryShotSpeed || 850);
-    const primRangeCore = Math.max(250, caps.primaryRange);
     let leadPicked = false;
     for (let k = 0; k < sCnt; k++) {
         const hs = p.hostileShips[SCRATCH_U_SP_IDX[k]!]!;
@@ -2040,13 +2053,6 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         SCRATCH_U_SHIP_INVULN[k] = isInvuln;
         const egoDx = dx * cosT + dy * sinT;
         const egoDy = dx * sinT - dy * cosT;
-        if (
-            hs.safeOrbit
-            && dist <= Math.min(1_200, primRangeCore * 1.10)
-            && (caps.hasTurret > 0.5 || egoDy > 0.55 * dist)
-        ) {
-            anySafeOrbitShipInWeaponRange = true;
-        }
         // Purely environmental: dot(enemyForward, unitVecFromEnemyToMe) in [-1, 1] (+1 = enemy nose pointed right at us).
         // Avoids causal-confusion latch from feeding our own previous target-lock action back into obs!
         const enemyAimingAtMe = dist > 1

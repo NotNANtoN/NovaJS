@@ -680,4 +680,102 @@ describe('v13 Hub-Aware Routing, Live Ammo Persistence, Cambrian Fix & Bot Outfi
         const earthPlOff = UNIFIED_V13_PLANET_CNT_OFF + 1;
         expect(packedV.obs[earthPlOff + 13]).toBeGreaterThan(0.5);
     });
+
+    it('flags obs[60]=1 for safeOrbit ships beyond the top-4 nearest ships when a Capital carries a Fighter Bay', () => {
+        const gd = new MockGameData();
+        gd.data.Weapon.map.set('nova:350', {
+            id: 'nova:350',
+            name: 'Viper Bay',
+            type: 'BayWeaponData',
+            shipID: 'nova:166',
+            reload: 400,
+            fireSimultaneously: false,
+            fireGroup: 'secondary',
+            guidance: 'bay',
+            ammoType: ['outfit', 'nova:351'],
+            useFiringAnimation: false,
+            destroyShipWhenFiring: false,
+            fireOnlyIfKeyCarried: false,
+            vulnerableToPD: false,
+            shotSpeed: 0,
+            duration: 0,
+            exitType: 'center',
+            burstCount: 0,
+            burstReload: 0,
+            inaccuracy: 0,
+            maxAmmo: 6,
+            prefix: 'nova',
+            damage: { shield: 0, armor: 0, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 },
+            blastRadius: 0,
+            impact: 0,
+            proxRadius: 0,
+            proxSafety: 0,
+            trailParticles: { count: 0, velocity: 0, lifeMin: 0, lifeMax: 0, color: 0 },
+            hitParticles: { count: 0, velocity: 0, lifeMin: 0, lifeMax: 0, color: 0 },
+            physics: getDefaultShipData().physics,
+            graphic: null,
+            sound: null,
+            loopSound: false,
+            oneAmmoPerBurst: false,
+            submunitions: [],
+            spinRate: 0,
+        } as unknown as ReturnType<typeof getDefaultProjectileWeaponData>);
+        const carrier = {
+            ...getDefaultShipData(),
+            id: 'nova:141',
+            name: 'Federation Carrier',
+            cost: 12_000_000,
+            outfits: {},
+        };
+        gd.data.Ship.map.set('nova:141', carrier);
+        const botEnt = new Entity('bot-carrier');
+        const prof = evaluateShipCombatProfile({ shipId: 'nova:141', botTier: 7, shipData: carrier, gameData: gd });
+        const weapons: WeaponsState = new Map([['nova:350', { count: 1, firing: false, fireTime: 0 }]]);
+        // 4 closer open-space hostiles + a 5th safeOrbit hostile at 1,350u behind the carrier!
+        const hostiles = [
+            { uuid: 'h1', x: 300, y: 0, vx: 0, vy: 0, rotationRad: 0, hpRatio: 1, combatRating: 5, isDisabled: false, safeOrbit: false, spawnProtected: false },
+            { uuid: 'h2', x: 400, y: 0, vx: 0, vy: 0, rotationRad: 0, hpRatio: 1, combatRating: 5, isDisabled: false, safeOrbit: false, spawnProtected: false },
+            { uuid: 'h3', x: 500, y: 0, vx: 0, vy: 0, rotationRad: 0, hpRatio: 1, combatRating: 5, isDisabled: false, safeOrbit: false, spawnProtected: false },
+            { uuid: 'h4', x: 600, y: 0, vx: 0, vy: 0, rotationRad: 0, hpRatio: 1, combatRating: 5, isDisabled: false, safeOrbit: false, spawnProtected: false },
+            { uuid: 'h5-port', x: 0, y: 1_350, vx: 0, vy: 0, rotationRad: 0, hpRatio: 1, combatRating: 2, isDisabled: false, safeOrbit: true, spawnProtected: false },
+        ];
+        const packed = packUnifiedFfaObservation({
+            botEntity: botEnt,
+            botUuid: 'bot-carrier',
+            botState: makeBotState({ botId: 'bot-c', tier: 7, shipId: 'nova:141', gatheredCredits: 1_000_000 }),
+            brain: makeBrain(),
+            movement: {
+                position: new Position(0, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            },
+            physics: makeShipPhysics(carrier),
+            weapons,
+            outfits: new Map([['nova:351', { count: 6 }]]),
+            selfProfile: prof,
+            selfShieldRatio: 1,
+            selfArmorRatio: 1,
+            cargoCap: 50,
+            carriedTons: 0,
+            estimatedCargoCredits: 0,
+            nextHullCost: Infinity,
+            minOutfitCost: 25_000,
+            nowMs: 1_000,
+            ffaRankNorm: 0.5,
+            hostileShips: hostiles,
+            projectiles: [],
+            asteroids: [],
+            ores: [],
+            systemPlanets: [],
+            obsDim: UNIFIED_V13_OBS_DIM,
+            selfShipData: carrier,
+            entities: new Map([['bot-carrier', botEnt]]),
+            gameData: gd,
+            out: new Float32Array(UNIFIED_V13_OBS_DIM),
+        });
+        expect(packed.obs[60]).toBe(1);
+    });
 });

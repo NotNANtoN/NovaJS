@@ -334,12 +334,13 @@ class UnifiedFfaPureBitNet(nn.Module):
             + list(self.v_out.parameters())
             + list(self.vd_in.parameters())
             + list(self.vd_out.parameters())
-            + list(self.vsh_in.parameters())
-            + list(self.vsh_out.parameters())
         )
         if self.v_aux is not None:
             params += list(self.v_aux.parameters())
         return params
+
+    def shop_critic_params(self):
+        return list(self.vsh_in.parameters()) + list(self.vsh_out.parameters())
 
     def _enc_set1(self, obs, cnt_off, data_off, max_n, item_d, l1, l2, la):
         B = obs.shape[0]
@@ -1236,6 +1237,7 @@ def run_phase1_ppo(
         if p.requires_grad and n.startswith(("sh1.", "sh2."))
     ]
     critic_params = model.critic_params()
+    shop_critic_params = model.shop_critic_params()
     opt_actor = torch.optim.Adam([
         {"params": enc_params, "lr": args.ppo_lr * args.enc_lr_mult, "lr_mult": args.enc_lr_mult},
         {"params": head_params, "lr": args.ppo_lr, "lr_mult": 1.0},
@@ -1243,6 +1245,7 @@ def run_phase1_ppo(
     opt_shop = torch.optim.Adam(shop_params, lr=args.shop_lr)
     critic_lr_eff = args.critic_lr * (3.0 if model.hl_gauss else 1.0)
     opt_critic = torch.optim.Adam(critic_params, lr=critic_lr_eff)
+    opt_shop_critic = torch.optim.Adam(shop_critic_params, lr=critic_lr_eff * args.shop_critic_lr_mult)
     pfsp_pool = PFSPPool(league_pool_paths) if args.pfsp else None
     prev_critic_ev = 0.0
 
@@ -1897,6 +1900,9 @@ def run_phase1_ppo(
                 # Phase-conditioned v_sh already subtracts phase baseline; global standardization avoids zero-centering tiny Endgame slices!
                 sh_adv_c = sh_ret_t - v_sh0
                 sh_adv_c = (sh_adv_c - sh_adv_c.mean()) / (sh_adv_c.std() + 1e-5)
+                if args.shop_ev_gate:
+                    ev_scale = min(1.0, max(0.35, 0.35 + 0.65 * max(0.0, shop_ev) / 0.35))
+                    sh_adv_c = sh_adv_c * ev_scale
                 lg_sh0 = (model.shop_logits(sh_h_t, sh_cands_t) * inv_sh_t).masked_fill(~sh_msk, -1e9)
                 sh_oldlp_exact = F.log_softmax(lg_sh0, dim=-1).gather(1, sh_act_t.unsqueeze(1)).squeeze(1)
                 anc_sh_lg = (
@@ -1904,7 +1910,7 @@ def run_phase1_ppo(
                     if (anchor_model is not None and args.shop_anchor_kl > 0.0)
                     else None
                 )
-            # Fit shop critic (rolling multi-update minibatch replay buffer eliminates single-batch overfitting!)
+            # Fit shop critic (rolling multi-update minibatch replay buffer with dedicated Adam & controlled epochs!)
             if args.shop_critic_buf > 1:
                 sh_critic_buf.append((
                     sh_h_t.detach().clone(),
@@ -1922,24 +1928,26 @@ def run_phase1_ppo(
                 buf_p = torch.cat([x[4] for x in sh_critic_buf], dim=0) if sh_phase_oh_t is not None else None
                 n_buf = buf_h.shape[0]
                 sh_bs = min(256, n_buf)
-                for _ in range(6 if (model.hl_gauss or model.dtvb_smdp) else 3):
+                n_sh_ep = args.shop_critic_epochs if args.shop_critic_epochs > 0 else (2 if (model.hl_gauss or model.dtvb_smdp) else 2)
+                for _ in range(n_sh_ep):
                     perm_b = torch.randperm(n_buf)
                     for b0 in range(0, n_buf, sh_bs):
                         bi = perm_b[b0 : b0 + sh_bs]
                         if bi.numel() < 4:
                             continue
-                        opt_critic.zero_grad()
+                        opt_shop_critic.zero_grad()
                         model.value_shop_loss(
                             buf_h[bi], buf_c[bi], buf_m[bi], buf_r[bi],
                             buf_p[bi] if buf_p is not None else None,
                         ).backward()
-                        torch.nn.utils.clip_grad_norm_(critic_params, 2.0)
-                        opt_critic.step()
+                        torch.nn.utils.clip_grad_norm_(shop_critic_params, 2.0)
+                        opt_shop_critic.step()
             else:
-                for _ in range(12 if (model.hl_gauss or model.dtvb_smdp) else 4):
-                    opt_critic.zero_grad()
+                n_sh_ep = args.shop_critic_epochs if args.shop_critic_epochs > 0 else (12 if (model.hl_gauss or model.dtvb_smdp) else 4)
+                for _ in range(n_sh_ep):
+                    opt_shop_critic.zero_grad()
                     model.value_shop_loss(sh_h_t, sh_cands_t, sh_msk, sh_ret_t, sh_phase_oh_t).backward()
-                    opt_critic.step()
+                    opt_shop_critic.step()
             if not is_critic_warmup:
                 for _ in range(3):
                     opt_shop.zero_grad()
@@ -2130,7 +2138,12 @@ def run_phase1_ppo(
                 )
             u_sc = ev["unified"]["avgScore"]
             u_w = ev["unified"]["avgWorth"]
-            metric = u_sc + u_w / 200.0 - 30.0 * float(ev.get("portDeaths", 0))
+            metric = (
+                u_sc
+                + u_w / 200.0
+                + 40.0 * min(8.0, float(ev["unified"].get("kd", 0.0)))
+                - 30.0 * float(ev.get("portDeaths", 0))
+            )
             if ev_mid is not None:
                 m_u = ev_mid["unified"]
                 m_scale = 4.0 / max(1, args.eval_midgame_matches)
@@ -2274,6 +2287,9 @@ def main():
     ap.add_argument("--anchor-kl", type=float, default=0.0)
     ap.add_argument("--shop-anchor-kl", type=float, default=0.0)
     ap.add_argument("--shop-critic-buf", type=int, default=1)
+    ap.add_argument("--shop-critic-epochs", type=int, default=0)
+    ap.add_argument("--shop-critic-lr-mult", type=float, default=0.4)
+    ap.add_argument("--shop-ev-gate", action="store_true")
     ap.add_argument("--v13-col-boost", type=float, default=1.0)
     ap.add_argument("--reset-best", action="store_true")
     args = ap.parse_args()
