@@ -242,6 +242,8 @@ export interface UnifiedFfaWeightsJson {
 
     // Optional v14 Block A: Post-Centered RMSNorm after SiLU (fixes negative-sink & bitH collapse)
     postCenterNorm?: boolean;
+    // Optional v15 Algebraic Channel Soft-Cap y / (1 + |y|/cap) before CenteredRMSNorm (cures 1-bit sign-alignment sinks!)
+    trunkSoftcap?: number;
 
     // Optional v14 Block B: Full Depth-Wise Attention Residuals (FullAttnRes)
     hasAttnRes?: boolean;
@@ -341,6 +343,7 @@ export interface UnifiedFfaRuntime {
     readonly w2dBin?: Int32Array; readonly w2dAlpha?: Float32Array; readonly b2d?: Float32Array;
 
     readonly postCenterNorm: boolean;
+    readonly trunkSoftcap: number;
     readonly hasAttnRes: boolean;
     readonly attnResSites: number;
     readonly attnResQ?: Float32Array;
@@ -495,7 +498,7 @@ function centeredRmsNormSiLUInPlace(buf: Float32Array, len: number): void {
     }
 }
 
-function postCenteredRmsNormSiLUInPlace(buf: Float32Array, len: number): void {
+function postCenteredRmsNormSiLUInPlace(buf: Float32Array, len: number, invSoftcap = 0): void {
     let sq = 0;
     for (let i = 0; i < len; i++) {
         const v = buf[i]!;
@@ -504,7 +507,10 @@ function postCenteredRmsNormSiLUInPlace(buf: Float32Array, len: number): void {
     const invRms0 = 1 / Math.sqrt(sq / len + 1e-5);
     let mean = 0;
     for (let i = 0; i < len; i++) {
-        const vt = fastSiLU(buf[i]! * invRms0);
+        let vt = fastSiLU(buf[i]! * invRms0);
+        if (invSoftcap > 0) {
+            vt = vt / (1 + Math.abs(vt) * invSoftcap);
+        }
         buf[i] = vt;
         mean += vt;
     }
@@ -602,6 +608,7 @@ export function loadUnifiedFfaWeights(
     const wSkip = decodeQuant(json.wSkip, json.scaleWSkip, eb);
 
     const postCenterNorm = Boolean(json.postCenterNorm);
+    const trunkSoftcap = json.trunkSoftcap !== undefined && json.trunkSoftcap > 0 ? Number(json.trunkSoftcap) : 0;
     const nDepthBlocks = 2 + (hasFc2c ? 1 : 0) + (hasFc2d ? 1 : 0);
     const attnResSites = json.attnResSites ?? nDepthBlocks;
     const hasAttnRes = Boolean(json.hasAttnRes && json.attnResQ && json.scaleAttnResQ !== undefined && json.attnResB);
@@ -744,6 +751,7 @@ export function loadUnifiedFfaWeights(
         w2dBin, w2dAlpha, b2d,
 
         postCenterNorm,
+        trunkSoftcap,
         hasAttnRes,
         attnResSites,
         attnResQ,
@@ -1259,6 +1267,7 @@ export function evalUnifiedFlightPolicy(
     }
 
     const postCenter = weights.postCenterNorm;
+    const invSoftcap = weights.trunkSoftcap > 0 ? 1 / weights.trunkSoftcap : 0;
     const hIn = gruHidden ?? SCRATCH_U_GRU_ZERO;
     const hOut = gruHidden ?? SCRATCH_U_GRU_ZERO;
     const G3 = 3 * G;
@@ -1287,6 +1296,7 @@ export function evalUnifiedFlightPolicy(
             if (postCenter) {
                 arena.crmsNormInPlace(sOff, H, false);
                 arena.siluInPlace(sOff, H);
+                if (invSoftcap > 0) arena.softcapInPlace(sOff, H, invSoftcap);
                 arena.crmsNormInPlace(sOff, H, true);
             } else {
                 arena.crmsNormInPlace(sOff, H, true);
@@ -1386,7 +1396,7 @@ export function evalUnifiedFlightPolicy(
     } else {
         // Pure-JS fallback (zero WASM dependency)
         const applyNormJs = (buf: Float32Array, len: number) => {
-            if (postCenter) postCenteredRmsNormSiLUInPlace(buf, len);
+            if (postCenter) postCenteredRmsNormSiLUInPlace(buf, len, invSoftcap);
             else centeredRmsNormSiLUInPlace(buf, len);
         };
         const combineJs = (nSrc: number, siteIdx: number) => {

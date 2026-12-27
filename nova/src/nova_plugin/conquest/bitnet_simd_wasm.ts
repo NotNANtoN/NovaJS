@@ -89,6 +89,12 @@ type WasmSiluInPlaceFn = (
     len: number,
 ) => void;
 
+type WasmSoftcapInPlaceFn = (
+    bufOff: number,
+    len: number,
+    invCap: number,
+) => void;
+
 function buildW1A1SimdWasmBytes(initialPages: number): Uint8Array {
     // ── Function 0: matvec (10 x i32) ───────────────────────────────────────
     //  0:wOff, 1:xOff, 2:maskOff, 3:alphaOff, 4:biasOff, 5:outOff, 6:rows, 7:cols, 8:chunks16, 9:addToOut
@@ -585,21 +591,78 @@ function buildW1A1SimdWasmBytes(initialPages: number): Uint8Array {
         0x0b,
     ];
 
+    // ── Function 6: softcap_inplace (i32 bufOff, i32 len, f32 invCap) ───────
+    //  Algebraic smooth channel soft-cap: y = y / (1 + |y| * invCap)
+    //  0:bufOff, 1:len, 2:invCap (f32)
+    //  3:c, 4:len4, 5:addr (i32) | 6:xV, 7:oneV, 8:invCapV (v128) | 9:xS (f32)
+    const softcapBody: number[] = [
+        3,
+        3, 0x7f,
+        3, 0x7b,
+        1, 0x7d,
+        // len4 = (len >>> 2) << 2
+        0x20, 1, 0x41, 2, 0x76, 0x41, 2, 0x74, 0x21, 4,
+        // oneV = splat(1.0); invCapV = splat(invCap)
+        0x43, ...f32Bytes(1.0), ...simd(0x13), 0x21, 7,
+        0x20, 2, ...simd(0x13), 0x21, 8,
+        // c = 0; while c < len4
+        0x41, 0, 0x21, 3,
+        0x02, 0x40,
+        0x03, 0x40,
+        0x20, 3, 0x20, 4, 0x4e, 0x0d, 1,
+        // addr = bufOff + (c << 2); xV = v128.load(addr)
+        0x20, 0, 0x20, 3, 0x41, 2, 0x74, 0x6a, 0x22, 5,
+        ...simd(0x00), 2, 0, 0x21, 6,
+        // store(addr, xV / (oneV + abs(xV) * invCapV))
+        0x20, 5,
+        0x20, 6,
+        0x20, 7,
+        0x20, 6, ...simd(0xe0), // f32x4.abs
+        0x20, 8, ...simd(0xe6), // f32x4.mul
+        ...simd(0xe4), // f32x4.add
+        ...simd(0xe7), // f32x4.div
+        ...simd(0x0b), 2, 0,
+        0x20, 3, 0x41, 4, 0x6a, 0x21, 3,
+        0x0c, 0,
+        0x0b,
+        0x0b,
+        // scalar tail: while c < len
+        0x02, 0x40,
+        0x03, 0x40,
+        0x20, 3, 0x20, 1, 0x4e, 0x0d, 1,
+        0x20, 0, 0x20, 3, 0x41, 2, 0x74, 0x6a, 0x22, 5,
+        0x2a, 2, 0, 0x21, 9,
+        0x20, 5,
+        0x20, 9,
+        0x43, ...f32Bytes(1.0),
+        0x20, 9, 0x8b, // f32.abs
+        0x20, 2, 0x94, // f32.mul
+        0x92, // f32.add
+        0x95, // f32.div
+        0x38, 2, 0,
+        0x20, 3, 0x41, 1, 0x6a, 0x21, 3,
+        0x0c, 0,
+        0x0b,
+        0x0b,
+        0x0b,
+    ];
+
     return new Uint8Array([
         0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
         ...sec(1, [
-            6,
+            7,
             0x60, 10, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0,
             0x60, 7, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0,
             0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0,
             0x60, 3, 0x7f, 0x7f, 0x7f, 0,
             0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 0,
             0x60, 2, 0x7f, 0x7f, 0,
+            0x60, 3, 0x7f, 0x7f, 0x7d, 0,
         ]),
-        ...sec(3, [6, 0, 1, 2, 3, 4, 5]),
+        ...sec(3, [7, 0, 1, 2, 3, 4, 5, 6]),
         ...sec(5, [1, 0x00, ...lebU(initialPages)]),
         ...sec(7, [
-            7,
+            8,
             ...expEntry('memory', 2, 0),
             ...expEntry('matvec', 0, 0),
             ...expEntry('f32_gemv', 0, 1),
@@ -607,15 +670,17 @@ function buildW1A1SimdWasmBytes(initialPages: number): Uint8Array {
             ...expEntry('crms_norm', 0, 3),
             ...expEntry('pack_signs', 0, 4),
             ...expEntry('silu_inplace', 0, 5),
+            ...expEntry('softcap_inplace', 0, 6),
         ]),
         ...sec(10, [
-            6,
+            7,
             ...lebU(matvecBody.length), ...matvecBody,
             ...lebU(f32GemvBody.length), ...f32GemvBody,
             ...lebU(mixRowsBody.length), ...mixRowsBody,
             ...lebU(crmsNormBody.length), ...crmsNormBody,
             ...lebU(packSignsBody.length), ...packSignsBody,
             ...lebU(siluBody.length), ...siluBody,
+            ...lebU(softcapBody.length), ...softcapBody,
         ]),
     ]);
 }
@@ -655,6 +720,7 @@ export class W1A1SimdArena {
     private readonly crmsNormFn: WasmCrmsNormFn;
     private readonly packSignsFn: WasmPackSignsFn;
     private readonly siluFn: WasmSiluInPlaceFn;
+    private readonly softcapFn: WasmSoftcapInPlaceFn;
     private cursor = 0;
     readonly xOff: number;
     readonly outOff: number;
@@ -675,6 +741,7 @@ export class W1A1SimdArena {
         crmsNormFn: WasmCrmsNormFn,
         packSignsFn: WasmPackSignsFn,
         siluFn: WasmSiluInPlaceFn,
+        softcapFn: WasmSoftcapInPlaceFn,
     ) {
         this.memory = memory;
         this.matvecFn = matvecFn;
@@ -683,6 +750,7 @@ export class W1A1SimdArena {
         this.crmsNormFn = crmsNormFn;
         this.packSignsFn = packSignsFn;
         this.siluFn = siluFn;
+        this.softcapFn = softcapFn;
         // Reserve first 8 KB for scratch buffers:
         //   0..511:    packed bit input (up to 4096 bits)
         //   512..2559: matvec float output (512 f32)
@@ -717,6 +785,7 @@ export class W1A1SimdArena {
                 inst.exports.crms_norm as WasmCrmsNormFn,
                 inst.exports.pack_signs as WasmPackSignsFn,
                 inst.exports.silu_inplace as WasmSiluInPlaceFn,
+                inst.exports.softcap_inplace as WasmSoftcapInPlaceFn,
             );
         } catch {
             return undefined;
@@ -913,5 +982,9 @@ export class W1A1SimdArena {
 
     siluInPlace(bufOff: number, len: number): void {
         this.siluFn(bufOff, len);
+    }
+
+    softcapInPlace(bufOff: number, len: number, invCap: number): void {
+        this.softcapFn(bufOff, len, invCap);
     }
 }

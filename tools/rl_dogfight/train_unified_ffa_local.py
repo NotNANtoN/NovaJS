@@ -164,10 +164,12 @@ def rms_norm_silu(x: torch.Tensor) -> torch.Tensor:
     return F.silu(x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + 1e-5))
 
 
-def post_centered_rms_norm_silu(x: torch.Tensor) -> torch.Tensor:
-    """Block A (v14): RMSNorm -> SiLU -> CenteredRMSNorm => exact mean=0, rms=1 at every block output!"""
+def post_centered_rms_norm_silu(x: torch.Tensor, softcap: float = 0.0) -> torch.Tensor:
+    """Block A (v14/v15): RMSNorm -> SiLU -> optional algebraic softcap y/(1+|y|/c) -> CenteredRMSNorm!"""
     y = x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + 1e-5)
     vt = F.silu(y)
+    if softcap > 0.0:
+        vt = vt / (1.0 + vt.abs() * (1.0 / softcap))
     vm = vt - vt.mean(dim=-1, keepdim=True)
     return vm * torch.rsqrt(vm.pow(2).mean(dim=-1, keepdim=True) + 1e-5)
 
@@ -193,6 +195,7 @@ class UnifiedFfaPureBitNet(nn.Module):
         ppg_aux: bool = False,
         simbav2_critics: bool = False,
         post_center_norm: bool = False,
+        trunk_softcap: float = 0.0,
         attn_res: bool = False,
         dual_router: bool = False,
         router_tau: float = 1.0,
@@ -215,7 +218,10 @@ class UnifiedFfaPureBitNet(nn.Module):
         self.ppg_aux = ppg_aux
         self.simbav2_critics = simbav2_critics
         self.post_center_norm = bool(post_center_norm)
+        self.trunk_softcap = float(max(0.0, trunk_softcap))
         self.attn_res = bool(attn_res)
+        self._track_attn_ent = False
+        self._attn_ent_terms: list[torch.Tensor] = []
         self.dual_router = bool(dual_router)
         self.router_tau = float(max(0.05, router_tau))
         self.target_pointer = bool(target_pointer)
@@ -401,7 +407,7 @@ class UnifiedFfaPureBitNet(nn.Module):
 
     def _trunk_norm_act(self, x: torch.Tensor) -> torch.Tensor:
         if self.post_center_norm:
-            return post_centered_rms_norm_silu(x)
+            return post_centered_rms_norm_silu(x, self.trunk_softcap)
         return centered_rms_norm_silu(x)
 
     def _attnres_combine(self, vs: list[torch.Tensor], site_idx: int) -> torch.Tensor:
@@ -411,6 +417,9 @@ class UnifiedFfaPureBitNet(nn.Module):
         b = self.attn_res_b[site_idx]  # [K]
         scores = torch.matmul(V, q) + b  # [N, K]
         alpha = torch.softmax(scores, dim=-1)  # [N, K]
+        if self._track_attn_ent and alpha.shape[-1] > 1:
+            h_norm = -(alpha * alpha.clamp_min(1e-8).log()).sum(dim=-1).mean() / math.log(alpha.shape[-1])
+            self._attn_ent_terms.append(h_norm)
         return (V * alpha.unsqueeze(-1)).sum(dim=1)  # [N, H]
 
     def _compute_target_logits(
@@ -872,6 +881,8 @@ class UnifiedFfaPureBitNet(nn.Module):
         extra_v14: dict[str, Any] = {}
         if self.post_center_norm:
             extra_v14["postCenterNorm"] = True
+        if self.trunk_softcap > 0.0:
+            extra_v14["trunkSoftcap"] = round(float(self.trunk_softcap), 4)
         if self.fc2d is not None and w2db is not None and w2da is not None:
             extra_v14["w2dBin"] = w2db
             extra_v14["w2dAlpha"] = w2da
@@ -2313,7 +2324,12 @@ def run_phase1_ppo(
                 if not is_critic_warmup:
                     opt_actor.zero_grad()
 
+                model._track_attn_ent = bool(args.attn_res_ent > 0.0 and model.attn_res and not is_critic_warmup)
+                model._attn_ent_terms = []
                 logits_s, ilg_s, hs_s, zs_s, tlg_s = model.forward_flight_seq(ob_d, ne_d, h0_d, itf_d, burn_in=K_burn, return_tgt=True)
+                attn_ent_terms = model._attn_ent_terms
+                model._track_attn_ent = False
+                model._attn_ent_terms = []
                 B_s = idx.numel()
                 if not skip_inline_critic:
                     vf_loss = model.value_space_loss(
@@ -2438,6 +2454,9 @@ def run_phase1_ppo(
                         model.ore_cnt_off, model.planet_cnt_off, model.radar_off,
                     )
 
+                if args.attn_res_ent > 0.0 and attn_ent_terms:
+                    extra_loss = extra_loss - args.attn_res_ent * torch.stack(attn_ent_terms).mean()
+
                 total_loss = pi_loss + (0.0 if skip_inline_critic else 0.5 * vf_loss) - ent_coef * ent + extra_loss
                 total_loss.backward()
                 if model.v13 and args.v13_col_boost > 1.0:
@@ -2455,6 +2474,10 @@ def run_phase1_ppo(
                         model.project_critic_norms()
                 # Enforce per-step bounded scale ceiling so Adam can never grow outlier negative-sink channels!
                 model.clamp_morris_scales(args.min_scale, max_scale, max_med_ratio)
+                if model.attn_res and model.attn_res_q is not None and args.attn_res_q_max > 0.0:
+                    with torch.no_grad():
+                        qn = model.attn_res_q.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+                        model.attn_res_q.mul_(torch.clamp(args.attn_res_q_max / qn, max=1.0))
                 if args.zero_mean_heads:
                     with torch.no_grad():
                         model.fc_flight.weight.sub_(model.fc_flight.weight.mean(dim=1, keepdim=True))
@@ -2805,6 +2828,7 @@ def run_phase1_ppo(
             "v12": model.v12,
             "v13": model.v13,
             "post_center_norm": model.post_center_norm,
+            "trunk_softcap": model.trunk_softcap,
             "attn_res": model.attn_res,
             "dual_router": model.dual_router,
             "router_tau": model.router_tau,
@@ -2923,7 +2947,11 @@ def main():
     ap.add_argument("--v12", action="store_true")
     ap.add_argument("--v13", action="store_true")
     ap.add_argument("--post-center-norm", action="store_true", help="v14 Block A: Post-centered RMSNorm after SiLU (cures negative-sink & bitH collapse)")
+    ap.add_argument("--trunk-softcap", type=float, default=0.0, help="v15 Algebraic softcap y/(1+|y|/c) before CenteredRMSNorm (cures 1-bit sign-alignment sinks)")
     ap.add_argument("--attn-res", action="store_true", help="v14 Block B: Full depth-wise Attention Residuals across all W1A1 blocks")
+    ap.add_argument("--attn-res-q-max", type=float, default=0.0, help="v15 Max L2 norm per AttnRes site query vector q_s (prevents 0.999 collapse)")
+    ap.add_argument("--attn-res-ent", type=float, default=0.0, help="v15 Entropy bonus on normalized AttnRes site routing entropy H(alpha)/log(K)")
+    ap.add_argument("--fc2d-init-b", type=float, default=-2.2, help="Initial readout bias for newly attached/warm-started fc2d in AttnRes site -1")
     ap.add_argument("--dual-router", action="store_true", help="v14 Block C: 20 Hz continuous Nav + Combat/Util Dual-Router Soft-MoE (deletes FiLM & discrete intent)")
     ap.add_argument("--router-tau-start", type=float, default=0.25)
     ap.add_argument("--router-tau-end", type=float, default=1.0)
@@ -3064,6 +3092,7 @@ def main():
         ppg_aux=(args.ppg_aux_every > 0),
         simbav2_critics=args.simbav2_critics,
         post_center_norm=args.post_center_norm,
+        trunk_softcap=args.trunk_softcap,
         attn_res=args.attn_res,
         dual_router=args.dual_router,
         router_tau=args.router_tau_start if args.dual_router else 1.0,
@@ -3103,7 +3132,7 @@ def main():
             # 2) Post-Centered Norm sink cure + empirical zero-shock readout calibration!
             neutralized_rows = 0
             if model.post_center_norm:
-                # Build reference v13 model on CPU to measure exact h_old distribution before neutralizing sinks
+                # Build reference source model on CPU to measure exact h_old distribution before neutralizing sinks / softcap
                 src_v13 = UnifiedFfaPureBitNet(
                     res_h=int(ckpt.get("res_h", args.res_h)),
                     depth=int(ckpt.get("depth", 3)),
@@ -3113,6 +3142,12 @@ def main():
                     signed_enc=bool(ckpt.get("signed_enc", True)),
                     v12=bool(ckpt.get("v12", True)),
                     v13=bool(ckpt.get("v13", True)),
+                    post_center_norm=bool(ckpt.get("post_center_norm", False)),
+                    trunk_softcap=float(ckpt.get("trunk_softcap", 0.0)),
+                    attn_res=bool(ckpt.get("attn_res", False)),
+                    dual_router=bool(ckpt.get("dual_router", False)),
+                    router_tau=float(ckpt.get("router_tau", 1.0)),
+                    target_pointer=bool(ckpt.get("target_pointer", False)),
                 )
                 src_v13.load_state_dict({k: v for k, v in src_sd.items() if k in src_v13.state_dict() and src_v13.state_dict()[k].shape == v.shape}, strict=False)
                 src_v13.eval()
@@ -3134,13 +3169,18 @@ def main():
                 cap_med = float(args.max_scale_med_ratio) if args.max_scale_med_ratio > 0.0 else 3.0
                 model.clamp_morris_scales(args.min_scale, cap_max, cap_med)
 
-                # Smoothly initialize newly attached fc2d (if depth >= 4) & silence its readout beta=-4.0
-                if model.fc2d is not None:
+                # Smoothly initialize newly attached fc2d (if not already present in src_sd) & tune readout bias
+                if model.fc2d is not None and "fc2d.scale" not in src_sd:
                     model.fc2d.scale.fill_(0.04)
                     if model.fc2d.bias is not None:
                         model.fc2d.bias.zero_()
                 if model.attn_res and model.attn_res_b is not None and model.fc2d is not None:
-                    model.attn_res_b[-1].data[-1] = -2.2
+                    cur_b = float(model.attn_res_b[-1].data[-1].item())
+                    if "fc2d.scale" not in src_sd or args.fc2d_init_b > cur_b:
+                        model.attn_res_b[-1].data[-1] = float(args.fc2d_init_b)
+                if model.attn_res and model.attn_res_q is not None and args.attn_res_q_max > 0.0:
+                    qn = model.attn_res_q.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+                    model.attn_res_q.mul_(torch.clamp(args.attn_res_q_max / qn, max=1.0))
 
                 # Empirical readout calibration on realistic probe batch (zero DC/scale shock at step 0!)
                 g_p = torch.Generator().manual_seed(2026)
