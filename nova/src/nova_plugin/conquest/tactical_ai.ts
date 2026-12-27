@@ -27,6 +27,7 @@ import {
 import {
     ARENA_PORT_DEFENSE_ORBIT_RADIUS,
     ArenaProtectionComponent,
+    ArenaProtectionStatus,
     isPlanetHostileToStatus,
 } from '../arena_protection_component';
 import { computeShipPickupRadius } from '../asteroid_plugin';
@@ -84,6 +85,7 @@ import {
     ConquestRuleset,
     isFfaRuleset,
 } from '../conquest_match';
+import { getMegaHubSpec } from '../mega_system_hubs';
 import {
     MEGA_BOT_ROAM_RADIUS,
     MEGA_SAFE_RADIUS,
@@ -140,6 +142,7 @@ import {
     shouldUseRlMiner,
 } from './rl_bot_config';
 import {
+    buyBotUpgradesAtMegaHubHeuristic,
     buyBotUpgradesWithNeuralShopper,
     buyBotUpgradesWithUnifiedShopper,
     estimateNextMegaHubShipNetCost,
@@ -763,9 +766,14 @@ function nextPurchaseCost(
     botState: ConquestBotState,
     tiers: readonly string[],
     gameData: GameDataInterface,
+    hullCostOverride?: number,
 ): number {
-    const canUpgradeHull = botState.tier + 1 < tiers.length;
-    const hullCost = canUpgradeHull ? upgradeCostForTier(botState.tier) : Infinity;
+    const canUpgradeHull = hullCostOverride !== undefined
+        ? Number.isFinite(hullCostOverride)
+        : (botState.tier + 1 < tiers.length);
+    const hullCost = hullCostOverride !== undefined
+        ? hullCostOverride
+        : (canUpgradeHull ? upgradeCostForTier(botState.tier) : Infinity);
     if (botState.tier === 0) {
         return hullCost;
     }
@@ -963,6 +971,7 @@ function pickBestSafePlanet(params: {
     forHarvest?: boolean;
     isMega?: boolean;
     marketMultiplierForPlanet?: (planetId: string, commodity: string) => number;
+    selfProtection?: ArenaProtectionStatus;
 }): ConquestSystemPlanet | undefined {
     const {
         systemPlanets,
@@ -974,6 +983,7 @@ function pickBestSafePlanet(params: {
         requireSellableForBot,
         forHarvest = false,
         isMega = false,
+        selfProtection,
     } = params;
 
     let best: ConquestSystemPlanet | undefined;
@@ -987,6 +997,7 @@ function pickBestSafePlanet(params: {
             if (planet.isStation || planet.inhabited) continue;
         } else {
             if (!planet.canLand || !planet.inhabited) continue;
+            if (isPlanetHostileToStatus(selfProtection, planet.id)) continue;
         }
 
         if (requireSellableForBot && totalCarriedCargoTons(requireSellableForBot) > 0) {
@@ -1684,11 +1695,21 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
             }
         }
 
+        const selfProtection = botEntity.components.get(ArenaProtectionComponent);
         const botIdForTelemetry = botState.botId ?? botUuid;
         const cargoCap = botCargoCapacity(selfShipData, botState.tier);
         const carriedTons = totalCarriedCargoTons(botState);
         const cargoFillRatio = cargoCap > 0 ? carriedTons / cargoCap : 0;
-        const minUpgradeCost = nextPurchaseCost(botState, tiers, gameData);
+        const hasMegaHubCatalog = isMega && systemPlanets.some(p => p.inhabited && getMegaHubSpec(p.id) !== undefined);
+        const nextHullUpgradeCost = hasMegaHubCatalog
+            ? estimateNextMegaHubShipNetCost(gameData, selfShipData, botState.ownedOutfits)
+            : (botState.tier + 1 < tiers.length ? upgradeCostForTier(botState.tier) : Infinity);
+        const minUpgradeCost = nextPurchaseCost(
+            botState,
+            tiers,
+            gameData,
+            hasMegaHubCatalog ? nextHullUpgradeCost : undefined,
+        );
         const estimatedCargoCredits = estimateCarriedCargoValue(botState);
 
         // Helper: trigger retreat cleanly with telemetry and squad rally
@@ -1854,8 +1875,21 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     selfShipData,
                     selfProfile,
                     cargoCap,
+                    planet,
+                    isMega,
                     maxPurchases: rosterBot ? 4 : 1,
                     weights: getMacroWeightsForBot(botEntity, botState.botId, ruleset),
+                    telemetry,
+                })
+                : (isMega && getMegaHubSpec(planet.id))
+                ? buyBotUpgradesAtMegaHubHeuristic({
+                    botState,
+                    gameData,
+                    systemId,
+                    botId: botIdForTelemetry,
+                    planet,
+                    isMega: true,
+                    maxPurchases: rosterBot ? 4 : 1,
                     telemetry,
                 })
                 : buyBotUpgradesAtDock({
@@ -1868,7 +1902,22 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     telemetry,
                 });
             botState.upgradePending = false;
-            const postDockMinCost = nextPurchaseCost(botState, tiers, gameData);
+            const postDockShip = resolveBotShipData(
+                gameData,
+                botState.factionGovt,
+                botState.tier,
+                botState.archetype,
+                botState.shipId,
+            );
+            const postDockHullCost = hasMegaHubCatalog
+                ? estimateNextMegaHubShipNetCost(gameData, postDockShip, botState.ownedOutfits)
+                : (botState.tier + 1 < tiers.length ? upgradeCostForTier(botState.tier) : Infinity);
+            const postDockMinCost = nextPurchaseCost(
+                botState,
+                tiers,
+                gameData,
+                hasMegaHubCatalog ? postDockHullCost : undefined,
+            );
             const shopperDeferredUpgrade = !hullUpgraded
                 && outfitsBought === 0
                 && Number.isFinite(postDockMinCost)
@@ -1942,6 +1991,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         tactical: tactical!,
                         selfRating: selfProfile.combatRating,
                         avoidPlanetId: planet.id,
+                        selfProtection,
                     });
                     nextMode = otherSafePlanet && !sameResourceId(otherSafePlanet.id, planet.id)
                         ? 'harvest'
@@ -2049,8 +2099,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
             );
             brain.avoidPlanetId = planet.id;
             brain.avoidPlanetUntil = time.time + 15_000;
-            const canUpgradeAgain = botState.tier + 1 < tiers.length
-                && botState.gatheredCredits >= upgradeCostForTier(botState.tier);
+            const canUpgradeAgain = Number.isFinite(postDockHullCost)
+                && botState.gatheredCredits >= postDockHullCost;
             if (canUpgradeAgain) {
                 switchBotMode(botState, 'gather', false, brain);
             } else if (tactical!.bestWinnableTargetUuid && !retreatRecommended) {
@@ -2570,6 +2620,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         tactical,
                         selfRating: selfProfile.combatRating,
                         avoidPlanetId: brain.avoidPlanetId,
+                        selfProtection,
                     })
                     : undefined;
 
@@ -2610,7 +2661,13 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 }
 
                 // Route to the safest landable planet in-system to dock & heal gradually!
-                const destPlanet = safePlanet ?? (canDockInCurrentSystem && closestPlanet.canLand ? closestPlanet : undefined);
+                const destPlanet = safePlanet ?? (
+                    canDockInCurrentSystem
+                    && closestPlanet.canLand
+                    && !isPlanetHostileToStatus(selfProtection, closestPlanet.id)
+                        ? closestPlanet
+                        : undefined
+                );
                 if (!destPlanet) {
                     // No landable/friendly planet and no jump link: evade defensively away from threats!
                     steerBotWithContextEvasion({
@@ -2695,6 +2752,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                             tactical,
                             selfRating: selfProfile.combatRating,
                             avoidPlanetId: destPlanet.id,
+                            selfProtection,
                         });
                         if (otherSafe && !sameResourceId(otherSafe.id, destPlanet.id)) {
                             brain.retreatPlanetId = otherSafe.id;
@@ -2796,6 +2854,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         destPlanet
                         && (
                             !isPlanetSafeForBot(destPlanet, tactical, selfProfile.combatRating)
+                            || isPlanetHostileToStatus(selfProtection, destPlanet.id)
                             || (carriedTons > 0 && sellableCargoTonsAtPlanet(botState, destPlanet.id) <= 0)
                             || (isMega && carriedTons > 0 && hasLocalOversupplyCargoForPlanet(botState, destPlanet, systemPlanets, true))
                         )
@@ -2813,6 +2872,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                             requireSellableForBot: carriedTons > 0 ? botState : undefined,
                             isMega,
                             marketMultiplierForPlanet: rawMarketMultiplierForPlanet,
+                            selfProtection,
                         });
                     }
                 }
@@ -2898,7 +2958,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     || (carriedTons > 0 && botState.gatheredCredits + estimatedCargoCredits >= minUpgradeCost)
                 ) {
                     clearBotHarvestBeam(botEntity, botUuid, runtime);
-                    botState.upgradePending = botState.gatheredCredits >= upgradeCostForTier(botState.tier);
+                    botState.upgradePending = Number.isFinite(nextHullUpgradeCost)
+                        && botState.gatheredCredits >= nextHullUpgradeCost;
                     switchBotMode(botState, 'haul', false, brain);
                     break;
                 }
@@ -3131,8 +3192,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
 
                 // 1. Check if ready to upgrade hull or sell cargo at a planet!
                 const canAffordHull = !landingOnCooldown
-                    && botState.tier + 1 < tiers.length
-                    && botState.gatheredCredits >= upgradeCostForTier(botState.tier);
+                    && Number.isFinite(nextHullUpgradeCost)
+                    && botState.gatheredCredits >= nextHullUpgradeCost;
                 const canAffordPurchase = !landingOnCooldown
                     && Number.isFinite(minUpgradeCost)
                     && botState.gatheredCredits >= minUpgradeCost;
@@ -3161,6 +3222,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         requireSellableForBot: carriedTons > 0 ? botState : undefined,
                         isMega,
                         marketMultiplierForPlanet: rawMarketMultiplierForPlanet,
+                        selfProtection,
                     });
                     // Direct dock check if already right on the planet (keeps single-step upgrade test crisp!)
                     if (
@@ -3487,7 +3549,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     }
 
                     const noseAngleDiff = Math.abs(movement.rotation.distanceTo(leadAngle).angle);
-                    const canFireForward = inFiringEnvelope && noseAngleDiff <= 0.24;
+                    const inFfaSentryZone = isFfa && Boolean(selfProtection?.safeOrbit);
+                    const canFireForward = !inFfaSentryZone && inFiringEnvelope && noseAngleDiff <= 0.24;
                     if (weapons) {
                         for (const [wId, w] of weapons) {
                             const wData = gameData.data.Weapon.getCached(wId);
@@ -3497,7 +3560,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                                 wData && wData.ammoType !== 'unlimited' && wData.ammoType[0] !== 'energy',
                             );
                             if (w.target !== closestRockUuid) w.target = closestRockUuid;
-                            const nextFiring = !usesAmmo && (
+                            const nextFiring = !inFfaSentryZone && !usesAmmo && (
                                 canFireForward
                                 || Boolean(isTurret && dist <= Math.max(260, effRange * 0.95))
                             );
@@ -3710,8 +3773,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 // Cash in bounties / cargo to climb hull tiers & buy outfits when affordable,
                 // but finish active close-range dogfights instead of abruptly disengaging mid-duel!
                 const canAffordNextHull = !landingOnCooldown
-                    && botState.tier + 1 < tiers.length
-                    && botState.gatheredCredits >= upgradeCostForTier(botState.tier);
+                    && Number.isFinite(nextHullUpgradeCost)
+                    && botState.gatheredCredits >= nextHullUpgradeCost;
                 const canAffordAnyPurchase = !landingOnCooldown
                     && Number.isFinite(minUpgradeCost)
                     && botState.gatheredCredits >= minUpgradeCost;

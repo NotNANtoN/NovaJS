@@ -1643,6 +1643,14 @@ export const ShootAllWeaponsAI = new System({
         );
         const nowMs = time?.time ?? 0;
 
+        // Under the orbital sentry perimeter rules, discharging any non-PD weapon inside
+        // an inhabited port's 220u safe-orbit triggers Warning EMP -> 15s hostile defense &
+        // landing denial. Hold fire cleanly in FFA safe-orbit so bots never suicide to sentries.
+        if (isFfa && selfEntity.components.get(ArenaProtectionComponent)?.safeOrbit) {
+            stopAllWeapons(weapons, true);
+            return;
+        }
+
         const selfOwnerUuid = resolveEntityFleetOwner(entities, selfEntity);
         const selfTier = resolveEffectiveAttackerTier(entities, selfEntity);
         const targetUuid = target.target;

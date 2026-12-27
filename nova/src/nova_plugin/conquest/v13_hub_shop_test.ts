@@ -13,6 +13,9 @@ import { getDefaultOutfitData } from 'novadatainterface/OutfitData';
 import { getDefaultShipData } from 'novadatainterface/ShipData';
 import { getDefaultProjectileWeaponData } from 'novadatainterface/WeaponData';
 import {
+    ArenaProtectionComponent,
+} from '../arena_protection_component';
+import {
     ConquestBotBrain,
     ConquestBotState,
     estimateHullCombatTier,
@@ -25,6 +28,7 @@ import { Stat } from '../stat';
 import { WeaponsState, WeaponsStateComponent } from '../weapons_state';
 import { applyConquestBotHullAndOutfitsSync } from './bot_spawning';
 import {
+    buyBotUpgradesAtMegaHubHeuristic,
     buyBotUpgradesWithUnifiedShopper,
     syncBotLiveAmmoOnDock,
 } from './rl_tactical_bridge';
@@ -777,5 +781,185 @@ describe('v13 Hub-Aware Routing, Live Ammo Persistence, Cambrian Fix & Bot Outfi
             out: new Float32Array(UNIFIED_V13_OBS_DIM),
         });
         expect(packed.obs[60]).toBe(1);
+    });
+
+    it('enforces real-retail Sol Hub ship & outfit pricing for Heuristic bots in ffa_mega (no cheap legacy ladder)', () => {
+        const gd = new MockGameData();
+        const shuttle = {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            name: 'Shuttle',
+            cost: 25_000,
+            outfits: {},
+            physics: { ...getDefaultShipData().physics, freeMass: 15 },
+        };
+        const blaster = {
+            ...getDefaultProjectileWeaponData(),
+            id: 'nova:130',
+            name: 'Light Blaster',
+            reload: 200,
+            damage: { ...getDefaultProjectileWeaponData().damage, shield: 15, armor: 15 },
+        };
+        const blasterOutfit = {
+            ...getDefaultOutfitData(),
+            id: 'nova:128',
+            name: 'Light Blaster',
+            price: 12_000,
+            max: 4,
+            flags: 0x0001,
+            weapons: { 'nova:130': 1 },
+            physics: { ...getDefaultOutfitData().physics, freeMass: 3 },
+        };
+        const escapePod = {
+            ...getDefaultOutfitData(),
+            id: 'nova:188',
+            name: 'Escape Pod',
+            price: 25_000,
+            max: 1,
+            isEscapePod: true,
+            physics: { ...getDefaultOutfitData().physics, freeMass: 2 },
+        };
+        const starbridge = {
+            ...getDefaultShipData(),
+            id: 'nova:133',
+            name: 'Starbridge',
+            cost: 1_600_000,
+            maxGuns: 4,
+            maxTurrets: 2,
+            outfits: { 'nova:128': 2 },
+            physics: { ...getDefaultShipData().physics, freeMass: 60 },
+        };
+        gd.data.Weapon.map.set('nova:130', blaster);
+        gd.data.Outfit.map.set('nova:128', blasterOutfit);
+        gd.data.Outfit.map.set('nova:188', escapePod);
+        gd.data.Ship.map.set('nova:128', shuttle);
+        gd.data.Ship.map.set('nova:133', starbridge);
+
+        const earth: ConquestSystemPlanet = {
+            id: 'nova:128',
+            name: 'Earth',
+            position: new Position(0, 0),
+            radius: 50,
+            inhabited: true,
+            canLand: true,
+            isStation: false,
+        };
+
+        // With 180k credits (enough for legacy Tier 5 ladder!), Shuttle MUST NOT get a free/cheap Starbridge!
+        const poorBot = makeBotState({
+            botId: 'heur-poor',
+            tier: 0,
+            shipId: 'nova:128',
+            gatheredCredits: 180_000,
+        });
+        const rPoor = buyBotUpgradesAtMegaHubHeuristic({
+            botState: poorBot,
+            gameData: gd,
+            systemId: 'nova:128',
+            botId: 'heur-poor',
+            planet: earth,
+            isMega: true,
+        });
+        expect(rPoor.hullUpgraded).toBeFalse();
+        expect(poorBot.tier).toBe(0);
+        expect(poorBot.shipId).toBe('nova:128');
+
+        // With 1.62M credits (real Starbridge cost 1.6M - 20k trade-in = 1.58M + 25k Escape Pod!), buys Starbridge + Escape Pod!
+        const richBot = makeBotState({
+            botId: 'heur-rich',
+            tier: 0,
+            shipId: 'nova:128',
+            gatheredCredits: 1_620_000,
+        });
+        const rRich = buyBotUpgradesAtMegaHubHeuristic({
+            botState: richBot,
+            gameData: gd,
+            systemId: 'nova:128',
+            botId: 'heur-rich',
+            planet: earth,
+            isMega: true,
+        });
+        expect(rRich.hullUpgraded).toBeTrue();
+        expect(richBot.shipId).toBe('nova:133');
+        expect(richBot.ownedOutfits?.['nova:188']).toBe(1);
+        expect(richBot.ownedOutfits?.['nova:128']).toBe(1);
+        expect(richBot.gatheredCredits).toBe(3_000);
+    });
+
+    it('surfaces 3-state orbital sentry rules in Unified obs (220u empty-space no-fire, hostile landing denial, warning state)', () => {
+        const gd = new MockGameData();
+        const viper = {
+            ...getDefaultShipData(),
+            id: 'nova:167',
+            name: 'Viper',
+            cost: 120_000,
+            outfits: {},
+        };
+        gd.data.Ship.map.set('nova:167', viper);
+        const prof = evaluateShipCombatProfile({ shipId: 'nova:167', botTier: 2, shipData: viper, gameData: gd });
+        const planets: ConquestSystemPlanet[] = [
+            { id: 'nova:128', name: 'Earth', position: new Position(120, 0), radius: 50, inhabited: true, canLand: true, isStation: false },
+            { id: 'nova:158', name: 'Mars', position: new Position(900, 0), radius: 50, inhabited: true, canLand: true, isStation: false },
+        ];
+        const botEnt = new Entity('bot-sentry');
+        botEnt.components.set(ArenaProtectionComponent, {
+            spawnProtected: false,
+            safeOrbit: true,
+            portAggroSec: 12,
+            portAggroPlanetIds: ['nova:128'],
+            portWarnPlanetId: 'nova:158',
+            portWarnSec: 9,
+        });
+        const packed = packUnifiedFfaObservation({
+            botEntity: botEnt,
+            botUuid: 'bot-sentry',
+            botState: makeBotState({ botId: 'bot-s', tier: 2, shipId: 'nova:167', gatheredCredits: 50_000 }),
+            brain: makeBrain(),
+            movement: {
+                position: new Position(0, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            },
+            physics: makeShipPhysics(viper),
+            weapons: new Map(),
+            outfits: new Map(),
+            selfProfile: prof,
+            selfShieldRatio: 1,
+            selfArmorRatio: 1,
+            cargoCap: 20,
+            carriedTons: 0,
+            estimatedCargoCredits: 0,
+            nextHullCost: 500_000,
+            minOutfitCost: 25_000,
+            nowMs: 1_000,
+            ffaRankNorm: 0.5,
+            hostileShips: [],
+            projectiles: [],
+            asteroids: [],
+            ores: [],
+            systemPlanets: planets,
+            obsDim: UNIFIED_V13_OBS_DIM,
+            selfShipData: viper,
+            entities: new Map([['bot-sentry', botEnt]]),
+            gameData: gd,
+            out: new Float32Array(UNIFIED_V13_OBS_DIM),
+        });
+        // 0 ships present, yet obs[60] MUST be 1 inside 220u!
+        expect(packed.obs[60]).toBe(1);
+        // bestSafe & bestMkt MUST route away from red-hostile Earth to peaceful/warned Mars!
+        expect(packed.bestSafePlanet?.id).toBe('nova:158');
+        expect(packed.bestMarketPlanet?.id).toBe('nova:158');
+        // Planet 0 = Earth (120u away, hostile): canLand=0, danger=1.5, portConflict=-1
+        const earthOff = UNIFIED_V13_PLANET_CNT_OFF + 1;
+        expect(packed.obs[earthOff + 5]).toBe(0);
+        expect(packed.obs[earthOff + 7]).toBe(1.5);
+        expect(packed.obs[earthOff + 11]).toBe(-1);
+        // Planet 1 = Mars (900u away, warned): danger>=0.85, portConflict=-0.5
+        const marsOff = earthOff + UNIFIED_V13_PLANET_DIM;
+        expect(packed.obs[marsOff + 7]).toBeGreaterThanOrEqual(0.85);
+        expect(packed.obs[marsOff + 11]).toBe(-0.5);
     });
 });

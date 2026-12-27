@@ -166,12 +166,26 @@ export function buyBotUpgradesWithNeuralShopper(params: {
     selfShipData: ShipData | undefined;
     selfProfile: ShipCombatProfile;
     cargoCap: number;
+    planet?: ConquestSystemPlanet;
+    isMega?: boolean;
     maxPurchases?: number;
     matchTimeRemainingNorm?: number;
     creditsPerMinNorm?: number;
     weights?: MacroPolicyRuntime;
     telemetry?: ConquestTelemetryHook;
 }): { hullUpgraded: boolean; outfitsBought: number } {
+    if (params.isMega && params.planet && getMegaHubSpec(params.planet.id)) {
+        return buyBotUpgradesAtMegaHubHeuristic({
+            botState: params.botState,
+            gameData: params.gameData,
+            systemId: params.systemId,
+            botId: params.botId,
+            planet: params.planet,
+            isMega: true,
+            maxPurchases: params.maxPurchases,
+            telemetry: params.telemetry,
+        });
+    }
     const {
         botState,
         tiers,
@@ -1072,6 +1086,198 @@ export function buyBotUpgradesWithUnifiedShopper(params: {
             isMega,
         });
     }
+
+    return { hullUpgraded, outfitsBought };
+}
+
+/**
+ * Real-retail Sol Mega-System shopping for Heuristic (and legacy 3-brain) bots:
+ * enforces exact human & Unified-RL economy parity (80% hull trade-in, real retail
+ * ship & outfit prices, mass/hardpoint limits, Escape Pod insurance, Vell-os
+ * attunement licenses + same-dock manifestation, and hub-specific ammo refills).
+ */
+export function buyBotUpgradesAtMegaHubHeuristic(params: {
+    botState: ConquestBotState;
+    gameData: GameDataInterface;
+    systemId: string;
+    botId: string;
+    planet: ConquestSystemPlanet;
+    isMega: boolean;
+    maxPurchases?: number;
+    telemetry?: ConquestTelemetryHook;
+}): { hullUpgraded: boolean; outfitsBought: number } {
+    const {
+        botState,
+        gameData,
+        systemId,
+        botId,
+        planet,
+        isMega,
+        maxPurchases = 4,
+        telemetry,
+    } = params;
+    let hullUpgraded = false;
+    let outfitsBought = 0;
+    let maxIter = maxPurchases;
+    const boughtThisDock = new Set<string>();
+
+    for (let iter = 0; iter < maxIter; iter++) {
+        const curShip = resolveBotShipData(
+            gameData,
+            botState.factionGovt,
+            botState.tier,
+            botState.archetype,
+            botState.shipId,
+        );
+        const curCost = curShip?.cost ?? 10_000;
+        const curTier = curShip ? estimateHullCombatTier(curShip.id, botState.tier) : botState.tier;
+        const isVellos = isVellosBotHull(curShip?.id);
+
+        const candidates = hullUpgraded
+            ? []
+            : (discoverMegaHubShipCandidates(
+                gameData,
+                planet.id,
+                curShip,
+                botState.ownedOutfits,
+                botState.gatheredCredits,
+            ) ?? []);
+
+        const hubOut = discoverMegaHubOutfits(
+            gameData,
+            planet.id,
+            curShip,
+            botState.ownedOutfits,
+            botState.gatheredCredits,
+            botState.soldStockOutfits,
+        );
+
+        // 1. On Tier 1+ non-Vell-os hulls, always insure with an Escape Pod first if available!
+        if (curTier >= 1 && !isVellos && (botState.ownedOutfits?.['nova:188'] ?? 0) === 0 && hubOut) {
+            const podEntry = hubOut.outfits.find(o => o.outfit.id === 'nova:188' || o.outfit.isEscapePod);
+            if (podEntry && botState.gatheredCredits >= podEntry.outfit.price) {
+                const price = Math.max(1, podEntry.outfit.price);
+                botState.gatheredCredits -= price;
+                const nextOwned = { ...(botState.ownedOutfits ?? {}) };
+                nextOwned[podEntry.outfit.id] = (nextOwned[podEntry.outfit.id] ?? 0) + 1;
+                botState.ownedOutfits = nextOwned;
+                boughtThisDock.add(podEntry.outfit.id);
+                outfitsBought++;
+                telemetry?.onOutfitPurchased?.(systemId, botId, podEntry.outfit.id, price);
+                continue;
+            }
+        }
+
+        // 2. Buy strongest affordable armed real-retail hull upgrade at this Sol hub!
+        const bestShip = candidates[0];
+        if (bestShip && botState.gatheredCredits >= bestShip.netCost) {
+            const meaningfulStep = curTier === 0
+                || bestShip.tier > curTier
+                || bestShip.ship.cost >= curCost * 1.25;
+            if (meaningfulStep) {
+                const fromTier = botState.tier;
+                botState.gatheredCredits -= bestShip.netCost;
+                botState.shipId = bestShip.ship.id;
+                botState.tier = estimateHullCombatTier(bestShip.ship.id, botState.tier);
+                const preserved: Record<string, number> = {};
+                if (botState.ownedOutfits) {
+                    for (const [k, v] of Object.entries(botState.ownedOutfits)) {
+                        if (k.startsWith('conquest:vellos_') && v > 0) preserved[k] = v;
+                    }
+                }
+                if (bestShip.ship.id === 'nova:175') {
+                    preserved['nova:224'] = Math.max(preserved['nova:224'] ?? 0, 1);
+                    preserved['nova:336'] = Math.max(preserved['nova:336'] ?? 0, 1);
+                    preserved['nova:226'] = Math.max(preserved['nova:226'] ?? 0, 3);
+                }
+                botState.ownedOutfits = Object.keys(preserved).length > 0 ? preserved : undefined;
+                botState.soldStockOutfits = undefined;
+                botState.ammoOverrides = undefined;
+                hullUpgraded = true;
+                telemetry?.onHullUpgraded?.(
+                    systemId,
+                    botId,
+                    fromTier,
+                    botState.tier,
+                    bestShip.ship.id,
+                );
+                continue;
+            }
+        }
+
+        // 3. Tier 0 Shuttles save to upgrade out of the Shuttle instead of buying stripped junk outfits.
+        if (curTier === 0 || !hubOut || hubOut.outfits.length === 0) {
+            break;
+        }
+
+        // 4. Smart real-retail outfit selection: prioritize Vell-os licenses, Cloaks, Conquest gear,
+        //    and hub weapons/defenses while saving toward higher-tier warships.
+        const nextHullCost = estimateNextMegaHubShipNetCost(gameData, curShip, botState.ownedOutfits);
+        const saveFrac = botState.personality === 'upgrader' ? 0.52 : 0.68;
+        const savingForHull = Number.isFinite(nextHullCost)
+            && botState.gatheredCredits >= nextHullCost * saveFrac;
+        let ownedNonPod = 0;
+        for (const [oid, cnt] of Object.entries(botState.ownedOutfits ?? {})) {
+            if (cnt > 0 && oid !== 'nova:188' && !oid.startsWith('conquest:vellos_')) {
+                ownedNonPod += cnt;
+            }
+        }
+        const maxDesiredOutfits = Math.min(10, 2 + curTier * 2);
+
+        let pickedOutfit: OutfitData | undefined;
+        for (let i = 0; i < hubOut.outfits.length; i++) {
+            const entry = hubOut.outfits[i]!;
+            const od = entry.outfit;
+            if (boughtThisDock.has(od.id) && !od.weapons) continue;
+            const isVellosLic = od.id.startsWith('conquest:vellos_');
+            const isPrioritySpecial = isVellosLic
+                || Boolean(od.cloak)
+                || od.isEscapePod
+                || od.id === 'nova:188'
+                || (curTier <= 3 && od.id === 'conquest:mining_tractor');
+            if (isPrioritySpecial) {
+                pickedOutfit = od;
+                break;
+            }
+            if (ownedNonPod >= maxDesiredOutfits) continue;
+            if (savingForHull && od.price > botState.gatheredCredits * 0.28) continue;
+            const hasWeapon = Boolean(od.weapons && Object.keys(od.weapons).length > 0);
+            if (!hasWeapon && entry.ownedCount >= 2) continue;
+            pickedOutfit = od;
+            break;
+        }
+
+        if (!pickedOutfit || botState.gatheredCredits < pickedOutfit.price) {
+            break;
+        }
+        const price = Math.max(1, pickedOutfit.price);
+        botState.gatheredCredits -= price;
+        const nextOwned = { ...(botState.ownedOutfits ?? {}) };
+        nextOwned[pickedOutfit.id] = (nextOwned[pickedOutfit.id] ?? 0) + 1;
+        botState.ownedOutfits = nextOwned;
+        boughtThisDock.add(pickedOutfit.id);
+        outfitsBought++;
+        if (pickedOutfit.id.startsWith('conquest:vellos_')) {
+            hullUpgraded = false;
+            maxIter = Math.min(maxIter + 1, maxPurchases + 2);
+        }
+        telemetry?.onOutfitPurchased?.(systemId, botId, pickedOutfit.id, price);
+    }
+
+    const finalShip = resolveBotShipData(
+        gameData,
+        botState.factionGovt,
+        botState.tier,
+        botState.archetype,
+        botState.shipId,
+    );
+    refillBotOwnedWeaponAmmo({
+        botState,
+        curShip: finalShip,
+        planet,
+        gameData,
+        isMega,
+    });
 
     return { hullUpgraded, outfitsBought };
 }

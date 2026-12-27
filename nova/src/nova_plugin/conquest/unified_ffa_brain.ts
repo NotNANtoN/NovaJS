@@ -31,6 +31,8 @@ import {
     ARENA_PORT_DEFENSE_ORBIT_RADIUS,
     ARENA_PORT_DEFENSE_RANGE,
     ArenaProtectionComponent,
+    isPlanetHostileToStatus,
+    isPlanetWarningStatus,
 } from '../arena_protection_component';
 import { CloakDeviceComponent, CloakStateComponent } from '../cloaking_plugin';
 import {
@@ -1885,6 +1887,10 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         ? p.botState.carriedCargo[0]!.commodity
         : 'Platinum';
 
+    const selfProt = p.botEntity.components.get(ArenaProtectionComponent);
+    const hasPortAggro = Boolean(selfProt?.portAggroSec && selfProt.portAggroSec > 0);
+    const hasPortWarn = Boolean(selfProt?.portWarnSec && selfProt.portWarnSec > 0);
+
     for (let i = 0; i < p.systemPlanets.length; i++) {
         const pl = p.systemPlanets[i]!;
         const dx = wrappedDelta(posX, pl.position.x);
@@ -1894,9 +1900,11 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         const dangerRatio = danger / Math.max(1, p.selfProfile.combatRating);
         if (pl.canLand && pl.inhabited) {
             if (d < nearestInhabitedDist) nearestInhabitedDist = d;
+            const plHostile = isPlanetHostileToStatus(selfProt, pl.id);
+            const hostilePen = plHostile ? 12_000 : 0;
             const mult = p.marketMultiplierForPlanet ? p.marketMultiplierForPlanet(pl.id, topCommodity) : 1;
             const localOversupplyPen = (p.carriedTons > 0 && mult < 0.35) ? 5_000 : 0;
-            const mktScore = mult * 4_500 - d * 0.40 - dangerRatio * 750 - localOversupplyPen;
+            const mktScore = mult * 4_500 - d * 0.40 - dangerRatio * 750 - localOversupplyPen - hostilePen;
             if (mktScore > bestMktScore) {
                 bestMktScore = mktScore;
                 bestMkt = pl;
@@ -1904,13 +1912,13 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
             }
             // Healthy loaded haulers also avoid -90% local oversupply hubs on bestSafe; wounded ships always pick closest shelter!
             const safeOversupplyPen = (p.carriedTons > 0 && out[5]! > 0.65 && mult < 0.35) ? 5_000 : 0;
-            const safeScore = -d - dangerRatio * 1_400 - safeOversupplyPen;
+            const safeScore = -d - dangerRatio * 1_400 - safeOversupplyPen - hostilePen;
             if (safeScore > bestSafeScore) {
                 bestSafeScore = safeScore;
                 bestSafe = pl;
             }
             const hub = getMegaHubSpec(pl.id);
-            if ((!hub || (hub.isMajorHub && hub.hasShipyard)) && d < bestHubShipyardDist) {
+            if ((!hub || (hub.isMajorHub && hub.hasShipyard)) && !plHostile && d < bestHubShipyardDist) {
                 bestHubShipyardDist = d;
                 bestHubShipyard = pl;
             }
@@ -1938,23 +1946,23 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         }
     }
 
-    const selfProt = p.botEntity.components.get(ArenaProtectionComponent);
-    const hasPortAggro = Boolean(selfProt?.portAggroSec && selfProt.portAggroSec > 0);
     if (bestMkt) {
         const dx = wrappedDelta(posX, bestMkt.position.x);
         const dy = wrappedDelta(posY, bestMkt.position.y);
         const d = Math.hypot(dx, dy);
         const invD = d > 1 ? 1 / d : 0;
         const landR = bestMkt.radius + 75;
+        const bestMktHostile = isPlanetHostileToStatus(selfProt, bestMkt.id);
+        const bestMktWarned = isPlanetWarningStatus(selfProt, bestMkt.id);
         const danger = (p.planetDangerMap?.get(bestMkt.id) ?? 0) / Math.max(1, p.selfProfile.combatRating);
         const egoDx = dx * cosT + dy * sinT;
         const egoDy = dx * sinT - dy * cosT;
         out[28] = clamp(egoDx / 2_500, -1.5, 1.5);
         out[29] = clamp(egoDy / 2_500, -1.5, 1.5);
         out[30] = clamp(d / 4_000, 0, 1.5);
-        out[31] = d <= landR ? 1 : 0;
+        out[31] = (d <= landR && !bestMktHostile) ? 1 : 0;
         out[32] = clamp(bestMktMult - 1, -0.5, 0.8);
-        out[33] = hasPortAggro ? 1.0 : clamp(danger, 0, 2) * 0.5;
+        out[33] = bestMktHostile ? 1.5 : bestMktWarned ? Math.max(0.85, clamp(danger, 0, 2) * 0.5) : clamp(danger, 0, 2) * 0.5;
         out[34] = bestMkt.isStation ? 1 : 0;
         // v3 explicit unit bearing + velocity alignment toward best market port (54..56)
         out[54] = egoDx * invD;
@@ -1967,14 +1975,16 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         const d = Math.hypot(dx, dy);
         const invD = d > 1 ? 1 / d : 0;
         const landR = bestSafe.radius + 75;
+        const bestSafeHostile = isPlanetHostileToStatus(selfProt, bestSafe.id);
+        const bestSafeWarned = isPlanetWarningStatus(selfProt, bestSafe.id);
         const danger = (p.planetDangerMap?.get(bestSafe.id) ?? 0) / Math.max(1, p.selfProfile.combatRating);
         const egoDx = dx * cosT + dy * sinT;
         const egoDy = dx * sinT - dy * cosT;
         out[35] = clamp(egoDx / 2_500, -1.5, 1.5);
         out[36] = clamp(egoDy / 2_500, -1.5, 1.5);
         out[37] = clamp(d / 4_000, 0, 1.5);
-        out[38] = d <= landR ? 1 : 0;
-        out[39] = hasPortAggro ? 1.0 : clamp(danger, 0, 2) * 0.5;
+        out[38] = (d <= landR && !bestSafeHostile) ? 1 : 0;
+        out[39] = bestSafeHostile ? 1.5 : bestSafeWarned ? Math.max(0.85, clamp(danger, 0, 2) * 0.5) : clamp(danger, 0, 2) * 0.5;
         // v3 explicit unit bearing toward safest port (57..58)
         out[57] = egoDx * invD;
         out[58] = egoDy * invD;
@@ -2093,10 +2103,14 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
     }
     if (isV12) {
         // v12 Sol-Hub & Capability Core features (60..67):
-        // out[60] is razor-sharp port-defense fire hazard (active port aggro, own ship inside 220u safeOrbit, or safeOrbit ship in forward weapon cone)
+        // out[60] is razor-sharp 3-state orbital sentry no-fire hazard:
+        // active hostile aggro, yellow warning, inside/entering any inhabited 220u sentry perimeter
+        // (even with 0 ships around!), or any safeOrbit ship inside weapon/bay/secondary range.
         out[60] = (
             hasPortAggro
+            || hasPortWarn
             || Boolean(selfProt?.safeOrbit)
+            || nearestInhabitedDist <= ARENA_PORT_DEFENSE_ORBIT_RADIUS + 30
             || anySafeOrbitShipInWeaponRange
         ) ? 1 : 0;
         out[61] = p.botEntity.components.get(CloakDeviceComponent)?.canCloak ? 1 : 0;
@@ -2486,6 +2500,8 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
                 ? computeWeightedMarketMult(p.botState, pl.id, p.marketMultiplierForPlanet)
                 : (p.marketMultiplierForPlanet ? p.marketMultiplierForPlanet(pl.id, topCommodity) : 1))
             : 1;
+        const plHostile = pl.inhabited && isPlanetHostileToStatus(selfProt, pl.id);
+        const plWarned = pl.inhabited && !plHostile && isPlanetWarningStatus(selfProt, pl.id);
         const danger = (p.planetDangerMap?.get(pl.id) ?? 0) / Math.max(1, p.selfProfile.combatRating);
         const landR = pl.inhabited ? pl.radius + 75 : planetaryHarvestMaxRange(pl.radius);
         const b = planetDataOff + k * plDim;
@@ -2494,9 +2510,13 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         out[b + 2] = egoDx * invD;
         out[b + 3] = egoDy * invD;
         out[b + 4] = clamp(d / 4_000, 0, 1.5);
-        out[b + 5] = d <= landR ? 1 : 0;
+        out[b + 5] = (d <= landR && !plHostile) ? 1 : 0;
         out[b + 6] = clamp(mult - 1, -0.95, 1.0);
-        out[b + 7] = (hasPortAggro && d <= 850) ? 1.0 : clamp(danger, 0, 2) * 0.5;
+        out[b + 7] = plHostile
+            ? 1.5
+            : plWarned
+                ? Math.max(0.85, clamp(danger, 0, 2) * 0.5)
+                : clamp(danger, 0, 2) * 0.5;
         out[b + 8] = pl.inhabited ? (pl.isStation ? 1.0 : 0.5) : -1.0;
         if (isV12) {
             if (pl.inhabited) {
@@ -2504,8 +2524,11 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
                 out[b + 9] = !hub ? 1.0 : (hub.isMajorHub ? 1.0 : hub.hasShipyard ? 0.5 : 0.0);
                 out[b + 10] = hubFactionCodeForPlanet(pl.id);
                 if (isV13) {
-                    // Clean uncorrupted pl[11]: port fire conflict ONLY; pl[12..15]: real hub ammo/ship/outfit routing!
-                    out[b + 11] = (d <= ARENA_PORT_DEFENSE_RANGE && anyShipWithin950) ? -1.0 : 0.0;
+                    // Exact 3-state orbital sentry signal: -1.0 when planet is hostile OR ship is inside its 220u sentry perimeter
+                    // (any weapon discharge inside 220u triggers EMP/hostility even with 0 ships!), -0.5 on active warning.
+                    out[b + 11] = (plHostile || d <= ARENA_PORT_DEFENSE_RANGE)
+                        ? -1.0
+                        : plWarned ? -0.5 : 0.0;
                     let refillMatch = 0;
                     if (v13DepletedAmmoIds.length > 0 && (!hub || hub.hasOutfitter)) {
                         for (let j = 0; j < v13DepletedAmmoIds.length; j++) {
@@ -2639,6 +2662,22 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         if (!isInv && (hs.isDisabled || ratio < 0.85 || hs.hpRatio < 0.45)) {
             const oppVal = prox * (hs.isDisabled ? 1.2 : 0.8);
             out[rOff + 2] = Math.min(1.5, out[rOff + 2]! + oppVal);
+        }
+    }
+    if (hasPortAggro) {
+        for (let i = 0; i < p.systemPlanets.length; i++) {
+            const pl = p.systemPlanets[i]!;
+            if (!pl.inhabited || !isPlanetHostileToStatus(selfProt, pl.id)) continue;
+            const dx = wrappedDelta(posX, pl.position.x);
+            const dy = wrappedDelta(posY, pl.position.y);
+            const d = Math.hypot(dx, dy);
+            if (d > 440) continue;
+            const egoDx = dx * cosT + dy * sinT;
+            const egoDy = dx * sinT - dy * cosT;
+            const sec = egoAngleToRadarSector(egoDx, egoDy);
+            const rOff = radarOff + sec * UNIFIED_RADAR_CH;
+            const sentryDanger = d <= ARENA_PORT_DEFENSE_RANGE ? 1.5 : clamp((440 - d) / 220, 0.3, 1.4);
+            if (sentryDanger > out[rOff]!) out[rOff] = sentryDanger;
         }
     }
     if (p.dyingHazards) {

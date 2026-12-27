@@ -1154,6 +1154,8 @@ def evaluate_unified_tournament(
         "cloakAvailTicks": int(sum(r.get("cloakAvailTicks", 0) for r in res)),
         "cloakUseTicks": int(sum(r.get("cloakUseTicks", 0) for r in res)),
         "portDeaths": int(sum(r.get("portDeaths", 0) for r in res)),
+        "portWarns": int(sum(r.get("portWarns", 0) for r in res)),
+        "portAggros": int(sum(r.get("portAggros", 0) for r in res)),
         "podCount": int(sum(r.get("podCount", 0) for r in res)),
         "cloakCount": int(sum(r.get("cloakCount", 0) for r in res)),
         "wpnOutfitCount": int(sum(r.get("wpnOutfitCount", 0) for r in res)),
@@ -1183,6 +1185,8 @@ def format_eval_summary(ev: dict[str, Any]) -> str:
     ic = ev.get("intentCounts") or []
     fp = 100.0 * float(ev.get("firePriRate", 0.0))
     pd = int(ev.get("portDeaths", 0))
+    pa = int(ev.get("portAggros", 0))
+    pw = int(ev.get("portWarns", 0))
     pods = int(ev.get("podCount", 0))
     clks = int(ev.get("cloakCount", 0))
     wpns = int(ev.get("wpnOutfitCount", 0))
@@ -1195,7 +1199,7 @@ def format_eval_summary(ev: dict[str, Any]) -> str:
     sh_str = ",".join(f"{k.replace('nova:', '')}:{v}" for v, k in top_ships)
     parts.append(
         f"shop=[H:{sb['hull']} O:{sb['outfit']} S:{sb['save']}] dock={ev['dockUndocks']}/{ev['dockCalls']} "
-        f"fire={fp:.1f}% pD={pd} pod={pods} wpnO={wpns} cap={caps} clk={clk_str} hulls=[{sh_str}] int={ic}"
+        f"fire={fp:.1f}% pD={pd}(A:{pa}/W:{pw}) pod={pods} wpnO={wpns} cap={caps} clk={clk_str} hulls=[{sh_str}] int={ic}"
     )
     return " | ".join(parts)
 
@@ -2044,6 +2048,8 @@ def run_phase1_ppo(
         ch_sc = float(np.mean([x["avgScore"] for x in ch_rows])) if ch_rows else 0.0
         fire_pct = 100.0 * float(np.mean([r.get("firePriRate", 0.0) for r in res]))
         port_d = int(sum(r.get("portDeaths", 0) for r in res))
+        port_a = int(sum(r.get("portAggros", 0) for r in res))
+        port_w = int(sum(r.get("portWarns", 0) for r in res))
         sh_h = int(sum(r.get("shopBuys", {}).get("hull", 0) for r in res))
         sh_o = int(sum(r.get("shopBuys", {}).get("outfit", 0) for r in res))
         sh_s = int(sum(r.get("shopBuys", {}).get("save", 0) for r in res))
@@ -2062,7 +2068,7 @@ def run_phase1_ppo(
         print(
             f"[Phase 1] {tag} upd {upd:03d}/{total_updates} ({time.time()-t0:6.1f}s, roll {roll_s:.1f}s) | "
             f"fl={N:,} dk={dk_obs_t.shape[0]} sh={sh_cands_t.shape[0]}[H:{sh_h} O:{sh_o} S:{sh_s}{sell_s}] | "
-            f"UNI(sc={uni_sc:.0f} w={uni_w/1000:.1f}k T={uni_t:.2f} fire={fire_pct:.0f}% pD={port_d}) vs C5(sc={ch_sc:.0f}) | "
+            f"UNI(sc={uni_sc:.0f} w={uni_w/1000:.1f}k T={uni_t:.2f} fire={fire_pct:.0f}% pD={port_d}/A:{port_a}/W:{port_w}) vs C5(sc={ch_sc:.0f}) | "
             f"vf={vf_loss_sum/max(1,n_mb):.3f} kl={avg_kl:.4f} flip={flip_pct:.3f}%{diag_extra}",
             flush=True,
         )
@@ -2143,6 +2149,7 @@ def run_phase1_ppo(
                 + u_w / 200.0
                 + 40.0 * min(8.0, float(ev["unified"].get("kd", 0.0)))
                 - 30.0 * float(ev.get("portDeaths", 0))
+                - 2.0 * float(ev.get("portAggros", 0))
             )
             if ev_mid is not None:
                 m_u = ev_mid["unified"]
@@ -2153,6 +2160,7 @@ def run_phase1_ppo(
                     + 180.0 * min(4.0, float(m_u["kd"]))
                     + 280.0 * (float(m_u["wins"]) / max(1, args.eval_midgame_matches))
                     - 35.0 * float(ev_mid.get("portDeaths", 0)) * m_scale
+                    - 2.0 * float(ev_mid.get("portAggros", 0)) * m_scale
                 )
             if ev_endg is not None:
                 e_u = ev_endg["unified"]
@@ -2164,6 +2172,7 @@ def run_phase1_ppo(
                     + 260.0 * (float(e_u["wins"]) / max(1, args.eval_endgame_matches))
                     + 6.0 * min(40.0, float(ev_endg.get("wpnOutfitCount", 0)) * e_scale)
                     - 35.0 * float(ev_endg.get("portDeaths", 0)) * e_scale
+                    - 2.0 * float(ev_endg.get("portAggros", 0)) * e_scale
                 )
             # Save lightweight per-eval .pt (keep latest 12) so breakout checkpoints are never lost
             eval_pt = out_dir / f"eval_u{upd:04d}.pt"

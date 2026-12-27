@@ -283,6 +283,8 @@ interface BotTraj {
     lastKills: number;
     lastDeaths: number;
     lastHpRatio: number;
+    lastPortWarn: boolean;
+    lastPortAggro: boolean;
     lastEntityUuid: string;
     lastFlightTimeMs: number;
     lastDockEvalMs: number;
@@ -303,6 +305,8 @@ function makeBotTraj(): BotTraj {
         lastKills: 0,
         lastDeaths: 0,
         lastHpRatio: 1,
+        lastPortWarn: false,
+        lastPortAggro: false,
         lastEntityUuid: '',
         lastFlightTimeMs: -Infinity,
         lastDockEvalMs: -Infinity,
@@ -1329,6 +1333,8 @@ async function runPpoRollout(
     const pendingDeathFlag = new Map<string, boolean>();
     const megaWorld = sim.worlds.values().next().value;
     let portDeaths = 0;
+    let portWarns = 0;
+    let portAggros = 0;
     let firePriTicks = 0;
     let totalFlightTicks = 0;
     let cloakAvailTicks = 0;
@@ -1381,6 +1387,8 @@ async function runPpoRollout(
                         tr.lastTier = 0;
                         tr.lastOutfits = 0;
                         tr.lastHpRatio = 1;
+                        tr.lastPortWarn = false;
+                        tr.lastPortAggro = false;
                         tr.pendingNewEp = true;
                     }
                 }
@@ -1475,6 +1483,25 @@ async function runPpoRollout(
                     }
                 }
 
+                // Track exact 3-state orbital sentry escalations in BOTH rollout and deterministic eval!
+                let tickPortAggro = false;
+                let tickPortWarn = false;
+                let tickInSafeOrbit = false;
+                const rbTick = sim.matchController.getRosterBot(botId);
+                if (rbTick?.entityUuid) {
+                    const ent = (rbTick.systemId ? sim.worlds.get(rbTick.systemId) : megaWorld)?.entities.get(rbTick.entityUuid);
+                    const prot = ent?.components.get(ArenaProtectionComponent);
+                    if (prot?.portAggroSec && prot.portAggroSec > 0) tickPortAggro = true;
+                    if (prot?.portWarnSec && prot.portWarnSec > 0) tickPortWarn = true;
+                    if (prot?.safeOrbit) tickInSafeOrbit = true;
+                }
+                const newlyPortWarned = !tr.pendingNewEp && tickPortWarn && !tr.lastPortWarn;
+                const newlyPortAggroed = !tr.pendingNewEp && tickPortAggro && !tr.lastPortAggro;
+                if (newlyPortWarned) portWarns++;
+                if (newlyPortAggroed) portAggros++;
+                tr.lastPortWarn = tickPortWarn;
+                tr.lastPortAggro = tickPortAggro;
+
                 if (req.outBinPath) {
                     const dtSec = tr.lastFlightTimeMs === -Infinity
                         ? 0.05
@@ -1509,6 +1536,8 @@ async function runPpoRollout(
                             tr.lastTier = rb0.tier;
                             tr.lastOutfits = outfitCnt0;
                             tr.lastHpRatio = 0.5 * (obs[3]! + obs[4]!);
+                            tr.lastPortWarn = false;
+                            tr.lastPortAggro = false;
                             pendingKillRew.set(botId, 0);
                             pendingDmgRew.set(botId, 0);
                             pendingAstDmgRew.set(botId, 0);
@@ -1572,23 +1601,23 @@ async function runPpoRollout(
                             }
                             // Pure damage+kill trigger discipline (ZERO synthetic leadLockBonus so fire never drifts to 40%!)
                             const leadLockBonus = 0;
-                            let selfPortAggro = false;
-                            let selfInSafeOrbit = false;
-                            if (rb.entityUuid) {
-                                const ent = (rb.systemId ? sim.worlds.get(rb.systemId) : megaWorld)?.entities.get(rb.entityUuid);
-                                const prot = ent?.components.get(ArenaProtectionComponent);
-                                if (prot?.portAggroSec && prot.portAggroSec > 0) selfPortAggro = true;
-                                if (prot?.safeOrbit) selfInSafeOrbit = true;
-                            }
                             const firingAny = prev.sampledAct[3]! >= 0.5 || prev.sampledAct[4]! >= 0.5;
-                            if (selfInSafeOrbit && firingAny && prev.obs[shipCntOff]! > 0.5) {
-                                // Trigger discipline inside inhabited port safe-orbit around other ships
-                                disciplinePen -= 0.025;
+                            // New 3-state orbital sentry perimeter: ANY non-PD discharge inside 220u triggers
+                            // Warning EMP (1s jam) -> 15s hostile defense & landing denial, even with 0 ships around!
+                            if (tickInSafeOrbit && firingAny) {
+                                disciplinePen -= 0.04;
                             }
-                            if (selfPortAggro) {
-                                // Active Earth/Port defense battery retaliation!
-                                disciplinePen -= 0.06;
+                            if (newlyPortWarned) {
+                                disciplinePen -= 0.35;
                             }
+                            if (newlyPortAggroed) {
+                                disciplinePen -= 0.85;
+                            }
+                            if (tickPortAggro) {
+                                // Sentries fire ONLY inside 220u; extra penalty inside 220u teaches instant perimeter exit!
+                                disciplinePen -= tickInSafeOrbit ? 0.08 : 0.02;
+                            }
+                            void shipCntOff;
 
                             // Corona / perimeter hazard penalty directly from exact obs[26], obs[27]
                             let hazardPen = 0;
@@ -1958,6 +1987,8 @@ async function runPpoRollout(
         cloakAvailTicks,
         cloakUseTicks,
         portDeaths,
+        portWarns,
+        portAggros,
         finalShips,
         podCount,
         cloakCount,
