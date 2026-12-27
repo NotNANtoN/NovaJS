@@ -528,6 +528,7 @@ describe('FFA stability, authority, economy, controls, and UI bugfixes', () => {
         const cloaked = new Entity('cloak-ship')
             .addComponent(CombatAuthorityComponent, auth)
             .addComponent(PlayerStateComponent, auth.state)
+            .addComponent(CloakDeviceComponent, { canCloak: true })
             .addComponent(CloakStateComponent, { cloaked: true, transitionStartedAt: 0, alpha: 0.12 });
         world.entities.set('cloak-ship', cloaked);
         world.step();
@@ -902,6 +903,20 @@ describe('FFA stability, authority, economy, controls, and UI bugfixes', () => {
         }
         expect(server.entities.get('legit-cloaker')?.components.get(CloakStateComponent)?.cloaked).toBeTrue();
         expect(observer.entities.get('legit-cloaker')?.components.get(CloakStateComponent)?.cloaked).toBeTrue();
+
+        // Case D: Fail-closed when modified client omits OutfitsStateComponent completely on initial spawn
+        const noOutfitsCheater = new Entity('no-outfits-cheater')
+            .addComponent(MultiplayerData, { owner: 'cheater' })
+            .addComponent(CloakStateComponent, { cloaked: true, transitionStartedAt: 0, alpha: 0.12 });
+        cheater.entities.set('no-outfits-cheater', noOutfitsCheater);
+        for (let i = 0; i < 4; i++) {
+            cheater.step();
+            server.step();
+            observer.step();
+        }
+        expect(server.entities.get('no-outfits-cheater')?.components.get(CloakStateComponent)?.cloaked).toBeFalse();
+        expect(server.entities.get('no-outfits-cheater')?.components.get(CloakStateComponent)?.alpha).toBe(1);
+        expect(observer.entities.get('no-outfits-cheater')?.components.get(CloakStateComponent)?.cloaked ?? false).toBeFalse();
     });
 
     it('preserves OutfitsStateComponent map identity on Arena ammo shots, projects kills/installedOutfits, and persists consumed Escape Pods & Arena kills across reload', async () => {

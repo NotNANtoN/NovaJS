@@ -4,7 +4,6 @@ import {
     ReplicationMergeContext,
     replicationPolicies,
 } from 'nova_ecs/plugins/multiplayer_plugin';
-import { OutfitsStateComponent } from './outfit_plugin';
 import { PlayerStateComponent } from './player_state';
 
 export const CLOAK_TRANSITION_MS = 600;
@@ -30,12 +29,12 @@ function sanitizeCloakState(
     }
     const entity = context.localEntity;
     let cloaked = Boolean(remote.cloaked);
-    if (cloaked && entity) {
-        const device = entity.components.get(CloakDeviceComponent);
-        if (entity.components.has(OutfitsStateComponent) && !device?.canCloak) {
+    if (cloaked) {
+        const device = entity?.components.get(CloakDeviceComponent);
+        if (!device?.canCloak) {
             cloaked = false;
         }
-        const playerState = entity.components.get(PlayerStateComponent);
+        const playerState = entity?.components.get(PlayerStateComponent);
         if (playerState && (playerState.fuel ?? 0) <= 0) {
             cloaked = false;
         }
