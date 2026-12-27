@@ -76,38 +76,73 @@ export function shouldAutoShowFlightGuide(options: {
     return (options.kills ?? 0) === 0;
 }
 
+export function compactFlightGuideBinding(binding: string): string {
+    const parts = binding.split(' / ').map(p => p.trim()).filter(Boolean);
+    if (parts.length <= 1) {
+        return binding;
+    }
+    const set = new Set(parts);
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const pushUnique = (label: string) => {
+        if (!seen.has(label)) {
+            seen.add(label);
+            out.push(label);
+        }
+    };
+    for (const part of parts) {
+        if (part === 'Left Shift' || part === 'Right Shift') {
+            pushUnique(set.has('Left Shift') && set.has('Right Shift') ? 'Shift' : (part === 'Left Shift' ? 'L-Shift' : 'R-Shift'));
+        } else if (part === 'Left Control' || part === 'Right Control') {
+            pushUnique(set.has('Left Control') && set.has('Right Control') ? 'Ctrl' : (part === 'Left Control' ? 'L-Ctrl' : 'R-Ctrl'));
+        } else if (part === 'Left Alt' || part === 'Right Alt') {
+            pushUnique(set.has('Left Alt') && set.has('Right Alt') ? 'Alt' : (part === 'Left Alt' ? 'L-Alt' : 'R-Alt'));
+        } else {
+            pushUnique(part);
+        }
+    }
+    return out.join(' / ');
+}
+
 export function buildFlightGuideEntries(
     baseControls?: unknown,
     storage?: StorageLike,
     options?: { gameMode?: RealmGameMode },
 ): FlightGuideEntry[] {
     const merged = mergeControlSettings(baseControls, loadCustomControlOverrides(storage));
-    const ref = new Map(controlReference(merged).map(e => [e.action, e.binding]));
+    const ref = new Map(controlReference(merged).map(e => [e.action, compactFlightGuideBinding(e.binding)]));
     const accel = ref.get('Accelerate') ?? '↑';
     const left = ref.get('Turn left') ?? '←';
     const right = ref.get('Turn right') ?? '→';
     const rev = ref.get('Reverse') ?? '↓';
     const inFfaMega = isFfaMegaRealmMode(options?.gameMode);
 
+    const nearestTarget = ref.get('Nearest target') ?? 'R';
+    const orbitalHarvest = ref.get('Orbital harvest') ?? 'G';
+    const pointToTarget = ref.get('Point to target') ?? 'A';
+    const boardShip = ref.get('Board ship') ?? 'B';
+    const pilotStatus = ref.get('Pilot status') ?? 'P';
+    const commandDial = ref.get('Command dial') ?? 'Q';
+
     return [
         { key: `${accel} ${left} ${right} ${rev}`, label: 'Fly & Steer Ship' },
         { key: ref.get('Fire primary') ?? 'Space', label: 'Fire Primary Weapons' },
         { key: ref.get('Fire secondary') ?? 'Left Shift', label: 'Fire Secondary' },
         { key: ref.get('Next secondary') ?? 'W', label: 'Cycle Secondary' },
-        { key: `${ref.get('Next target') ?? 'Tab'} / R`, label: 'Cycle / Nearest Target' },
+        { key: `${ref.get('Next target') ?? 'Tab'} / ${nearestTarget}`, label: 'Cycle / Nearest Target' },
         { key: ref.get('Land') ?? 'L', label: 'Land on Targeted Planet' },
         {
             key: ref.get('Map') ?? 'M',
             label: inFfaMega ? 'Sol Mega-System Map' : 'Galaxy Starmap',
         },
         inFfaMega
-            ? { key: 'G', label: 'Orbital Planet Harvest' }
+            ? { key: orbitalHarvest, label: 'Orbital Planet Harvest' }
             : { key: ref.get('Hyperspace') ?? 'J', label: 'Hyperspace Jump' },
         { key: ref.get('Cloak device') ?? 'C', label: 'Toggle Cloak (uses fuel)' },
-        { key: `${ref.get('Afterburner') ?? 'Z'} / A`, label: 'Afterburner / Point to Target' },
-        { key: `${ref.get('Hail target') ?? 'Y'} / B`, label: 'Hail / Board Disabled Ship' },
-        { key: `${ref.get('Small map') ?? 'H'} / P`, label: 'Minimap / Ship Info' },
-        { key: 'Q', label: 'Tactical Command Dial' },
+        { key: `${ref.get('Afterburner') ?? 'Z'} / ${pointToTarget}`, label: 'Afterburner / Point to Target' },
+        { key: `${ref.get('Hail target') ?? 'Y'} / ${boardShip}`, label: 'Hail / Board Disabled Ship' },
+        { key: `${ref.get('Small map') ?? 'H'} / ${pilotStatus}`, label: 'Minimap / Ship Info' },
+        { key: commandDial, label: 'Tactical Command Dial' },
         { key: 'F2 / F3', label: 'Standings / Pilot Roster' },
         { key: 'F1', label: 'Toggle Flight Controls' },
     ];
@@ -172,17 +207,18 @@ function createFlightGuideController(options: {
     listEl.style.cssText = `
         display: flex;
         flex-direction: column;
-        gap: 4px;
+        gap: 1px;
         flex: 1;
         font-family: ${CLASSIC_HUD_MONO_FONT};
-        font-size: 11px;
+        font-size: 10px;
+        line-height: 14px;
     `;
 
     const footnote = document.createElement('div');
     footnote.textContent = 'Rebind keys anytime from the Start Menu in Set Prefs.';
     footnote.style.cssText = `
-        margin-top: 8px;
-        padding-top: 6px;
+        margin-top: 4px;
+        padding-top: 4px;
         border-top: 1px solid #2b2f38;
         font-family: ${CLASSIC_HUD_CSS.fontFamily};
         font-size: 10px;
@@ -198,10 +234,10 @@ function createFlightGuideController(options: {
             const row = document.createElement('div');
             row.style.cssText = `
                 display: grid;
-                grid-template-columns: 112px 1fr;
-                gap: 10px;
+                grid-template-columns: 116px 1fr;
+                gap: 8px;
                 align-items: center;
-                padding: 2px 4px;
+                padding: 1px 4px;
                 border-bottom: 1px solid #16181e;
             `;
             const keySpan = document.createElement('span');
@@ -209,12 +245,15 @@ function createFlightGuideController(options: {
             keySpan.style.cssText = `
                 color: #e8df7a;
                 font-weight: 700;
-                letter-spacing: 0.03em;
+                letter-spacing: 0.02em;
                 white-space: nowrap;
+                min-width: 0;
+                overflow: hidden;
+                text-overflow: ellipsis;
             `;
             const labelSpan = document.createElement('span');
             labelSpan.textContent = entry.label;
-            labelSpan.style.cssText = 'color: #e8e8e8;';
+            labelSpan.style.cssText = 'color: #e8e8e8; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;';
             row.append(keySpan, labelSpan);
             listEl.appendChild(row);
         }

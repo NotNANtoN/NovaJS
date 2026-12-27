@@ -31,6 +31,7 @@ export function shipInfoFacts(
     shipTypeName: string | undefined,
     systemName: string | undefined,
     ladders: StatusLadders = {},
+    resolvePlanetName?: (id: string) => string,
 ): string {
     if (!state) {
         return 'Pilot information is not available.';
@@ -42,9 +43,13 @@ export function shipInfoFacts(
     const vaultedPorts = summarizeOtherPlanetHangars(
         state.planetHangar,
         undefined,
-        id => getMegaHubSpec(id)?.name ?? id,
+        id => resolvePlanetName?.(id) ?? getMegaHubSpec(id)?.name ?? id,
     );
     const totalVaultedTons = vaultedPorts.reduce((sum, p) => sum + p.totalTons, 0);
+    const shownPorts = vaultedPorts.slice(0, 2).map(p => p.planetName).join(', ');
+    const extraPorts = vaultedPorts.length > 2 ? ` +${vaultedPorts.length - 2}` : '';
+    const optionalCount = (escortCount > 0 ? 1 : 0) + (totalVaultedTons > 0 ? 1 : 0);
+    // Keep total lines <= 14 so "Ships destroyed" never clips below the 206px PICT 8507 facts mask.
     const lines = [
         row('Pilot', state.pilotName ?? 'Captain'),
         row('Ship', state.shipName || 'Unnamed'),
@@ -53,15 +58,15 @@ export function shipInfoFacts(
         row('Credits', `${state.credits.toLocaleString()} cr`),
         row('Date', formatGameDate(state.gameDate)),
         row('System', systemName ?? state.currentSystem),
-        '',
+        ...(optionalCount < 1 ? [''] : []),
         row('Cargo', `${cargoTons(state)} of ${state.cargoCapacity} tons`),
         ...(escortCount > 0 ? [row('Escorts', `${escortCount} active`)] : []),
         ...(totalVaultedTons > 0
-            ? [row('Hangar Vault', `${totalVaultedTons}t across ${vaultedPorts.map(p => p.planetName).slice(0, 3).join(', ')}`)]
+            ? [row('Hangar Vault', `${totalVaultedTons}t (${shownPorts}${extraPorts})`)]
             : []),
         row('Landings', String(state.landingCount ?? 0)),
         row('Systems seen', String((state.exploredSystems ?? []).length)),
-        '',
+        ...(optionalCount < 2 ? [''] : []),
         row('Combat rating', rating),
         row('Ships destroyed', String(kills)),
     ];

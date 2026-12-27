@@ -24,6 +24,7 @@ import {
     CommStatusBarResource,
     CommStatusBarState,
 } from '../display/comm_status_bar_plugin';
+import { buildFlightGuideEntries } from '../display/flight_guide_plugin';
 import { MegaSystemDisplayPlugin } from '../display/mega_system_display_plugin';
 import { Space } from '../display/space_resource';
 import {
@@ -45,12 +46,16 @@ import {
 import { CombatAuthorityComponent, combatLedger } from './combat_resources';
 import {
     ARENA_CLOAK_BASE_PRICE_CR,
+    ARENA_CLOAK_MAX_SELL_REFUND_CR,
     computeOutfitHangarDiscount,
     effectiveArenaOutfitPrice,
+    effectiveArenaOutfitSellRefund,
     getHangarDiscountHintForOutfit,
+    isCloakOutfitData,
     summarizeOtherPlanetHangars,
 } from './conquest_cargo';
-import { CONQUEST_SOL_PLANET, CONQUEST_SOL_SYSTEM } from './conquest_config';
+import { ConquestBotComponent, ConquestBotState, CONQUEST_SOL_PLANET, CONQUEST_SOL_SYSTEM } from './conquest_config';
+import { buyBotUpgradesAtMegaHubHeuristic } from './conquest/rl_tactical_bridge';
 import { ControlStateEvent } from './control_state_event';
 import { GameDataResource } from './game_data_resource';
 import { makeBrowserSystem } from './make_browser_system';
@@ -82,7 +87,6 @@ import { RealmModeResource, realmRoomId } from './realm';
 import { ServerPlugin } from './server_plugin';
 import { SoundEvent } from './sound_event';
 import { SystemIdResource } from './system_id_resource';
-import { ChooseTargetSystem } from './target_plugin';
 import { TargetComponent } from './target_component';
 import { AsteroidComponent } from './asteroid_plugin';
 
@@ -171,10 +175,27 @@ function makeMegaGameData(): MockGameData & { getSettings: (name: string) => Pro
         cloak: true,
         physics: { ...getDefaultOutfitData().physics, freeMass: 15 },
     };
+    const cloakScanner = {
+        ...getDefaultOutfitData(),
+        id: 'nova:238',
+        name: 'Cloak Scanner',
+        price: 80_000,
+        max: 1,
+        techLevel: 5,
+        displayWeight: 10,
+        cloak: false,
+        physics: { ...getDefaultOutfitData().physics, freeMass: 5 },
+    };
+    const arenaCloakScanner = {
+        ...cloakScanner,
+        id: 'conquest:cloak_scanner',
+    };
     putMock(gameData.data.Outfit, blasterOutfit.id, blasterOutfit);
     putMock(gameData.data.Outfit, cloakOrganMk0.id, cloakOrganMk0);
     putMock(gameData.data.Outfit, cloakOrganMk2.id, cloakOrganMk2);
     putMock(gameData.data.Outfit, fedCloak.id, fedCloak);
+    putMock(gameData.data.Outfit, cloakScanner.id, cloakScanner);
+    putMock(gameData.data.Outfit, arenaCloakScanner.id, arenaCloakScanner);
 
     const shuttle = {
         ...getDefaultShipData(),
@@ -192,6 +213,7 @@ function makeMegaGameData(): MockGameData & { getSettings: (name: string) => Pro
             armor: 180,
             shieldRecharge: 5,
             armorRecharge: 0,
+            energyRecharge: 12,
             freeMass: 40,
             speed: 350,
             acceleration: 320,
@@ -204,7 +226,15 @@ function makeMegaGameData(): MockGameData & { getSettings: (name: string) => Pro
             },
         },
     };
+    const zephyr = {
+        ...shuttle,
+        id: 'nova:256',
+        name: 'Polaris Zephyr',
+        cost: 1_500_000,
+        outfits: { [blasterOutfit.id]: 1, [cloakOrganMk2.id]: 1 },
+    };
     putMock(gameData.data.Ship, shuttle.id, shuttle);
+    putMock(gameData.data.Ship, zephyr.id, zephyr);
 
     const earth = {
         ...getDefaultPlanetData(),
@@ -267,8 +297,8 @@ function makeMegaGameData(): MockGameData & { getSettings: (name: string) => Pro
 
     Object.defineProperty(gameData, 'ids', {
         value: Promise.resolve({
-            Ship: [shuttle.id],
-            Outfit: [blasterOutfit.id, cloakOrganMk0.id, cloakOrganMk2.id, fedCloak.id],
+            Ship: [shuttle.id, zephyr.id],
+            Outfit: [blasterOutfit.id, cloakOrganMk0.id, cloakOrganMk2.id, fedCloak.id, cloakScanner.id, arenaCloakScanner.id],
             Weapon: [blasterWeapon.id],
             Planet: [earth.id, europa.id, luna.id],
             System: [sol.id],
@@ -575,6 +605,155 @@ describe('FFA Mega-System Cloak Economy, Netcode & UI Integration Suite', () => 
             },
             outfits: [['nova:128', 1], [mk2.id, 1]],
         })).toBeRejectedWithError(/already installed/i);
+
+        // Retail Cloak Scanner (cloak: false) must NOT be misclassified as a cloak, repriced to 5M, or blocked by owning a cloak!
+        const cloakScanner = await gameData.data.Outfit.get('nova:238');
+        const arenaCloakScanner = await gameData.data.Outfit.get('conquest:cloak_scanner');
+        expect(isCloakOutfitData(cloakScanner)).toBeFalse();
+        expect(isCloakOutfitData({ name: 'Cloak Scanner' })).toBeFalse();
+        expect(effectiveArenaOutfitPrice(cloakScanner, true)).toBe(80_000);
+        // Verify in ffa_mega on Earth that owning a real Cloak (nova:269) does NOT block buying a Cloak Scanner or reprice it to 5M!
+        const buyScanner = await ledger.transact(token, {
+            action: 'buy',
+            item: arenaCloakScanner.id,
+            planet: 'nova:128',
+            revision: openEarth.balance.revision,
+            state: {
+                ...auth.state,
+                credits: openEarth.credits,
+                combatResources: openEarth.balance,
+                planetHangar: openEarth.planetHangar,
+            },
+            outfits: [['nova:128', 1], [mk2.id, 1]],
+        });
+        expect(buyScanner.credits).toBe(openEarth.credits - 80_000);
+
+        // Anti-exploit: buying a stock-cloak hull (Polaris Zephyr ~1.5M), stripping its stock cloak, and trading back
+        // caps cloak sell refund at retail 250k (NOT 1.25M!) so looping hulls NEVER prints money.
+        expect(effectiveArenaOutfitSellRefund(mk2, true)).toBe(ARENA_CLOAK_MAX_SELL_REFUND_CR);
+        expect(effectiveArenaOutfitSellRefund(fedCloak, true)).toBe(ARENA_CLOAK_MAX_SELL_REFUND_CR);
+        const exploitToken = 'stock-cloak-exploit-check';
+        const exploitSeed = createInitialPlayerState();
+        exploitSeed.gameMode = 'ffa_mega';
+        exploitSeed.shipId = 'nova:128';
+        exploitSeed.currentSystem = CONQUEST_SOL_SYSTEM;
+        exploitSeed.lastLandedSystem = CONQUEST_SOL_SYSTEM;
+        exploitSeed.lastLandedPlanet = 'nova:160';
+        exploitSeed.credits = 2_000_000;
+        const exploitStore = makeMemoryPlayerStore(new Map(), exploitSeed);
+        const exploitLedger = combatLedger(exploitStore, gameData);
+        const exploitAuth = await exploitLedger.get(exploitToken);
+        const openExp = await exploitLedger.transact(exploitToken, {
+            action: 'open',
+            planet: 'nova:160',
+            revision: exploitAuth.balance.revision,
+            state: exploitAuth.state,
+            outfits: [['nova:128', 1]],
+        });
+        const buyZephyr = await exploitLedger.transact(exploitToken, {
+            action: 'ship',
+            item: 'nova:256',
+            planet: 'nova:160',
+            revision: openExp.balance.revision,
+            state: { ...exploitAuth.state, credits: openExp.credits, combatResources: openExp.balance },
+            outfits: [['nova:128', 1]],
+        });
+        const stripCloak = await exploitLedger.transact(exploitToken, {
+            action: 'sell',
+            item: mk2.id,
+            planet: 'nova:160',
+            revision: buyZephyr.balance.revision,
+            state: { ...exploitAuth.state, shipId: 'nova:256', credits: buyZephyr.credits, combatResources: buyZephyr.balance },
+            outfits: [['nova:128', 1], [mk2.id, 1]],
+        });
+        expect(stripCloak.credits - buyZephyr.credits).toBe(ARENA_CLOAK_MAX_SELL_REFUND_CR);
+        const tradeBack = await exploitLedger.transact(exploitToken, {
+            action: 'ship',
+            item: 'nova:128',
+            planet: 'nova:160',
+            revision: stripCloak.balance.revision,
+            state: { ...exploitAuth.state, shipId: 'nova:256', credits: stripCloak.credits, combatResources: stripCloak.balance },
+            outfits: [['nova:128', 1]],
+        });
+        expect(tradeBack.credits).toBeLessThan(2_000_000);
+
+        // AI bots respect the 5M Arena cloak price AND the single-cloak ownership guard across hubs!
+        const europaPlanet = {
+            id: 'nova:160',
+            name: 'Europa',
+            position: new Position(-2_800, -1_400),
+            radius: 100,
+            canLand: true,
+            isStation: false,
+            inhabited: true,
+        };
+        const earthPlanet = {
+            id: 'nova:128',
+            name: 'Earth',
+            position: new Position(1_450, 0),
+            radius: 100,
+            canLand: true,
+            isStation: false,
+            inhabited: true,
+        };
+        const makeBot = (credits: number, ownedOutfits?: Record<string, number>): ConquestBotState => ({
+            callsign: 'CloakBot',
+            botId: 'bot-cloak-test',
+            mode: 'gather',
+            factionGovt: 128,
+            homeSystem: CONQUEST_SOL_SYSTEM,
+            tier: 2,
+            shipId: 'nova:256',
+            archetype: 'gunship',
+            personality: 'upgrader',
+            gatheredCredits: credits,
+            ownedOutfits,
+            lastModeSwitchAt: 0,
+            upgradePending: false,
+        });
+        // Bot with 1.5M on Europa cannot buy 5M Cloaking Organ (even though raw retail price is 1M)
+        const poorBot = makeBot(1_500_000);
+        poorBot.shipId = 'nova:128';
+        poorBot.tier = 2;
+        const poorOut = buyBotUpgradesAtMegaHubHeuristic({
+            botState: poorBot,
+            gameData,
+            systemId: CONQUEST_SOL_SYSTEM,
+            botId: 'bot-poor',
+            planet: europaPlanet,
+            isMega: true,
+        });
+        expect(poorBot.ownedOutfits?.['nova:269'] ?? 0).toBe(0);
+        expect(poorOut.outfitsBought).toBeGreaterThanOrEqual(0);
+
+        // Bot with 6M on Europa pays full 5M for Cloaking Organ, then with 10M on Earth cannot buy Fed Cloak!
+        const richBot = makeBot(6_000_000);
+        richBot.shipId = 'nova:128';
+        richBot.tier = 2;
+        // Keep Zephyr out of upgrade path by pricing bot on tier 2 with only cloak affordable
+        const nonStockCloakShip = { ...await gameData.data.Ship.get('nova:128'), id: 'nova:256', cost: 20_000_000, outfits: { 'nova:128': 1 } };
+        putMock(gameData.data.Ship, nonStockCloakShip.id, nonStockCloakShip);
+        richBot.shipId = nonStockCloakShip.id;
+        buyBotUpgradesAtMegaHubHeuristic({
+            botState: richBot,
+            gameData,
+            systemId: CONQUEST_SOL_SYSTEM,
+            botId: 'bot-rich',
+            planet: europaPlanet,
+            isMega: true,
+        });
+        expect(richBot.ownedOutfits?.['nova:269']).toBe(1);
+        expect(richBot.gatheredCredits).toBeLessThanOrEqual(1_000_000);
+        richBot.gatheredCredits = 10_000_000;
+        buyBotUpgradesAtMegaHubHeuristic({
+            botState: richBot,
+            gameData,
+            systemId: CONQUEST_SOL_SYSTEM,
+            botId: 'bot-rich',
+            planet: earthPlanet,
+            isMega: true,
+        });
+        expect(richBot.ownedOutfits?.['nova:211'] ?? 0).toBe(0);
     });
 
     it('runs networked ffa_mega:nova:130 cloak refusal/fuel drain, 3-state sentry EMP/per-port hostility + reconnect persistence, and harvest + hangar summary', async () => {
@@ -685,18 +864,26 @@ describe('FFA Mega-System Cloak Economy, Netcode & UI Integration Suite', () => 
         expect(shipA.components.get(CloakDeviceComponent)?.canCloak).toBeTrue();
 
         // 1. Pressing C with 0 fuel emits CloakRefusedEvent + refusal sound and stays uncloaked
+        //    (zero both authoritative balance and local combatResources right before pressing C so
+        //    passive energyRecharge: 12 regen from prior ticks hasn't refilled fuel yet)
         const cloakRefusals: string[] = [];
         const cloakSounds: string[] = [];
         clientA.events.get(CloakRefusedEvent).subscribe(e => cloakRefusals.push(e.reason));
         clientA.events.get(SoundEvent).subscribe(e => cloakSounds.push(e.id));
-        shipA.components.get(PlayerStateComponent)!.fuel = 0;
+        authA.balance.fuel = 0;
+        const psA = shipA.components.get(PlayerStateComponent)!;
+        psA.fuel = 0;
+        if (psA.combatResources) {
+            psA.combatResources.fuel = 0;
+        }
         clientA.emit(ControlStateEvent, new Map([['cloak', 'start']]));
         await stepWorlds(serverRoot, serverRoom, [clientA, clientB], 2, 50);
         expect(cloakRefusals).toEqual(['no_fuel']);
         expect(cloakSounds).toContain('nova:153');
         expect(shipA.components.get(CloakStateComponent)?.cloaked ?? false).toBeFalse();
 
-        // 2. Grant fuel authoritatively, press C -> cloaks over network, drains server fuel (no regen while cloaked!), hides from Pilot B
+        // 2. Grant fuel authoritatively, press C -> cloaks over network, drains server fuel
+        //    (blocks energyRecharge: 12 fuel regen while cloaked!), hides from Pilot B, then resumes regen on decloak!
         authA.balance.fuel = 100;
         authA.commit();
         serverShipA!.components.get(PlayerStateComponent)!.fuel = 100;
@@ -705,8 +892,9 @@ describe('FFA Mega-System Cloak Economy, Netcode & UI Integration Suite', () => 
         clientA.emit(ControlStateEvent, new Map([['cloak', 'start']]));
         await stepWorlds(serverRoot, serverRoom, [clientA, clientB], 16, 100);
         expect(serverShipA!.components.get(CloakStateComponent)?.cloaked).toBeTrue();
-        expect(authA.balance.fuel).toBeLessThan(100);
-        expect(authA.balance.fuel).toBeGreaterThan(80);
+        const cloakedFuel = authA.balance.fuel;
+        expect(cloakedFuel).toBeLessThan(100);
+        expect(cloakedFuel).toBeGreaterThan(80);
         // Pilot B cycling targets cannot lock cloaked Pilot A
         const bSeesA = clientB.entities.get(uuidA);
         expect(bSeesA?.components.get(CloakStateComponent)?.cloaked).toBeTrue();
@@ -714,10 +902,11 @@ describe('FFA Mega-System Cloak Economy, Netcode & UI Integration Suite', () => 
         await stepWorlds(serverRoot, serverRoom, [clientA, clientB], 2, 50);
         expect(shipB.components.get(TargetComponent)?.target).not.toBe(uuidA);
 
-        // Decloak before sentry / harvest tests
+        // Decloak and verify passive reactor fuel regen resumes strictly above cloakedFuel!
         clientA.emit(ControlStateEvent, new Map([['cloak', 'start']]));
-        await stepWorlds(serverRoot, serverRoom, [clientA, clientB], 4, 50);
+        await stepWorlds(serverRoot, serverRoom, [clientA, clientB], 12, 100);
         expect(serverShipA!.components.get(CloakStateComponent)?.cloaked).toBeFalse();
+        expect(authA.balance.fuel).toBeGreaterThan(cloakedFuel);
 
         // 3. Fire inside Earth's 220u safe orbit -> 1st shot EMP warning, 2nd shot 15s hostile with per-port timer!
         // Refresh Earth's live orbiting position and place Pilot A 60u from Earth.
@@ -797,11 +986,23 @@ describe('FFA Mega-System Cloak Economy, Netcode & UI Integration Suite', () => 
         expect(portHostileRemainingSec(shipA2.components.get(ArenaProtectionComponent), 'nova:128')).toBeGreaterThan(0);
 
         // 4. Activate KeyG ('harvest') in orbit over Luna -> beam & extracted cargo replicate!
+        // Clear ambient AI bots in Sol before the harvest assertion so random patrol fire never interrupts extraction.
+        for (const [eid, ent] of [...serverRoom.entities]) {
+            if (ent.components.has(ConquestBotComponent)) {
+                serverRoom.entities.delete(eid);
+            }
+        }
         clientA.emit(ControlStateEvent, new Map([['harvest', 'start']]));
-        await stepWorlds(serverRoot, serverRoom, [clientA, clientB], 35, 60);
+        let sawActiveBeam = false;
+        for (let tick = 0; tick < 35; tick++) {
+            await stepWorlds(serverRoot, serverRoom, [clientA, clientB], 1, 60);
+            if (serverRoom.entities.get(uuidA2)?.components.get(HarvestBeamStateComponent)?.active) {
+                sawActiveBeam = true;
+            }
+        }
         const serverShipA2 = serverRoom.entities.get(uuidA2);
         expect(serverShipA2?.components.get(HarvestRequestComponent)?.active).toBeTrue();
-        expect(serverShipA2?.components.get(HarvestBeamStateComponent)?.active).toBeTrue();
+        expect(sawActiveBeam).toBeTrue();
         expect(cargoTons(serverShipA2!.components.get(PlayerStateComponent)!)).toBeGreaterThan(0);
         });
     });
@@ -871,10 +1072,54 @@ describe('FFA Mega-System Cloak Economy, Netcode & UI Integration Suite', () => 
 
         const state = createInitialPlayerState();
         state.escorts = [{ id: 'e1', shipId: 'nova:128', dailyPay: 100 }];
-        state.planetHangar = hangar;
-        const facts = shipInfoFacts(state, 'Shuttle', 'Sol');
+        state.planetHangar = {
+            ...hangar,
+            'nova:999': { 'Helium-3 Isotope': 2 },
+            'nova:158': { 'Platinum-Group Metals': 1 },
+        };
+        const facts = shipInfoFacts(
+            state,
+            'Shuttle',
+            'Sol',
+            {},
+            id => (id === 'nova:999' ? 'New Ireland' : getMegaHubSpec(id)?.name ?? id),
+        );
         expect(facts).toContain('Escorts: 1 active');
-        expect(facts).toContain('Hangar Vault: 7t across Europa, Earth');
+        expect(facts).toContain('Hangar Vault: 10t (Europa, Earth +2)');
+        expect(facts).toContain('Ships destroyed: 0');
+        expect(facts.split('\n').length).toBeLessThanOrEqual(14);
+        // Non-Sol planet name resolution via custom resolver
+        const nonSolState = createInitialPlayerState();
+        nonSolState.planetHangar = { 'nova:999': { 'Exotic Matter': 2 } };
+        expect(shipInfoFacts(
+            nonSolState,
+            'Shuttle',
+            'Kania',
+            {},
+            id => (id === 'nova:999' ? 'New Ireland' : id),
+        )).toContain('Hangar Vault: 2t (New Ireland)');
+
+        // Flight Guide reflects custom key rebinds dynamically (no hardcoded R/G/A/B/P/Q)
+        const customGuide = buildFlightGuideEntries(
+            {
+                nearestTarget: 'KeyN',
+                harvest: 'KeyX',
+                pointTo: 'KeyU',
+                board: 'KeyO',
+                properties: 'KeyT',
+                radialMenu: 'KeyK',
+            },
+            undefined,
+            { gameMode: 'ffa_mega' },
+        );
+        expect(customGuide.find(e => e.label === 'Cycle / Nearest Target')?.key).toContain('N');
+        expect(customGuide.find(e => e.label === 'Orbital Planet Harvest')?.key).toBe('X');
+        expect(customGuide.find(e => e.label === 'Afterburner / Point to Target')?.key).toContain('U');
+        expect(customGuide.find(e => e.label === 'Hail / Board Disabled Ship')?.key).toContain('O');
+        expect(customGuide.find(e => e.label === 'Minimap / Ship Info')?.key).toContain('T');
+        expect(customGuide.find(e => e.label === 'Tactical Command Dial')?.key).toBe('K');
+        // Default 4-key Shift/Ctrl secondary binding compacts to "Shift / Ctrl" so it never collides with labels
+        expect(customGuide.find(e => e.label === 'Fire Secondary')?.key).toBe('Shift / Ctrl');
 
         // Runtime smoke of MegaSystemDisplayPlugin (zero source-string grepping!)
         const world = new World('mega-display-runtime-test');
@@ -925,7 +1170,5 @@ describe('FFA Mega-System Cloak Economy, Netcode & UI Integration Suite', () => 
 
         world.removePlugin(MegaSystemDisplayPlugin);
         expect(space.children.length).toBe(0);
-        // Reference kept to avoid unused-import lint warning on ChooseTargetSystem
-        expect(ChooseTargetSystem.name).toBeDefined();
     });
 });

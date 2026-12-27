@@ -1888,7 +1888,8 @@ export const SyncActiveSecondaryWeaponSystem = new System({
             playerState,
             bayAmmo,
         )) {
-            emit(ChangeSecondaryEvent, activeSecondary);
+            activeSecondary.manual = false;
+            emit(ChangeSecondaryEvent, { ...activeSecondary, manual: false });
         }
     },
 });
@@ -1966,7 +1967,7 @@ export function shouldFireWithPrimaryTrigger(
     return !hasPrimaryWeapon;
 }
 
-const ControlPlayerWeapons = new System({
+export const ControlPlayerWeapons = new System({
     name: 'ControlPlayerWeapons',
     events: [ControlStateEvent],
     args: [ControlStateEvent, WeaponsStateComponent, WeaponsComponent,
@@ -2022,7 +2023,8 @@ const ControlPlayerWeapons = new System({
         const pressedPrev = controlState.get('previousSecondary') === 'start';
         const pressedNext = controlState.get('nextSecondary') === 'start';
         const manualCycle = pressedReset || pressedPrev || pressedNext;
-        activeSecondary.manual = manualCycle;
+        // Keep component state non-sticky so automatic syncs never re-emit manual=true
+        activeSecondary.manual = false;
         if (pressedReset) {
             secondaryIndex = 0;
             activeSecondary.autoSelected = true;
@@ -2065,7 +2067,7 @@ const ControlPlayerWeapons = new System({
         }
 
         if (changedSecondary) {
-            emit(ChangeSecondaryEvent, activeSecondary);
+            emit(ChangeSecondaryEvent, { ...activeSecondary, manual: manualCycle });
         }
 
         if (activeSecondary.secondary) {

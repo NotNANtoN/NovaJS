@@ -11,7 +11,13 @@ import { ammoOutfitIds } from 'novadatainterface/WeaponData';
 import { fnv1a32 } from '../../common/hash';
 import { sameResourceId } from '../../common/resource_id';
 import { computeShipPickupRadius } from '../asteroid_plugin';
-import { conquestCargoRarity, conquestCargoUnitPrice } from '../conquest_cargo';
+import {
+    conquestCargoRarity,
+    conquestCargoUnitPrice,
+    effectiveArenaOutfitPrice,
+    effectiveArenaOutfitSellRefund,
+    isCloakOutfitData,
+} from '../conquest_cargo';
 import {
     CONQUEST_BASE_MAGNET_RADIUS,
     CONQUEST_BOT_OUTFIT_IDS,
@@ -262,7 +268,7 @@ export function buyBotUpgradesWithNeuralShopper(params: {
             continue;
         }
         if (choice.kind === 'outfit') {
-            const price = Math.max(1, choice.outfit.price || 25_000);
+            const price = Math.max(1, effectiveArenaOutfitPrice(choice.outfit, true) || 25_000);
             if (botState.gatheredCredits >= price) {
                 botState.gatheredCredits -= price;
                 const nextOwned = { ...(botState.ownedOutfits ?? {}) };
@@ -547,6 +553,26 @@ function discoverMegaHubOutfits(
     const remFreeMass = cap.netFreeMass;
     const isVellosHull = isVellosBotHull(curShip?.id);
     const ammoAndFighters = getAllAmmoAndFighterOutfitIds(gameData);
+    let alreadyOwnsCloak = false;
+    for (const [oid, cnt] of Object.entries(owned)) {
+        if (cnt <= 0) continue;
+        const od = gameData.data.Outfit.getCached?.(oid);
+        if (od && isCloakOutfitData(od)) {
+            alreadyOwnsCloak = true;
+            break;
+        }
+    }
+    if (!alreadyOwnsCloak && curShip?.outfits) {
+        for (const [oid, cnt] of Object.entries(curShip.outfits)) {
+            const net = Math.max(0, cnt - (soldStockOutfits?.[oid] ?? 0));
+            if (net <= 0) continue;
+            const od = gameData.data.Outfit.getCached?.(oid);
+            if (od && isCloakOutfitData(od)) {
+                alreadyOwnsCloak = true;
+                break;
+            }
+        }
+    }
 
     const priority: Array<{ outfit: OutfitData; ownedCount: number; needsOffHubAmmo: boolean; score: number }> = [];
     const seen = new Set<string>();
@@ -558,7 +584,11 @@ function discoverMegaHubOutfits(
         if (isVellosHull && !id.startsWith('conquest:vellos_')) return;
         if (ammoAndFighters.has(id)) return;
         const data = gameData.data.Outfit.getCached?.(id);
-        if (!data || !sameResourceId(data.id, id) || !(data.price > 0) || credits < data.price) return;
+        if (!data || !sameResourceId(data.id, id)) return;
+        const isCloak = isCloakOutfitData(data);
+        if (isCloak && alreadyOwnsCloak) return; // Exact human parity: max 1 cloaking device across all hubs
+        const price = effectiveArenaOutfitPrice(data, true);
+        if (!(price > 0) || credits < price) return;
         const ownedCount = owned[id] ?? 0;
         const stockCount = Math.max(0, (curShip?.outfits?.[id] ?? 0) - (soldStockOutfits?.[id] ?? 0));
         const maxAllowed = Math.max(1, data.max || 1);
@@ -571,11 +601,11 @@ function discoverMegaHubOutfits(
         const hasWeapon = Boolean(data.weapons && Object.keys(data.weapons).length > 0);
         const sc = boost
             + (data.isEscapePod || id === 'nova:188' ? 100 : 0)
-            + (data.cloak ? 90 : 0)
+            + (isCloak ? 90 : 0)
             + (id.startsWith('conquest:vellos_') ? 95 : 0)
             + (hasWeapon ? 45 : 0)
             + ((data.physics.freeMass ?? 0) < 0 ? 35 : 0)
-            + Math.min(40, data.price / 20_000);
+            + Math.min(40, price / 20_000);
         priority.push({
             outfit: data,
             ownedCount: ownedCount + stockCount,
@@ -658,13 +688,13 @@ function discoverMegaHubSellCandidates(
         // Exact human parity (combat_resources.ts:1898): forbid OUTFIT_FLAG_CANT_SELL (0x0008)
         const flags = data.flags ?? 0;
         if ((flags & 0x0008) !== 0) continue;
-        if (data.isEscapePod || data.cloak) continue;
+        if (data.isEscapePod || isCloakOutfitData(data)) continue;
         const isWeaponOutfit = Boolean(data.weapons && Object.keys(data.weapons).length > 0);
         if (isWeaponOutfit && totalWeaponOutfits <= 1) continue;
         const freedMass = Math.max(0, data.physics.freeMass ?? 0);
         const freesMount = ((flags & 0x0001) !== 0) || ((flags & 0x0002) !== 0);
         if (freedMass <= 0 && !freesMount) continue;
-        const refund = Math.floor(Math.max(0, data.price) * 0.25);
+        const refund = effectiveArenaOutfitSellRefund(data, true);
         out.push({ outfit: data, refund, ownedCount: cnt, freedMass, freesMount });
     }
     // Prioritize freeing hardpoints & low-price obsolete stock weapons first
@@ -1051,7 +1081,7 @@ export function buyBotUpgradesWithUnifiedShopper(params: {
             }
         }
         if (choice.kind === 'outfit') {
-            const price = Math.max(1, choice.outfit.price || 25_000);
+            const price = Math.max(1, effectiveArenaOutfitPrice(choice.outfit, true) || 25_000);
             if (botState.gatheredCredits >= price) {
                 botState.gatheredCredits -= price;
                 const nextOwned = { ...(botState.ownedOutfits ?? {}) };
@@ -1234,7 +1264,7 @@ export function buyBotUpgradesAtMegaHubHeuristic(params: {
             if (boughtThisDock.has(od.id) && !od.weapons) continue;
             const isVellosLic = od.id.startsWith('conquest:vellos_');
             const isPrioritySpecial = isVellosLic
-                || Boolean(od.cloak)
+                || isCloakOutfitData(od)
                 || od.isEscapePod
                 || od.id === 'nova:188'
                 || (curTier <= 3 && od.id === 'conquest:mining_tractor');
@@ -1243,17 +1273,18 @@ export function buyBotUpgradesAtMegaHubHeuristic(params: {
                 break;
             }
             if (ownedNonPod >= maxDesiredOutfits) continue;
-            if (savingForHull && od.price > botState.gatheredCredits * 0.28) continue;
+            if (savingForHull && effectiveArenaOutfitPrice(od, true) > botState.gatheredCredits * 0.28) continue;
             const hasWeapon = Boolean(od.weapons && Object.keys(od.weapons).length > 0);
             if (!hasWeapon && entry.ownedCount >= 2) continue;
             pickedOutfit = od;
             break;
         }
 
-        if (!pickedOutfit || botState.gatheredCredits < pickedOutfit.price) {
+        const pickedPrice = pickedOutfit ? Math.max(1, effectiveArenaOutfitPrice(pickedOutfit, true)) : 0;
+        if (!pickedOutfit || botState.gatheredCredits < pickedPrice) {
             break;
         }
-        const price = Math.max(1, pickedOutfit.price);
+        const price = pickedPrice;
         botState.gatheredCredits -= price;
         const nextOwned = { ...(botState.ownedOutfits ?? {}) };
         nextOwned[pickedOutfit.id] = (nextOwned[pickedOutfit.id] ?? 0) + 1;

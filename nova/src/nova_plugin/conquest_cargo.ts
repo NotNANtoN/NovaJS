@@ -752,17 +752,23 @@ export function computeShipHangarDiscount(
 export const ARENA_CLOAK_BASE_PRICE_CR = 5_000_000;
 export const ARENA_CLOAK_EXOTIC_DISCOUNT_PERCENT = 65;
 export const ARENA_CLOAK_EXOTIC_REQUIRED_TONS = 3;
+/**
+ * Cap Arena cloak sellback at retail 25% of a 1M cr cloak (`250,000 cr`) so
+ * players cannot buy a stock-cloak warship (e.g. Polaris Zephyr ~1.5M cr),
+ * strip its stock cloak for 1.25M cr, and loop ship trade-ins for infinite cash.
+ */
+export const ARENA_CLOAK_MAX_SELL_REFUND_CR = 250_000;
 
 export function isCloakOutfitData(outfit: {
     readonly id?: string;
     readonly name?: string;
     readonly cloak?: boolean;
 }): boolean {
-    if (outfit.cloak) {
-        return true;
+    if (typeof outfit.cloak === 'boolean') {
+        return outfit.cloak;
     }
     const lowerName = (outfit.name ?? '').toLowerCase();
-    return lowerName.includes('cloak');
+    return lowerName.includes('cloak') && !lowerName.includes('scanner');
 }
 
 export function effectiveArenaOutfitPrice(
@@ -778,6 +784,22 @@ export function effectiveArenaOutfitPrice(
         return ARENA_CLOAK_BASE_PRICE_CR;
     }
     return Math.max(0, Math.floor(outfit.price));
+}
+
+export function effectiveArenaOutfitSellRefund(
+    outfit: {
+        readonly id?: string;
+        readonly name?: string;
+        readonly price: number;
+        readonly cloak?: boolean;
+    },
+    arenaMode: boolean,
+): number {
+    const retailRefund = Math.floor(Math.max(0, Math.floor(outfit.price)) * 0.25);
+    if (arenaMode && isCloakOutfitData(outfit)) {
+        return Math.min(retailRefund, ARENA_CLOAK_MAX_SELL_REFUND_CR);
+    }
+    return retailRefund;
 }
 
 function resolveOutfitDiscountCandidates(outfit: {

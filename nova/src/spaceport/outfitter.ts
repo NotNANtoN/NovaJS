@@ -10,6 +10,7 @@ import { isCombatAmmoId } from '../nova_plugin/combat_resources';
 import {
     computeOutfitHangarDiscount,
     effectiveArenaOutfitPrice,
+    effectiveArenaOutfitSellRefund,
     getHangarDiscountHintForOutfit,
     isCloakOutfitData,
     removePlanetHangarTons,
@@ -648,8 +649,7 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                         break;
                     }
                 } else {
-                    const basePrice = effectiveArenaOutfitPrice(outfit, isArenaMode(this.playerState));
-                    this.playerState.credits += Math.floor(basePrice * 0.25);
+                    this.playerState.credits += effectiveArenaOutfitSellRefund(outfit, isArenaMode(this.playerState));
                 }
                 this.setOutfitCount(id, this.playerState.combatResources?.ammo[id] ?? currentCount - 1);
                 await this.runOutfitSetExpression(outfit.onSell, outfit);

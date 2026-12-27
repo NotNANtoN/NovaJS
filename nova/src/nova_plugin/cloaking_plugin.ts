@@ -132,7 +132,10 @@ export const PlayerCloakControlSystem = new System({
         }
 
         const willCloak = !(cloakState?.cloaked ?? false);
-        if (willCloak && playerState && (playerState.fuel ?? 0) <= 0) {
+        const currentFuel = playerState
+            ? (playerState.combatResources?.fuel ?? playerState.fuel ?? 0)
+            : 1;
+        if (willCloak && playerState && currentFuel <= 0) {
             // Notify pilot and play refusal tone when attempting to cloak without fuel.
             emit(CloakRefusedEvent, { reason: 'no_fuel' as const });
             emit(SoundEvent, { id: 'nova:153' });

@@ -241,24 +241,28 @@ const KEY_CODES = {
 };
 
 export async function keyDown(page, key) {
-    const info = KEY_CODES[key] ?? { keyCode: key.charCodeAt(0), code: `Key${key.toUpperCase()}` };
+    const info = KEY_CODES[key] ?? {
+        keyCode: key.toUpperCase().charCodeAt(0),
+        code: `Key${key.toUpperCase()}`,
+    };
     await page.send('Input.dispatchKeyEvent', {
         type: 'rawKeyDown',
         key,
         code: info.code,
         windowsVirtualKeyCode: info.keyCode,
-        nativeVirtualKeyCode: info.keyCode,
     });
 }
 
 export async function keyUp(page, key) {
-    const info = KEY_CODES[key] ?? { keyCode: key.charCodeAt(0), code: `Key${key.toUpperCase()}` };
+    const info = KEY_CODES[key] ?? {
+        keyCode: key.toUpperCase().charCodeAt(0),
+        code: `Key${key.toUpperCase()}`,
+    };
     await page.send('Input.dispatchKeyEvent', {
         type: 'keyUp',
         key,
         code: info.code,
         windowsVirtualKeyCode: info.keyCode,
-        nativeVirtualKeyCode: info.keyCode,
     });
 }
 

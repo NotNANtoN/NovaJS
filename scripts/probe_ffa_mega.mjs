@@ -66,6 +66,22 @@ async function pressKey(page, key, holdMs = 80) {
     await keyUp(page, key);
 }
 
+async function pressSpecialKey(page, key, code, windowsVirtualKeyCode) {
+    await page.send('Input.dispatchKeyEvent', {
+        type: 'rawKeyDown',
+        key,
+        code,
+        windowsVirtualKeyCode,
+    });
+    await sleep(80);
+    await page.send('Input.dispatchKeyEvent', {
+        type: 'keyUp',
+        key,
+        code,
+        windowsVirtualKeyCode,
+    });
+}
+
 let server;
 let chrome;
 let page;
@@ -102,6 +118,8 @@ try {
 
     chrome = await launchChrome({ port: chromePort, headless });
     page = await openPage(chrome.wsUrl, url);
+    // Bring target tab to front so headless Chrome keeps requestAnimationFrame active continuously.
+    await page.send('Page.bringToFront');
     page.on('Runtime.exceptionThrown', params => {
         const msg = params?.exceptionDetails?.exception?.description
             ?? params?.exceptionDetails?.text
@@ -119,7 +137,7 @@ try {
 
     await waitFor(page, `document.querySelector('[data-menu-action]')`, {
         label: 'start menu',
-        timeoutMs: 90_000,
+        timeoutMs: 120_000,
     });
     await capture(page, '01_start_menu');
 
@@ -165,7 +183,16 @@ try {
         label: 'entering overlay dismissed',
         timeoutMs: 90_000,
     });
-    await sleep(1_500);
+    // Wait for initial SwiftShader WebGL texture uploads to settle and live rAF frames to tick.
+    const initialFrame = await evaluate(page, `(() => {
+        const entry = [...window.system.resources.entries()].find(([k]) => k.name === 'time');
+        return entry?.[1]?.frame ?? 0;
+    })()`);
+    await waitFor(page, `(() => {
+        const entry = [...window.system.resources.entries()].find(([k]) => k.name === 'time');
+        return (entry?.[1]?.frame ?? 0) >= ${initialFrame + 6};
+    })()`, { label: 'live flight frames ticking', timeoutMs: 45_000 });
+    await sleep(500);
 
     const flightState = await evaluate(page, `(() => {
         const net = window.novaNetworkStats?.();
@@ -176,7 +203,7 @@ try {
             if (e.componentsByName.has('Planet')) planetCount++;
             if (e.componentsByName.has('Ship')) shipCount++;
             if (e.componentsByName.has('ShipControl')) {
-                mode = e.componentsByName.get('PlayerState')?.gameMode ?? null;
+                mode = e.componentsByName.get('PlayerStateComponent')?.gameMode ?? null;
             }
         }
         const canvas = document.querySelector('canvas');
@@ -190,57 +217,89 @@ try {
             canvasHeight: canvas?.height ?? 0,
         };
     })()`);
-    check('flight world connected & rendered', flightState.canvasWidth > 0 && flightState.planetCount >= 1, flightState);
+    check(
+        'flight world connected & rendered in ffa_mega',
+        flightState.connected
+            && flightState.synchronized
+            && flightState.mode === 'ffa_mega'
+            && flightState.canvasWidth > 0
+            && flightState.planetCount >= 1,
+        flightState,
+    );
     await capture(page, '02_flight_sol');
 
-    // Open [M] Sol Mega-System Map
+    // Open [M] Sol Mega-System Map and verify PIXI MegaSystemMap visibility
     await pressKey(page, 'm');
-    await sleep(700);
+    let solMapOpen = false;
+    try {
+        await waitFor(page, `(() => {
+            const entry = [...window.system.resources.entries()].find(([k]) => k.name === 'MegaSystemMap');
+            return Boolean(entry?.[1]?.visible);
+        })()`, { label: 'sol map opened', timeoutMs: 15_000 });
+        solMapOpen = true;
+    } catch {
+        solMapOpen = false;
+    }
+    check('M Sol Mega-System Map opens', solMapOpen);
     await capture(page, '03_sol_map');
-    await pressKey(page, 'm');
-    await sleep(400);
+    if (solMapOpen) {
+        await pressKey(page, 'm');
+        await waitFor(page, `(() => {
+            const entry = [...window.system.resources.entries()].find(([k]) => k.name === 'MegaSystemMap');
+            return !entry?.[1]?.visible;
+        })()`, { label: 'sol map closed', timeoutMs: 20_000 });
+        // Wait until ConquestHudUpdateSystem re-arms hudActive after PIXI modal closes
+        await waitFor(page, `(() => {
+            const entry = [...window.system.resources.entries()].find(([k]) => k.name === 'ConquestHudResource');
+            return Boolean(entry?.[1]?.hudActive);
+        })()`, { label: 'conquest HUD re-armed after map close', timeoutMs: 15_000 });
+    }
 
-    // Open [F2] Standings
-    await page.send('Input.dispatchKeyEvent', {
-        type: 'rawKeyDown', key: 'F2', code: 'F2', windowsVirtualKeyCode: 113, nativeVirtualKeyCode: 113,
-    });
-    await sleep(80);
-    await page.send('Input.dispatchKeyEvent', {
-        type: 'keyUp', key: 'F2', code: 'F2', windowsVirtualKeyCode: 113, nativeVirtualKeyCode: 113,
-    });
-    await sleep(500);
+    // Open [F2] Standings and verify scoreboard DOM dialog becomes visible
+    await pressSpecialKey(page, 'F2', 'F2', 113);
+    let standingsVisible = false;
+    try {
+        await waitFor(page, `(() => {
+            const el = document.querySelector('[data-conquest-scoreboard]');
+            return Boolean(el && getComputedStyle(el).display !== 'none');
+        })()`, { label: 'F2 standings visible', timeoutMs: 10_000 });
+        standingsVisible = true;
+    } catch {
+        standingsVisible = false;
+    }
+    check('F2 Standings opens', standingsVisible);
     await capture(page, '04_standings');
-    await page.send('Input.dispatchKeyEvent', {
-        type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27,
-    });
-    await sleep(80);
-    await page.send('Input.dispatchKeyEvent', {
-        type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27,
-    });
-    await sleep(400);
+    if (standingsVisible) {
+        await pressSpecialKey(page, 'Escape', 'Escape', 27);
+        await waitFor(page, `(() => {
+            const el = document.querySelector('[data-conquest-scoreboard]');
+            return !el || getComputedStyle(el).display === 'none';
+        })()`, { label: 'F2 standings closed', timeoutMs: 10_000 });
+    }
 
-    // Open [F1] Flight Controls Guide
-    await page.send('Input.dispatchKeyEvent', {
-        type: 'rawKeyDown', key: 'F1', code: 'F1', windowsVirtualKeyCode: 112, nativeVirtualKeyCode: 112,
-    });
-    await sleep(80);
-    await page.send('Input.dispatchKeyEvent', {
-        type: 'keyUp', key: 'F1', code: 'F1', windowsVirtualKeyCode: 112, nativeVirtualKeyCode: 112,
-    });
-    await sleep(400);
-    const guideVisible = await evaluate(page, `Boolean(document.getElementById('nova-flight-guide'))`);
-    check('F1 flight controls guide renders', guideVisible);
+    // Open [F1] Flight Controls Guide and verify computed visibility (not just DOM presence)
+    await pressSpecialKey(page, 'F1', 'F1', 112);
+    let guideVisible = false;
+    try {
+        await waitFor(page, `(() => {
+            const el = document.getElementById('nova-flight-guide');
+            return Boolean(el && getComputedStyle(el).display !== 'none');
+        })()`, { label: 'F1 flight guide visible', timeoutMs: 10_000 });
+        guideVisible = true;
+    } catch {
+        guideVisible = false;
+    }
+    check('F1 flight controls guide renders visibly', guideVisible);
     await capture(page, '05_flight_guide');
-    await page.send('Input.dispatchKeyEvent', {
-        type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27,
-    });
-    await sleep(80);
-    await page.send('Input.dispatchKeyEvent', {
-        type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27,
-    });
-    await sleep(400);
+    if (guideVisible) {
+        await pressSpecialKey(page, 'Escape', 'Escape', 27);
+        await waitFor(page, `(() => {
+            const el = document.getElementById('nova-flight-guide');
+            return !el || getComputedStyle(el).display === 'none';
+        })()`, { label: 'F1 flight guide closed', timeoutMs: 10_000 });
+    }
 
-    // Move right onto Earth and press L to land at Spaceport
+    // Move right onto Earth and press L twice (target clearance -> land) to open Earth Spaceport
     await evaluate(page, `(() => {
         let earthPos = null;
         let playerEnt = null;
@@ -263,9 +322,23 @@ try {
     })()`);
     await sleep(400);
     await pressKey(page, 'l');
-    await sleep(400);
+    await sleep(500);
     await pressKey(page, 'l');
-    await sleep(2_500);
+    let spaceportOpen = false;
+    try {
+        await waitFor(page, `(() => {
+            const entry = [...window.system.resources.entries()].find(([k]) => k.name === 'TrackedSpaceports');
+            if (!entry?.[1]) return false;
+            for (const sp of entry[1]) {
+                if (!sp.container.destroyed && sp.container.visible) return true;
+            }
+            return false;
+        })()`, { label: 'spaceport opened', timeoutMs: 25_000 });
+        spaceportOpen = true;
+    } catch {
+        spaceportOpen = false;
+    }
+    check('spaceport opens after landing on Earth', spaceportOpen);
     await capture(page, '06_spaceport');
 
     check('zero uncaught page exceptions', pageErrors.length === 0, pageErrors);

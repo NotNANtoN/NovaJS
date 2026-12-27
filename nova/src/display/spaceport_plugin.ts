@@ -37,6 +37,7 @@ import { CONQUEST_FRONTIER_SYSTEM, isArenaMode } from '../nova_plugin/conquest_c
 import {
     ArenaProtectionComponent,
     isPlanetHostileToStatus,
+    portHostileRemainingSec,
 } from '../nova_plugin/arena_protection_component';
 import { findConquestWorldState } from '../nova_plugin/conquest_match';
 import { AnimationGraphicComponent, AnimationGraphicLoadedComponent } from './animation_graphic_plugin';
@@ -269,12 +270,15 @@ export const LandSystem = new System({
             });
             return;
         }
-        if (isPlanetHostileToStatus(playerShip.components.get(ArenaProtectionComponent), id)) {
+        const arenaProt = playerShip.components.get(ArenaProtectionComponent);
+        if (isPlanetHostileToStatus(arenaProt, id)) {
+            const remainingSec = portHostileRemainingSec(arenaProt, id);
             playerShip.components.delete(LandingStateComponent);
             emit(LandingResultEvent, {
                 outcome: 'rejected',
                 reason: 'hostile-port',
                 planetName: landedPlanet?.name,
+                remainingSec: remainingSec > 0 ? remainingSec : undefined,
             });
             emit(SoundEvent, { id: 'nova:153' });
             return;

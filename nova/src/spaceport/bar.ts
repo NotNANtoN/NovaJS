@@ -140,6 +140,7 @@ export class Bar extends MissionBoard {
     private chatPollTimer?: ReturnType<typeof setInterval>;
     private chatFormEl?: HTMLFormElement;
     private chatInputEl?: HTMLInputElement;
+    private chatResizeHandler?: () => void;
     private chatSending = false;
     private chatSessionSeq = 0;
 
@@ -360,8 +361,9 @@ export class Bar extends MissionBoard {
         const arena = this.isArenaPilot();
         const storyRow1 = barButtonSlots([45, 48, 75]);
         const storyRow2 = barButtonSlots([45, 50, 35]);
-        const arenaRow1 = barButtonSlots([82, 86]);
-        const arenaRow2 = barButtonSlots([82, 86]);
+        // Match exact constructed button widths: holovid=48, chat=75, rumors=50, done=35
+        const arenaRow1 = barButtonSlots([48, 75]);
+        const arenaRow2 = barButtonSlots([50, 35]);
         if (arena) {
             this.gambleButton.container.visible = false;
             this.hireButton.container.visible = false;
@@ -421,12 +423,9 @@ export class Bar extends MissionBoard {
         this.renderFlavor();
     }
 
-    private mountChatInput(): void {
-        if (typeof document === 'undefined' || this.chatFormEl) return;
-        const form = document.createElement('form');
-        form.setAttribute('data-nova-bar-chat', 'true');
-        form.style.position = 'fixed';
-        // Anchor directly beneath the rendered PIXI Bar chassis when available
+    private positionChatInput(): void {
+        const form = this.chatFormEl;
+        if (!form) return;
         let anchorCenterX = typeof window !== 'undefined' ? window.innerWidth / 2 : 0;
         let anchorBottomY = typeof window !== 'undefined' ? (window.innerHeight / 2 + BAR_FRAME.height / 2 - 1) : 0;
         try {
@@ -443,6 +442,13 @@ export class Bar extends MissionBoard {
         }
         form.style.left = anchorCenterX > 0 ? `${Math.round(anchorCenterX)}px` : '50%';
         form.style.top = anchorBottomY > 0 ? `${Math.round(anchorBottomY)}px` : `calc(50% + ${BAR_FRAME.height / 2 - 1}px)`;
+    }
+
+    private mountChatInput(): void {
+        if (typeof document === 'undefined' || this.chatFormEl) return;
+        const form = document.createElement('form');
+        form.setAttribute('data-nova-bar-chat', 'true');
+        form.style.position = 'fixed';
         form.style.transform = 'translateX(-50%)';
         form.style.zIndex = '1200';
         form.style.display = 'flex';
@@ -517,9 +523,18 @@ export class Bar extends MissionBoard {
         document.body.appendChild(form);
         this.chatFormEl = form;
         this.chatInputEl = input;
+        this.positionChatInput();
+        if (typeof window !== 'undefined') {
+            this.chatResizeHandler = () => this.positionChatInput();
+            window.addEventListener('resize', this.chatResizeHandler);
+        }
     }
 
     private unmountChatInput(): void {
+        if (this.chatResizeHandler && typeof window !== 'undefined') {
+            window.removeEventListener('resize', this.chatResizeHandler);
+            this.chatResizeHandler = undefined;
+        }
         if (this.chatFormEl) {
             this.chatFormEl.remove();
             this.chatFormEl = undefined;

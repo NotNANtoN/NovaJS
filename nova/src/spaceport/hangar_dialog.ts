@@ -544,13 +544,20 @@ export class HangarDialog extends Menu<Entity> {
                 .stroke({ color: 0x3b4048, width: 1 });
             this.listContainer.addChild(emptyBox);
 
-            const otherVaultLines = otherHangars.length > 0
-                ? `\n\nVaulted at other ports:\n${otherHangars.map(h => {
-                    const list = h.items.map(it => `${it.tons}t ${it.commodity}`).join(', ');
-                    return `• ${h.planetName} (${h.totalTons}t): ${list}`;
-                }).join('\n')}`
+            const shownOtherHangars = otherHangars.slice(0, 4);
+            const otherVaultLines = shownOtherHangars.length > 0
+                ? `\n\nVaulted at other ports:\n${shownOtherHangars.map(h => {
+                    const list = h.items.slice(0, 3)
+                        .map(it => `${it.tons}t ${it.profile?.symbol ?? it.commodity}`)
+                        .join(', ');
+                    const moreItems = h.items.length > 3 ? '…' : '';
+                    return `• ${h.planetName} (${h.totalTons}t): ${list}${moreItems}`;
+                }).join('\n')}${otherHangars.length > shownOtherHangars.length ? `\n+${otherHangars.length - shownOtherHangars.length} more ports` : ''}`
                 : '';
 
+            const emptyMask = new PIXI.Graphics()
+                .rect(8, 8, 564, 310)
+                .fill(0xffffff);
             const emptyText = new PIXI.Text({
                 text: `No rare collectibles stored at ${planetName} yet.\n\nMine comets, Mercury, Charon, outer dwarf planets (Pluto, Haumea, Makemake, Eris, 2026 ED138),\nor combat salvage — rare drops auto-store here when you land!${otherVaultLines}`,
                 style: {
@@ -565,7 +572,8 @@ export class HangarDialog extends Menu<Entity> {
             });
             emptyText.anchor.set(0.5);
             emptyText.position.set(290, 160);
-            this.listContainer.addChild(emptyText);
+            emptyText.mask = emptyMask;
+            this.listContainer.addChild(emptyMask, emptyText);
 
             this.infoBtn.state = 'grey';
             this.sellOneBtn.state = 'grey';

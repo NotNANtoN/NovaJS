@@ -1,6 +1,7 @@
 import { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { OutfitData } from 'novadatainterface/OutfitData';
 import { ShipData } from 'novadatainterface/ShipData';
+import { effectiveArenaOutfitPrice } from '../conquest_cargo';
 import rawMacroWeights from './macro_policy_mlp_weights.json';
 import rawMacroV3Weights from './macro_policy_v3_weights.json';
 
@@ -653,7 +654,7 @@ export function fillOutfitPurchaseFeatures(
     out: Float32Array = SCRATCH_SHOP_FEAT,
 ): Float32Array {
     out.fill(0);
-    const price = Math.max(1, outfit.price || 25_000);
+    const price = Math.max(1, effectiveArenaOutfitPrice(outfit, true) || 25_000);
     const phys = outfit.physics ?? {};
     const deltaHp = (phys.shield ?? 0) + (phys.armor ?? 0);
     const deltaDps = estimateOutfitDpsDelta(outfit, gameData);
@@ -751,7 +752,7 @@ export function chooseNeuralDockPurchase(params: {
 
         for (let i = 0; i < availableOutfits.length; i++) {
             const entry = availableOutfits[i]!;
-            const price = Math.max(1_000, entry.outfit.price || 25_000);
+            const price = Math.max(1_000, effectiveArenaOutfitPrice(entry.outfit, true) || 25_000);
             const maxAllowed = Math.max(1, entry.outfit.max || 1);
             if (entry.ownedCount >= maxAllowed || ctx.credits < price) {
                 continue;
@@ -783,7 +784,7 @@ export function chooseNeuralDockPurchase(params: {
 
     for (let i = 0; i < availableOutfits.length; i++) {
         const entry = availableOutfits[i]!;
-        const price = Math.max(1_000, entry.outfit.price || 25_000);
+        const price = Math.max(1_000, effectiveArenaOutfitPrice(entry.outfit, true) || 25_000);
         const maxAllowed = Math.max(1, entry.outfit.max || 1);
         if (entry.ownedCount >= maxAllowed || ctx.credits < price) {
             continue;

@@ -4,6 +4,7 @@ import * as PIXI from 'pixi.js';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
+import { getMegaHubSpec } from '../nova_plugin/mega_system_hubs';
 import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { ShipDataComponent } from '../nova_plugin/ship_plugin';
@@ -64,6 +65,7 @@ export class ShipInfo extends Menu<Entity> {
     private readonly standing: PIXI.Text;
     private systemName?: string;
     private governments = new Map<string, GovtData>();
+    private planetNames = new Map<string, string>();
     private ladders: StatusLadders = {};
     /** STR# 4000 'All Cargo', which names each mission CargoType. */
     private cargoNames: readonly string[] = [];
@@ -111,9 +113,17 @@ export class ShipInfo extends Menu<Entity> {
         const state = this.input.components.get(PlayerStateComponent);
         const shipData = this.input.components.get(ShipDataComponent);
         const outfits = this.input.components.get(OutfitsStateComponent);
-        await this.loadReferenceData(state?.legalRecords);
+        await this.loadReferenceData(state?.legalRecords, state?.planetHangar);
         this.facts.text = shipInfoFacts(
-            state, shipData?.name, this.systemName, this.ladders);
+            state,
+            shipData?.name,
+            this.systemName,
+            this.ladders,
+            id => getMegaHubSpec(id)?.name
+                ?? this.gameData.data.Planet.getCached(id)?.name
+                ?? this.planetNames.get(id)
+                ?? id,
+        );
         this.outfits.text = shipInfoOutfits(
             outfits, await this.outfitNames(outfits));
         this.summary.text = shipInfoCargo(state, this.cargoNames);
@@ -128,21 +138,36 @@ export class ShipInfo extends Menu<Entity> {
      */
     private async loadReferenceData(
         records: Record<string, number> | undefined,
+        planetHangar?: Record<string, Record<string, number>>,
     ): Promise<void> {
         this.referenceData ??= this.loadLadders();
         await this.referenceData;
-        await Promise.all(Object.keys(records ?? {})
-            .filter(id => !this.governments.has(id))
-            .map(async id => {
-                try {
-                    const govt = await this.gameData.data.Govt?.get(id);
-                    if (govt) {
-                        this.governments.set(id, govt);
+        await Promise.all([
+            ...Object.keys(records ?? {})
+                .filter(id => !this.governments.has(id))
+                .map(async id => {
+                    try {
+                        const govt = await this.gameData.data.Govt?.get(id);
+                        if (govt) {
+                            this.governments.set(id, govt);
+                        }
+                    } catch {
+                        // Fall back to showing the raw government id.
                     }
-                } catch {
-                    // Fall back to showing the raw government id.
-                }
-            }));
+                }),
+            ...Object.keys(planetHangar ?? {})
+                .filter(id => !getMegaHubSpec(id) && !this.planetNames.has(id) && !this.gameData.data.Planet.getCached(id))
+                .map(async id => {
+                    try {
+                        const planet = await this.gameData.data.Planet?.get(id);
+                        if (planet?.name) {
+                            this.planetNames.set(id, planet.name);
+                        }
+                    } catch {
+                        // Fall back to raw planet id.
+                    }
+                }),
+        ]);
     }
 
     private async loadLadders(): Promise<void> {

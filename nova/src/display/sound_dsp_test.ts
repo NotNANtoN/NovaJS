@@ -1,11 +1,21 @@
 import 'jasmine';
 import { Entity } from 'nova_ecs/entity';
+import { DefaultMap } from 'nova_ecs/utils';
 import { World } from 'nova_ecs/world';
+import { getDefaultProjectileWeaponData } from 'novadatainterface/WeaponData';
+import { ControlStateEvent } from '../nova_plugin/control_state_event';
+import { getDefaultWeaponLocalState, WeaponsComponent } from '../nova_plugin/fire_weapon_plugin';
 import { GameDataResource } from '../nova_plugin/game_data_resource';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { ArenaProtectionComponent } from '../nova_plugin/arena_protection_component';
 import { SoundEvent } from '../nova_plugin/sound_event';
-import { ChangeSecondaryEvent } from '../nova_plugin/weapon_plugin';
+import {
+    ActiveSecondaryWeapon,
+    ChangeSecondaryEvent,
+    ControlPlayerWeapons,
+    SyncActiveSecondaryWeaponSystem,
+} from '../nova_plugin/weapon_plugin';
+import { WeaponsStateComponent } from '../nova_plugin/weapons_state';
 import {
     buildDockingImpulseBuffer,
     classifySoundDspRoute,
@@ -385,6 +395,88 @@ describe('sound_dsp WebAudio immersion pipeline', () => {
         world.emit(ChangeSecondaryEvent, { secondary: 'nova:134', autoSelected: true, manual: true });
         world.step();
         expect(emittedIds).toEqual(['nova:152']);
+
+        world.removePlugin(SoundPlugin);
+    });
+
+    it('keeps ActiveSecondaryWeapon.manual non-sticky so auto-sync after manual cycling does not play nova:152', () => {
+        const { ctx } = makeMockAudioContext();
+        const fakeBuffer = ctx.createBuffer(1, 64, 44_100);
+        const fakeSound = {
+            media: {
+                buffer: fakeBuffer,
+                context: { audioContext: ctx },
+            },
+            play: jasmine.createSpy('play'),
+        };
+        const missileA = {
+            ...getDefaultProjectileWeaponData(),
+            id: 'nova:134',
+            name: 'Rocket',
+            fireGroup: 'secondary' as const,
+            ammoType: 'unlimited' as const,
+        };
+        const missileB = {
+            ...getDefaultProjectileWeaponData(),
+            id: 'nova:135',
+            name: 'Torpedo',
+            fireGroup: 'secondary' as const,
+            ammoType: 'unlimited' as const,
+        };
+        const weaponsById = new Map([
+            [missileA.id, missileA],
+            [missileB.id, missileB],
+        ]);
+
+        const world = new World('secondary-manual-nonsticky-test');
+        world.resources.set(GameDataResource, {
+            data: {
+                Sound: {
+                    getCached: () => fakeSound,
+                    get: () => Promise.resolve(fakeSound),
+                },
+                Weapon: {
+                    getCached: (id: string) => weaponsById.get(id),
+                    get: (id: string) => Promise.resolve(weaponsById.get(id)),
+                },
+            },
+        } as never);
+        world.addSystem(SyncActiveSecondaryWeaponSystem);
+        world.addSystem(ControlPlayerWeapons);
+        world.addPlugin(SoundPlugin);
+        world.resources.get(VolumeResource)!.volume = 0.5;
+
+        const player = new Entity('player');
+        player.components.set(PlayerShipSelector, undefined);
+        player.components.set(ActiveSecondaryWeapon, { secondary: null, autoSelected: false });
+        player.components.set(WeaponsStateComponent, new Map([
+            [missileA.id, { count: 1, firing: false }],
+            [missileB.id, { count: 1, firing: false }],
+        ]));
+        player.components.set(WeaponsComponent, new DefaultMap(getDefaultWeaponLocalState));
+        world.entities.set('p1', player);
+
+        const soundIds: string[] = [];
+        world.events.get(SoundEvent).subscribe(ev => soundIds.push(ev.id));
+
+        // Initial automatic selection by SyncActiveSecondaryWeaponSystem -> no manual tick
+        world.step();
+        expect(player.components.get(ActiveSecondaryWeapon)?.secondary).toBe(missileA.id);
+        expect(soundIds).toEqual([]);
+
+        // Manual cycle (W / nextSecondary) -> emits nova:152 ONCE, leaves component.manual = false
+        world.emit(ControlStateEvent, new Map([['nextSecondary', 'start']]));
+        world.step();
+        expect(player.components.get(ActiveSecondaryWeapon)?.secondary).toBe(missileB.id);
+        expect(player.components.get(ActiveSecondaryWeapon)?.manual).toBeFalse();
+        expect(soundIds).toEqual(['nova:152']);
+
+        // Remove active secondary so SyncActiveSecondaryWeaponSystem auto-switches back to missileA -> NO nova:152!
+        soundIds.length = 0;
+        player.components.get(WeaponsStateComponent)!.set(missileB.id, { count: 0, firing: false });
+        world.step();
+        expect(player.components.get(ActiveSecondaryWeapon)?.secondary).toBe(missileA.id);
+        expect(soundIds).toEqual([]);
 
         world.removePlugin(SoundPlugin);
     });

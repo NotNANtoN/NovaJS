@@ -37,6 +37,8 @@ import {
 import { CloakDeviceComponent, CloakStateComponent } from '../cloaking_plugin';
 import {
     conquestCargoUnitPrice,
+    effectiveArenaOutfitPrice,
+    isCloakOutfitData,
     planetaryHarvestYieldForPlanet,
 } from '../conquest_cargo';
 import {
@@ -1959,7 +1961,7 @@ function fillExtraOutfitShopFeatures(
         const targetShip = gameData.data.Ship.getCached?.(vellosTargetId);
         if (targetShip) {
             fillHullUpgradeFeatures(
-                { ...ctx, nextHullCost: Math.max(1_000, outfit.price || 950_000) },
+                { ...ctx, nextHullCost: Math.max(1_000, effectiveArenaOutfitPrice(outfit, true) || 950_000) },
                 targetShip,
                 gameData,
                 out,
@@ -1987,7 +1989,7 @@ function fillExtraOutfitShopFeatures(
     // Signed mass fraction so Mass Expansion (-10t) & Sigma Mass Expansion (-100t) emit negative (freed mass)!
     const rawMass = outfit.physics?.freeMass ?? 0;
     out[18] = isEscapePod ? 1 : 0;
-    out[19] = outfit.cloak ? 1 : 0;
+    out[19] = isCloakOutfitData(outfit) ? 1 : 0;
     out[20] = isBayOrTurret ? 1 : 0;
     out[21] = clamp(rawMass / Math.max(10, curFreeMass), -1.0, 1.5);
 }
@@ -2120,7 +2122,7 @@ export function chooseUnifiedDockPurchase(params: {
 
         for (let i = 0; i < availableOutfits.length; i++) {
             const entry = availableOutfits[i]!;
-            const price = Math.max(1, entry.outfit.price || 25_000);
+            const price = Math.max(1, effectiveArenaOutfitPrice(entry.outfit, true) || 25_000);
             const maxAllowed = Math.max(1, entry.outfit.max || 1);
             if (entry.ownedCount >= maxAllowed || ctx.credits < price) continue;
             const fOut = new Float32Array(featDim);
@@ -2187,7 +2189,7 @@ export function chooseUnifiedDockPurchase(params: {
 
     for (let i = 0; i < availableOutfits.length; i++) {
         const entry = availableOutfits[i]!;
-        const price = Math.max(1, entry.outfit.price || 25_000);
+        const price = Math.max(1, effectiveArenaOutfitPrice(entry.outfit, true) || 25_000);
         const maxAllowed = Math.max(1, entry.outfit.max || 1);
         if (entry.ownedCount >= maxAllowed || ctx.credits < price) continue;
         SCRATCH_U_SHOP_FEAT.fill(0);

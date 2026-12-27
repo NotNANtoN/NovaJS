@@ -83,6 +83,7 @@ import {
     type ConquestAutoSellReport,
     conquestCommodityInfo,
     effectiveArenaOutfitPrice,
+    effectiveArenaOutfitSellRefund,
     evaluateConquestLandingAutoSell,
     type HangarFabricationDiscount,
     isCloakOutfitData,
@@ -2355,7 +2356,7 @@ export class CombatLedger {
                             authority.installedOutfits.set(outfit.id, held - 1);
                         }
                     }
-                    credits += Math.floor(effectiveArenaOutfitPrice(outfit, conquest) * 0.25);
+                    credits += effectiveArenaOutfitSellRefund(outfit, conquest);
                 }
                 break;
             }
