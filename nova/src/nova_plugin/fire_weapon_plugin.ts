@@ -3,7 +3,7 @@ import { Animation } from 'novadatainterface/Animation';
 import { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { Gettable } from 'novadatainterface/Gettable';
 import { TurretBlindSpots, WeaponData } from 'novadatainterface/WeaponData';
-import { Emit, EmitFunction, Entities, GetEntity, RunQuery, RunQueryFunction, UUID } from 'nova_ecs/arg_types';
+import { Emit, EmitFunction, Entities, GetEntity, GetWorld, RunQuery, RunQueryFunction, UUID } from 'nova_ecs/arg_types';
 import { Component } from 'nova_ecs/component';
 import { Angle } from 'nova_ecs/datatypes/angle';
 import { BOUNDARY, Position } from 'nova_ecs/datatypes/position';
@@ -241,7 +241,7 @@ const FireLogSourceQuery = new Query([
 ] as const, 'FireLogSourceQuery');
 
 const ConstructorQuery = new Query([
-    Entities, Emit, WeaponEntries, SingletonComponent, EntityBudgetResource,
+    Entities, Emit, WeaponEntries, SingletonComponent, EntityBudgetResource, GetWorld,
 ] as const);
 
 export const VulnerableToPD = new Component<undefined>('VulnerableToPD');
@@ -279,13 +279,14 @@ export abstract class WeaponEntry {
     protected entities: EntityMap;
     protected emit: EmitFunction;
     protected budget: EntityBudget;
+    protected world: World;
     protected abstract pointDefenseRangeSquared: number;
     readonly syncAsFireEvent: boolean = true;
     private lastPdSoundAt = new Map<string, number>();
 
     constructor(public data: WeaponData, protected runQuery: RunQueryFunction) {
         let weaponEntries: Gettable<WeaponEntry | undefined>;
-        [this.entities, this.emit, weaponEntries, , this.budget] = runQuery(ConstructorQuery)[0];
+        [this.entities, this.emit, weaponEntries, , this.budget, this.world] = runQuery(ConstructorQuery)[0];
         if ('submunitions' in this.data) {
             for (const sub of this.data.submunitions) weaponEntries.get(sub.id);
         }
@@ -336,11 +337,23 @@ export abstract class WeaponEntry {
         if (isPointDefenseGuidance(this.data.guidance) && this.runQuery(PointDefenseQuery).length === 0) {
             return undefined;
         }
-        const results = this.runQuery(FireFromEntityQuery, source);
-        if (!results[0]) return undefined;
-
-        let [weapons, entities, movement, animation, uuid, owner, targetVal,
-            destructionStarted, armor, entity, time, protectionState, platform] = results[0];
+        const entities = this.entities;
+        const entity = entities.get(source);
+        if (!entity) return undefined;
+        const comps = entity.components;
+        const movement = comps.get(MovementStateComponent);
+        const animation = comps.get(AnimationComponent);
+        if (!movement || !animation) return undefined;
+        const time = this.world.resources.get(TimeResource);
+        if (!time) return undefined;
+        let weapons = comps.get(WeaponsComponent);
+        const uuid = source;
+        let owner = comps.get(OwnerComponent);
+        const targetVal = comps.get(TargetComponent);
+        const destructionStarted = comps.get(DestructionStartedComponent);
+        const armor = comps.get(ArmorComponent);
+        const protectionState = this.world.resources.get(ArenaProtectionStateResource);
+        const platform = this.world.resources.get(PlatformResource);
         if (attackOriginLocked(destructionStarted, armor?.current)) return undefined;
         if (!isPointDefenseGuidance(this.data.guidance)
             && isShipWeaponsJammed(protectionState, entity, uuid, time.time, platform)) {

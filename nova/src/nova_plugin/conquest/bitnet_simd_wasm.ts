@@ -266,8 +266,12 @@ export class W1A1SimdArena {
     }
 
     runLayer(layer: W1A1SimdLayerHandle, outDst: Float32Array, addToOut = false): void {
+        const rows = layer.rows;
+        const view = this.outView;
         if (addToOut) {
-            this.outView.set(outDst.subarray(0, layer.rows), 0);
+            for (let i = 0; i < rows; i++) {
+                view[i] = outDst[i]!;
+            }
         }
         this.matvecFn(
             layer.wOff,
@@ -276,14 +280,13 @@ export class W1A1SimdArena {
             layer.alphaOff,
             layer.biasOff,
             this.outOff,
-            layer.rows,
+            rows,
             layer.cols,
             layer.chunks16,
             addToOut ? 1 : 0,
         );
-        const src = this.outView;
-        for (let i = 0; i < layer.rows; i++) {
-            outDst[i] = src[i]!;
+        for (let i = 0; i < rows; i++) {
+            outDst[i] = view[i]!;
         }
     }
 }

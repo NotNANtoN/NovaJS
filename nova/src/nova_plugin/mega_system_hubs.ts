@@ -1,6 +1,6 @@
 import { NovaDataType } from 'novadatainterface/NovaDataInterface';
 import type { PlanetData } from 'novadatainterface/PlanetData';
-import { sameResourceId } from '../common/resource_id';
+import { bareResourceId, sameResourceId } from '../common/resource_id';
 
 export type MegaHubFaction =
     | 'federation'
@@ -345,6 +345,27 @@ const MEGA_HUB_CUSTOM_ID_SET = new Set<string>([
     'conquest:sol_mars',
 ]);
 
+const MEGA_HUB_SPEC_BY_ID = new Map<string, MegaHubSpec>();
+const MEGA_HUB_SPEC_BY_BARE_ID = new Map<string, MegaHubSpec>();
+for (let i = 0; i < MEGA_HUB_SPECS.length; i++) {
+    const spec = MEGA_HUB_SPECS[i]!;
+    MEGA_HUB_SPEC_BY_ID.set(spec.planetId, spec);
+    const bare = bareResourceId(spec.planetId);
+    if (!MEGA_HUB_SPEC_BY_BARE_ID.has(bare)) {
+        MEGA_HUB_SPEC_BY_BARE_ID.set(bare, spec);
+    }
+    if (spec.aliasPlanetIds) {
+        for (let j = 0; j < spec.aliasPlanetIds.length; j++) {
+            const alias = spec.aliasPlanetIds[j]!;
+            MEGA_HUB_SPEC_BY_ID.set(alias, spec);
+            const aliasBare = bareResourceId(alias);
+            if (!MEGA_HUB_SPEC_BY_BARE_ID.has(aliasBare)) {
+                MEGA_HUB_SPEC_BY_BARE_ID.set(aliasBare, spec);
+            }
+        }
+    }
+}
+
 /**
  * Resolves a planet ID to its declarative `MegaHubSpec` in Sol Mega-System
  * (`ffa_mega`). Matches strictly by resource ID (including `aliasPlanetIds`)
@@ -354,24 +375,15 @@ export function getMegaHubSpec(planetId: string | undefined): MegaHubSpec | unde
     if (!planetId) {
         return undefined;
     }
+    const direct = MEGA_HUB_SPEC_BY_ID.get(planetId);
+    if (direct) {
+        return direct;
+    }
     const trimmed = planetId.trim();
     if (!trimmed) {
         return undefined;
     }
-    for (let i = 0; i < MEGA_HUB_SPECS.length; i++) {
-        const spec = MEGA_HUB_SPECS[i]!;
-        if (sameResourceId(trimmed, spec.planetId)) {
-            return spec;
-        }
-        if (spec.aliasPlanetIds) {
-            for (let j = 0; j < spec.aliasPlanetIds.length; j++) {
-                if (sameResourceId(trimmed, spec.aliasPlanetIds[j]!)) {
-                    return spec;
-                }
-            }
-        }
-    }
-    return undefined;
+    return MEGA_HUB_SPEC_BY_ID.get(trimmed) ?? MEGA_HUB_SPEC_BY_BARE_ID.get(bareResourceId(trimmed));
 }
 
 export function isMegaHubCustomPlanetId(planetId: string | undefined): boolean {

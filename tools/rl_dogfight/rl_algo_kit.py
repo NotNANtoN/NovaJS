@@ -62,10 +62,26 @@ class HLGaussCodec:
         self.edges = torch.linspace(self.v_min, self.v_max, self.num_bins + 1, dtype=torch.float32)
         self.centers = 0.5 * (self.edges[:-1] + self.edges[1:])
         self._inv_sqrt2_sigma = 1.0 / (math.sqrt(2.0) * self.sigma)
+        self._edges_by_dev: dict[torch.device, torch.Tensor] = {self.edges.device: self.edges}
+        self._centers_by_dev: dict[torch.device, torch.Tensor] = {self.centers.device: self.centers}
+
+    def _edges_for(self, device: torch.device) -> torch.Tensor:
+        t = self._edges_by_dev.get(device)
+        if t is None:
+            t = self.edges.to(device)
+            self._edges_by_dev[device] = t
+        return t
+
+    def _centers_for(self, device: torch.device) -> torch.Tensor:
+        t = self._centers_by_dev.get(device)
+        if t is None:
+            t = self.centers.to(device)
+            self._centers_by_dev[device] = t
+        return t
 
     def to_probs(self, raw_targets: torch.Tensor) -> torch.Tensor:
         y = symlog(raw_targets.float()).clamp(self.v_min, self.v_max).unsqueeze(-1)
-        edges = self.edges.to(y.device)
+        edges = self._edges_for(y.device)
         cdf = 0.5 * (1.0 + torch.erf((edges.unsqueeze(0) - y) * self._inv_sqrt2_sigma))
         probs = (cdf[:, 1:] - cdf[:, :-1]).clamp_min(0.0)
         return probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-8)
@@ -78,7 +94,7 @@ class HLGaussCodec:
     @torch.no_grad()
     def expected_value(self, logits: torch.Tensor) -> torch.Tensor:
         p = torch.softmax(logits.float(), dim=-1)
-        centers = self.centers.to(logits.device)
+        centers = self._centers_for(logits.device)
         z = (p * centers).sum(dim=-1)
         return symexp(z)
 
@@ -138,11 +154,14 @@ def encoder_equilibrium_loss(
         (256, 288, obs_flat[:, radar_off : radar_off + radar_dim].abs().sum(dim=-1) > 1e-4),
     ]
     eq_loss = z_flat.new_tensor(0.0)
+    zero_t = z_flat.new_tensor(0.0)
     for lo, hi, mask in slices:
-        if int(mask.sum().item()) >= 8:
-            sub = z_flat[mask, lo:hi]
-            rms = torch.sqrt(sub.pow(2).mean().clamp_min(1e-4))
-            eq_loss = eq_loss + torch.log(rms).pow(2)
+        m_f = mask.to(z_flat.dtype).unsqueeze(-1)
+        cnt = m_f.sum()
+        sub = z_flat[:, lo:hi]
+        mean_sq = (sub.pow(2) * m_f).sum() / (cnt * float(hi - lo)).clamp_min(1.0)
+        rms = torch.sqrt(mean_sq.clamp_min(1e-4))
+        eq_loss = eq_loss + torch.where(cnt >= 8.0, torch.log(rms).pow(2), zero_t)
     rms_all = torch.sqrt(z_flat.pow(2).mean(dim=0, keepdim=True) + 0.15 * 0.15)
     soft_sign_mean = torch.erf(z_flat / (math.sqrt(2.0) * kappa * rms_all)).mean(dim=0)
     bal_loss = soft_sign_mean.pow(2).mean()
@@ -159,6 +178,7 @@ def exact_flight_kl(
     int_res: torch.Tensor,
     turn_std: float,
     inv_bt: float,
+    return_parts: bool = False,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Zero-variance analytical KL(pi_0 || pi) decomposed across turn, Bernoullis, and intent."""
     kl_turn = 0.5 * ((lg[..., 0] - lg0[..., 0]) / max(1e-4, turn_std)).pow(2)
@@ -178,6 +198,8 @@ def exact_flight_kl(
     kl_int = (q0 * (q0_log - q1_log)).sum(dim=-1) * int_res
 
     tot = (kl_turn + kl_bern + kl_int).mean()
+    if not return_parts:
+        return tot, {}
     parts = {
         "kl_turn": float(kl_turn.mean().item()),
         "kl_bern": float(kl_bern.mean().item()),
@@ -197,7 +219,7 @@ def _aspo_term(
     dual_clip: float,
 ) -> torch.Tensor:
     r = torch.exp(log_r.clamp(-4.0, 4.0))
-    eps = torch.where(adv >= 0.0, torch.full_like(adv, eps_high), torch.full_like(adv, eps_low))
+    eps = torch.where(adv >= 0.0, adv.new_tensor(eps_high), adv.new_tensor(eps_low))
     # Dual-Clip safety clamp prevents negative-advantage quadratic blowup if a rare Bernoulli spikes
     r_safe = torch.where(adv < 0.0, r.clamp(max=dual_clip), r)
     return r_safe * adv - (adv.abs() / (2.0 * eps)) * (r_safe - 1.0).pow(2)
@@ -225,20 +247,24 @@ def aspo_factorized_flight_loss(
     fire_ent_mult: float = 1.0,
     safe_orbit_mask: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Action-group factorized Asymmetric SPO loss + entropy (decouples turn from 6 Bernoullis & intent)."""
-    d_turn_new = torch.distributions.Normal(logits_s[:, :, 0], turn_std)
-    d_turn_old = torch.distributions.Normal(old_lg_s[:, :, 0], turn_std)
-    lr_turn = d_turn_new.log_prob(act_s[:, :, 0]) - d_turn_old.log_prob(act_s[:, :, 0])
+    """Pure-functional Action-group factorized Asymmetric SPO loss + entropy (zero torch.distributions / zero MPS sync)."""
+    inv_var = 1.0 / (max(1e-4, turn_std) ** 2)
+    a_turn = act_s[:, :, 0]
+    lr_turn = -0.5 * ((a_turn - logits_s[:, :, 0]).pow(2) - (a_turn - old_lg_s[:, :, 0]).pow(2)) * inv_var
 
-    d_bern_new = torch.distributions.Bernoulli(logits=(logits_s[:, :, 1:] * inv_bt).clamp(-14.0, 14.0))
-    d_bern_old = torch.distributions.Bernoulli(logits=(old_lg_s[:, :, 1:] * inv_bt).clamp(-14.0, 14.0))
+    l_b_new = (logits_s[:, :, 1:] * inv_bt).clamp(-14.0, 14.0)
+    l_b_old = (old_lg_s[:, :, 1:] * inv_bt).clamp(-14.0, 14.0)
+    a_b = act_s[:, :, 1:]
+    lp_b_new = -F.binary_cross_entropy_with_logits(l_b_new, a_b, reduction="none")
+    lp_b_old = -F.binary_cross_entropy_with_logits(l_b_old, a_b, reduction="none")
     n_bern = float(logits_s.shape[-1] - 1)
     # GSPO-style geometric-mean ratio across the 6 Bernoulli controls prevents 6-dim ratio explosion
-    lr_bern = (d_bern_new.log_prob(act_s[:, :, 1:]) - d_bern_old.log_prob(act_s[:, :, 1:])).sum(dim=-1) / max(1.0, n_bern)
+    lr_bern = (lp_b_new - lp_b_old).sum(dim=-1) / max(1.0, n_bern)
 
-    d_int_new = torch.distributions.Categorical(logits=(ilg_s * inv_bt).clamp(-14.0, 14.0))
-    d_int_old = torch.distributions.Categorical(logits=(old_ilg_s * inv_bt).clamp(-14.0, 14.0))
-    lr_int = (d_int_new.log_prob(int_s) - d_int_old.log_prob(int_s)) * int_res_s
+    l_i_new = F.log_softmax((ilg_s * inv_bt).clamp(-14.0, 14.0), dim=-1)
+    l_i_old = F.log_softmax((old_ilg_s * inv_bt).clamp(-14.0, 14.0), dim=-1)
+    int_idx = int_s.unsqueeze(-1)
+    lr_int = (l_i_new.gather(-1, int_idx).squeeze(-1) - l_i_old.gather(-1, int_idx).squeeze(-1)) * int_res_s
 
     j_turn = _aspo_term(lr_turn, adv_s, eps_low, eps_high, dual_clip)
     j_bern = _aspo_term(lr_bern, adv_s, eps_low, eps_high, dual_clip)
@@ -250,7 +276,10 @@ def aspo_factorized_flight_loss(
     if seq_is_w is not None:
         j_comb = j_comb * seq_is_w.unsqueeze(1)
     pi_loss = -j_comb.mean()
-    bern_ent = d_bern_new.entropy()
+
+    # Exact Bernoulli entropy: softplus(-l) + (1 - sigmoid(l)) * l
+    p_b_new = torch.sigmoid(l_b_new)
+    bern_ent = F.softplus(-l_b_new) + (1.0 - p_b_new) * l_b_new
     if (fire_ent_mult != 1.0 or safe_orbit_mask is not None) and bern_ent.shape[-1] >= 4:
         ew = torch.ones_like(bern_ent)
         if fire_ent_mult != 1.0:
@@ -259,7 +288,8 @@ def aspo_factorized_flight_loss(
             # Never reward firing entropy inside 220u orbital sentry perimeters (obs[60] > 0.5)!
             ew[:, :, 2:4] = ew[:, :, 2:4] * (1.0 - safe_orbit_mask.unsqueeze(-1))
         bern_ent = bern_ent * ew
-    ent = bern_ent.mean() + 0.25 * d_int_new.entropy().mean()
+    ent_int = -(l_i_new.exp() * l_i_new).sum(dim=-1)
+    ent = bern_ent.mean() + 0.25 * ent_int.mean()
     return pi_loss, ent
 
 
@@ -331,18 +361,24 @@ def compute_dtvb_smdp_returns(
     tau_macro: float = 240.0,
     tau_bridge: float = 40.0,
     gae_lam: float = 0.95,
+    tau_lam_adv: float = 0.0,
+    tau_lam_ret_fast: float = 0.0,
+    tau_lam_ret_slow: float = 0.0,
     dk_obs_dim: int = 12,
     use_value_bridge: bool = True,
     bridge_blend: float = 1.0,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    return_mc: bool = False,
+) -> tuple:
     """
-    Exact continuous-time GAE + DTVB-SMDP cross-head value bridge:
+    Vectorized exact continuous-time GAE + DTVB-SMDP cross-head value bridge:
       - Fixes alive match-end truncation bug (bootstraps v_ema instead of 0.0!)
+      - Continuous-time lambda horizons (tau_lam_adv, tau_lam_ret_fast, tau_lam_ret_slow)
+        eliminate the 0.975s fixed-step gae_lam=0.95 mirage at 20 Hz!
       - Dual-horizon space critic targets (ret_fast @ tau_flight, ret_slow @ tau_macro)
       - Telescoping cross-head bridge B[t0] cuts flight-noise variance ~8.2x for Shop/Dock
       - Chains multi-buy shop clicks inside a single dock visit backward
       - Subtracts strictly F_m-measurable pre-dock V_slow(s_f) (zero-bias residualization!)
-    Returns: (adv_fast, ret_fast, ret_slow, dk_ret, sh_res_ret)
+    Returns: (adv_fast, ret_fast, ret_slow, dk_ret, sh_res_ret) [or + (mc_fast, mc_slow) if return_mc]
     """
     fl_tail = obs_dim + gru_h + 2 * act_dim
     dk_rew_col = gru_h + dk_obs_dim + 2
@@ -351,62 +387,162 @@ def compute_dtvb_smdp_returns(
     sh_fidx_col = gru_h + max_shop_cands * shop_dim + 6
 
     N = fl.shape[0]
-    rews = fl[:, fl_tail + 0]
-    dts = np.clip(fl[:, fl_tail + 1], 0.01, 5.0)
-    dones = fl[:, fl_tail + 2]
-    is_new = fl[:, fl_tail + 3]
+    if N == 0:
+        empty = np.zeros(0, dtype=np.float32)
+        base_ret = (empty, empty, empty, np.zeros(dk.shape[0], dtype=np.float32), np.zeros(sh.shape[0], dtype=np.float32))
+        return (*base_ret, empty, empty) if return_mc else base_ret
 
-    adv_fast = np.zeros(N, dtype=np.float32)
-    ret_fast = np.zeros(N, dtype=np.float32)
-    ret_slow = np.zeros(N, dtype=np.float32)
-    b_fast = np.zeros(N, dtype=np.float32)
-    b_slow = np.zeros(N, dtype=np.float32)
+    rews = fl[:, fl_tail + 0].astype(np.float64, copy=False)
+    dts = np.clip(fl[:, fl_tail + 1].astype(np.float64, copy=False), 0.01, 5.0)
+    dones = fl[:, fl_tail + 2] > 0.5
+    is_new = fl[:, fl_tail + 3] > 0.5
 
-    gae_f = 0.0
-    gae_s = 0.0
-    bf = 0.0
-    bs = 0.0
-    inv_eff_f = (1.0 / max(1.0, tau_flight)) + (1.0 / max(1.0, tau_bridge))
-    inv_eff_s = (1.0 / max(1.0, tau_macro)) + (1.0 / max(1.0, tau_bridge))
+    # Split into contiguous episode segments [start, end) so we run ONE vectorized backward scan across all E episodes!
+    ep_starts = np.flatnonzero(is_new)
+    if ep_starts.size == 0 or ep_starts[0] != 0:
+        ep_starts = np.concatenate([np.array([0], dtype=np.int64), ep_starts])
+    ep_ends = np.concatenate([ep_starts[1:], np.array([N], dtype=np.int64)])
+    ep_lens = ep_ends - ep_starts
+    E = int(ep_starts.size)
+    L_max = int(ep_lens.max())
 
-    for i in range(N - 1, -1, -1):
-        has_next = (i + 1 < N) and (is_new[i + 1] < 0.5)
-        is_death = dones[i] > 0.5
-        dt_i = float(dts[i + 1]) if has_next else float(dts[i])
-        g_f = math.exp(-dt_i / max(1.0, tau_flight))
-        g_s = math.exp(-dt_i / max(1.0, tau_macro))
+    # Precompute per-tick deltas and continuous-time discounts in vectorized NumPy
+    has_next = np.ones(N, dtype=np.bool_)
+    has_next[-1] = False
+    has_next[:-1] = ~is_new[1:]
 
-        if is_death:
-            # True terminal death -> zero future value
-            next_vf = 0.0
-            next_vs = 0.0
-            cont_gae = 0.0
-            cont_br = 0.0
-        elif has_next:
-            next_vf = float(v_fast[i + 1])
-            next_vs = float(v_slow[i + 1])
-            cont_gae = 1.0
-            cont_br = 1.0
-        else:
-            # Alive match-end truncation -> EXACT non-terminal self-bootstrap via Polyak-EMA critic!
-            next_vf = float(v_fast_ema[i])
-            next_vs = float(v_slow_ema[i])
-            cont_gae = 0.0
-            cont_br = 0.0
+    dt_i = np.empty(N, dtype=np.float64)
+    dt_i[:-1] = np.where(has_next[:-1], dts[1:], dts[:-1])
+    dt_i[-1] = dts[-1]
 
-        delta_f = float(rews[i]) + (0.0 if is_death else g_f * next_vf) - float(v_fast[i])
-        delta_s = float(rews[i]) + (0.0 if is_death else g_s * next_vs) - float(v_slow[i])
+    inv_tf = 1.0 / max(1.0, tau_flight)
+    inv_tm = 1.0 / max(1.0, tau_macro)
+    inv_eff_f = inv_tf + 1.0 / max(1.0, tau_bridge)
+    inv_eff_s = inv_tm + 1.0 / max(1.0, tau_bridge)
 
-        gae_f = delta_f + g_f * gae_lam * cont_gae * gae_f
-        gae_s = delta_s + g_s * gae_lam * cont_gae * gae_s
-        adv_fast[i] = gae_f
-        ret_fast[i] = gae_f + float(v_fast[i])
-        ret_slow[i] = gae_s + float(v_slow[i])
+    g_f = np.exp(-dt_i * inv_tf)
+    g_s = np.exp(-dt_i * inv_tm)
+    cont = has_next & (~dones)
+    cont_f = cont.astype(np.float64)
 
-        bf = delta_f + (math.exp(-dt_i * inv_eff_f) * bf if cont_br > 0.5 else 0.0)
-        bs = delta_s + (math.exp(-dt_i * inv_eff_s) * bs if cont_br > 0.5 else 0.0)
-        b_fast[i] = bf
-        b_slow[i] = bs
+    next_vf = np.empty(N, dtype=np.float64)
+    next_vs = np.empty(N, dtype=np.float64)
+    vf64 = v_fast.astype(np.float64, copy=False)
+    vs64 = v_slow.astype(np.float64, copy=False)
+    vfe64 = v_fast_ema.astype(np.float64, copy=False)
+    vse64 = v_slow_ema.astype(np.float64, copy=False)
+
+    next_vf[:-1] = np.where(dones[:-1], 0.0, np.where(has_next[:-1], vf64[1:], vfe64[:-1]))
+    next_vf[-1] = 0.0 if dones[-1] else vfe64[-1]
+    next_vs[:-1] = np.where(dones[:-1], 0.0, np.where(has_next[:-1], vs64[1:], vse64[:-1]))
+    next_vs[-1] = 0.0 if dones[-1] else vse64[-1]
+
+    delta_f = rews + np.where(dones, 0.0, g_f * next_vf) - vf64
+    delta_s = rews + np.where(dones, 0.0, g_s * next_vs) - vs64
+
+    # Continuous-time lambda factors (decoupled actor GAE vs critic TD(lambda) horizons!)
+    lam_adv = np.exp(-dt_i / tau_lam_adv) if tau_lam_adv > 0.0 else np.full(N, float(gae_lam), dtype=np.float64)
+    lam_rf = np.exp(-dt_i / tau_lam_ret_fast) if tau_lam_ret_fast > 0.0 else lam_adv
+    lam_rs = np.exp(-dt_i / tau_lam_ret_slow) if tau_lam_ret_slow > 0.0 else lam_adv
+
+    c_adv = g_f * lam_adv * cont_f
+    c_rf = g_f * lam_rf * cont_f
+    c_rs = g_s * lam_rs * cont_f
+    c_bf = np.exp(-dt_i * inv_eff_f) * cont_f
+    c_bs = np.exp(-dt_i * inv_eff_s) * cont_f
+
+    # Pack into [E, L_max] right-aligned or left-aligned padded arrays for ultra-fast vectorized backward scan
+    df_2d = np.zeros((E, L_max), dtype=np.float64)
+    ds_2d = np.zeros((E, L_max), dtype=np.float64)
+    ca_2d = np.zeros((E, L_max), dtype=np.float64)
+    crf_2d = np.zeros((E, L_max), dtype=np.float64)
+    crs_2d = np.zeros((E, L_max), dtype=np.float64)
+    cbf_2d = np.zeros((E, L_max), dtype=np.float64)
+    cbs_2d = np.zeros((E, L_max), dtype=np.float64)
+
+    if return_mc:
+        rw_2d = np.zeros((E, L_max), dtype=np.float64)
+        gf_mc_2d = np.zeros((E, L_max), dtype=np.float64)
+        gs_mc_2d = np.zeros((E, L_max), dtype=np.float64)
+        boot_f = np.zeros(E, dtype=np.float64)
+        boot_s = np.zeros(E, dtype=np.float64)
+
+    for e in range(E):
+        s0, s1 = int(ep_starts[e]), int(ep_ends[e])
+        ln = s1 - s0
+        df_2d[e, :ln] = delta_f[s0:s1]
+        ds_2d[e, :ln] = delta_s[s0:s1]
+        ca_2d[e, :ln] = c_adv[s0:s1]
+        crf_2d[e, :ln] = c_rf[s0:s1]
+        crs_2d[e, :ln] = c_rs[s0:s1]
+        cbf_2d[e, :ln] = c_bf[s0:s1]
+        cbs_2d[e, :ln] = c_bs[s0:s1]
+        if return_mc:
+            rw_2d[e, :ln] = rews[s0:s1]
+            gf_mc_2d[e, :ln] = g_f[s0:s1] * cont_f[s0:s1]
+            gs_mc_2d[e, :ln] = g_s[s0:s1] * cont_f[s0:s1]
+            if not dones[s1 - 1]:
+                # Alive match-end truncation exact bootstrap for MC return diagnostic
+                rw_2d[e, ln - 1] += 0.0  # handled via boot_f/boot_s right after loop
+                boot_f[e] = g_f[s1 - 1] * vfe64[s1 - 1]
+                boot_s[e] = g_s[s1 - 1] * vse64[s1 - 1]
+
+    adv_2d = np.empty((E, L_max), dtype=np.float64)
+    grf_2d = np.empty((E, L_max), dtype=np.float64)
+    grs_2d = np.empty((E, L_max), dtype=np.float64)
+    bf_2d = np.empty((E, L_max), dtype=np.float64)
+    bs_2d = np.empty((E, L_max), dtype=np.float64)
+
+    ga_a = np.zeros(E, dtype=np.float64)
+    ga_rf = np.zeros(E, dtype=np.float64)
+    ga_rs = np.zeros(E, dtype=np.float64)
+    bf_a = np.zeros(E, dtype=np.float64)
+    bs_a = np.zeros(E, dtype=np.float64)
+
+    if return_mc:
+        mcf_2d = np.empty((E, L_max), dtype=np.float64)
+        mcs_2d = np.empty((E, L_max), dtype=np.float64)
+        mcf_a = np.zeros(E, dtype=np.float64)
+        mcs_a = np.zeros(E, dtype=np.float64)
+        ep_last = ep_lens - 1
+
+    for t in range(L_max - 1, -1, -1):
+        ga_a = df_2d[:, t] + ca_2d[:, t] * ga_a
+        ga_rf = df_2d[:, t] + crf_2d[:, t] * ga_rf
+        ga_rs = ds_2d[:, t] + crs_2d[:, t] * ga_rs
+        bf_a = df_2d[:, t] + cbf_2d[:, t] * bf_a
+        bs_a = ds_2d[:, t] + cbs_2d[:, t] * bs_a
+        adv_2d[:, t] = ga_a
+        grf_2d[:, t] = ga_rf
+        grs_2d[:, t] = ga_rs
+        bf_2d[:, t] = bf_a
+        bs_2d[:, t] = bs_a
+        if return_mc:
+            at_end = (ep_last == t)
+            mcf_a = rw_2d[:, t] + gf_mc_2d[:, t] * mcf_a + np.where(at_end, boot_f, 0.0)
+            mcs_a = rw_2d[:, t] + gs_mc_2d[:, t] * mcs_a + np.where(at_end, boot_s, 0.0)
+            mcf_2d[:, t] = mcf_a
+            mcs_2d[:, t] = mcs_a
+
+    adv_fast = np.empty(N, dtype=np.float32)
+    ret_fast = np.empty(N, dtype=np.float32)
+    ret_slow = np.empty(N, dtype=np.float32)
+    b_fast = np.empty(N, dtype=np.float32)
+    b_slow = np.empty(N, dtype=np.float32)
+    mc_fast = np.empty(N, dtype=np.float32) if return_mc else None
+    mc_slow = np.empty(N, dtype=np.float32) if return_mc else None
+
+    for e in range(E):
+        s0, s1 = int(ep_starts[e]), int(ep_ends[e])
+        ln = s1 - s0
+        adv_fast[s0:s1] = adv_2d[e, :ln]
+        ret_fast[s0:s1] = grf_2d[e, :ln] + vf64[s0:s1]
+        ret_slow[s0:s1] = grs_2d[e, :ln] + vs64[s0:s1]
+        b_fast[s0:s1] = bf_2d[e, :ln]
+        b_slow[s0:s1] = bs_2d[e, :ln]
+        if return_mc and mc_fast is not None and mc_slow is not None:
+            mc_fast[s0:s1] = mcf_2d[e, :ln]
+            mc_slow[s0:s1] = mcs_2d[e, :ln]
 
     bb = max(0.0, min(1.0, float(bridge_blend))) if use_value_bridge else 0.0
 
@@ -418,7 +554,7 @@ def compute_dtvb_smdp_returns(
     for j in range(dk.shape[0]):
         f_idx = int(dk[j, dk_fidx_col])
         imm = float(dk[j, dk_rew_col])
-        if 0 <= f_idx + 1 < N and is_new[f_idx + 1] < 0.5:
+        if 0 <= f_idx + 1 < N and not is_new[f_idx + 1]:
             wait_sec = 0.5 * (last_j_for_fidx[f_idx] - j + 1)
             disc = math.exp(-wait_sec / max(1.0, tau_flight))
             bridge_val = float(v_fast[f_idx + 1] + b_fast[f_idx + 1])
@@ -439,7 +575,7 @@ def compute_dtvb_smdp_returns(
         if same_dock_next:
             # Chain intra-dock purchases (click m_1 gets credit for weapons/upgrades unlocked on clicks m_2..m_k!)
             sh_raw[j] = imm_sh + 0.99 * sh_raw[j + 1]
-        elif 0 <= f_idx + 1 < N and is_new[f_idx + 1] < 0.5:
+        elif 0 <= f_idx + 1 < N and not is_new[f_idx + 1]:
             bridge_val = float(v_slow[f_idx + 1] + b_slow[f_idx + 1])
             mc_val = float(ret_slow[f_idx + 1])
             post_val = (1.0 - bb) * mc_val + bb * bridge_val
@@ -456,6 +592,8 @@ def compute_dtvb_smdp_returns(
         else:
             sh_res[j] = sh_raw[j]
 
+    if return_mc:
+        return adv_fast, ret_fast, ret_slow, dk_ret, sh_res, mc_fast, mc_slow
     return adv_fast, ret_fast, ret_slow, dk_ret, sh_res
 
 
@@ -623,7 +761,10 @@ class PFSPPool:
         for p in valid_paths:
             self.register(p)
 
-    def record_results(self, results: list[dict]) -> None:
+    def record_results(self, results: list[dict], live_ref: dict[str, float] | None = None) -> None:
+        ref_sc = max(100.0, float((live_ref or {}).get("avgScore", 1.0)))
+        ref_w = max(25_000.0, float((live_ref or {}).get("avgWorth", 1.0)))
+        ref_kd = max(0.5, float((live_ref or {}).get("kd", 1.0)))
         for r in results:
             p = str(r.get("path", ""))
             if not p:
@@ -633,9 +774,13 @@ class PFSPPool:
             live_win = 0.0 if r.get("beatLive") else 1.0
             a = 0.35 if st["games"] < 4.0 else 0.18
             st["live_wr"] = (1.0 - a) * st["live_wr"] + a * live_win
-            st["ema_score"] = (1.0 - a) * st["ema_score"] + a * float(r.get("score", 0.0))
-            st["ema_worth"] = (1.0 - a) * st["ema_worth"] + a * float(r.get("worth", 0.0))
-            st["ema_kd"] = (1.0 - a) * st["ema_kd"] + a * float(r.get("kd", 0.0))
+            # Track relative ratios vs same-match live bots so Endgame matches don't monopolize HOF!
+            rel_sc = float(r.get("score", 0.0)) / ref_sc if live_ref else float(r.get("score", 0.0))
+            rel_w = float(r.get("worth", 0.0)) / ref_w if live_ref else float(r.get("worth", 0.0))
+            rel_kd = float(r.get("kd", 0.0)) / ref_kd if live_ref else float(r.get("kd", 0.0))
+            st["ema_score"] = (1.0 - a) * st["ema_score"] + a * rel_sc
+            st["ema_worth"] = (1.0 - a) * st["ema_worth"] + a * rel_w
+            st["ema_kd"] = (1.0 - a) * st["ema_kd"] + a * rel_kd
             st["games"] += 1.0
 
     def sample_slots(self, pool_paths: list[str], n_slots: int = 4) -> list[str]:

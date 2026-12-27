@@ -5,7 +5,9 @@ export function resourceId(id: string | number): string {
 
 /** Strip any namespace prefix (e.g. "nova:128" -> "128"). */
 export function bareResourceId(id: string | number): string {
-    return String(id).replace(/^.*:/, '');
+    const s = typeof id === 'string' ? id : String(id);
+    const colon = s.lastIndexOf(':');
+    return colon >= 0 ? s.slice(colon + 1) : s;
 }
 
 /** Parse the numeric suffix of a resource id (e.g. "nova:128" -> 128), or NaN. */

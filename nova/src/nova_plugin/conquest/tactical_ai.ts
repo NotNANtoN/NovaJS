@@ -12,7 +12,7 @@ import { Time } from 'nova_ecs/plugins/time_plugin';
 import { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { ShipData } from 'novadatainterface/ShipData';
 import { v4 as uuid } from 'uuid';
-import { sameResourceId } from '../../common/resource_id';
+import { bareResourceId, sameResourceId } from '../../common/resource_id';
 import {
     addAllySeparationHazard,
     addExplosionHazard,
@@ -178,9 +178,11 @@ import {
     assessLocalForceBalanceInto,
     BotTacticalCache,
     botTacticalCache,
+    buildFfaPlanetDangerTable,
     buildTacticalEngagementMaps,
     buildTacticalShipSummaries,
     dyingShipHazardsScratch,
+    fillFfaPlanetDangerMap,
     tacticalShipScratch,
     electNewSquadLeader,
     rallySquadRetreat as rallySquadRetreatHelper,
@@ -193,6 +195,7 @@ const BOT_ESCAPE_JUMP_DISTANCE = CONQUEST_JUMP_MIN_DISTANCE + 70; // 420u
 const BOT_RAID_JUMP_DISTANCE = CONQUEST_JUMP_MIN_DISTANCE + 170;  // 520u
 
 const asteroidClaimsScratch = new Map<string, number>();
+const planetByBareIdScratch = new Map<string, ConquestSystemPlanet>();
 
 const OUTFIT_SHOPPING_PRIORITY: Readonly<Record<ConquestBotPersonality, readonly string[]>> = {
     upgrader: [
@@ -1369,7 +1372,16 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
         shipSummariesBuilt = true;
         buildTacticalShipSummaries(ships, time.time, gameData, runtime, playerStore);
         buildTacticalEngagementMaps(bots, time.time, isFfa);
+        if (isFfa) {
+            buildFfaPlanetDangerTable(systemPlanets);
+        }
     };
+
+    planetByBareIdScratch.clear();
+    for (let pIdx = 0; pIdx < systemPlanets.length; pIdx++) {
+        const sp = systemPlanets[pIdx]!;
+        planetByBareIdScratch.set(bareResourceId(sp.id), sp);
+    }
 
     const rallySquadRetreat = (leaderUuid: string, squadId: string | undefined) => {
         if (isFfa) return;
@@ -1587,56 +1599,71 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
         }
 
         if (needsReassess) {
-            const squadLeaderTargetUuid = (
-                botState.squadLeaderUuid
-                && botState.squadLeaderUuid !== botUuid
-            )
-                ? entities.get(botState.squadLeaderUuid)?.components.get(TargetComponent)?.target
-                : undefined;
             ensureShipSummaries();
-            assessLocalForceBalanceInto(
-                tactical,
-                botUuid,
-                botState,
-                movement.position.x,
-                movement.position.y,
-                botEntity,
-                selfEffectiveTier,
-                selfPower,
-                squadLeaderTargetUuid,
-                systemId,
-                provocations,
-                time.time,
-                isFfa,
-                selfProfile,
-                systemPlanets,
-                movement.rotation.angle,
-            );
-            tactical.retreatRecommended = shouldBotRetreat({
-                selfTier: selfEffectiveTier,
-                selfHealthRatio,
-                friendlyPower: tactical.friendlyPower,
-                enemyPower: tactical.enemyPower,
-                maxEnemyTier: tactical.maxEnemyTier,
-                isGarrison: botState.garrison,
-                personality,
-                isFfa,
-                directThreatPower: tactical.directThreatPower,
-                maxDirectThreatTier: tactical.maxDirectThreatTier,
-                selfRating: selfProfile.combatRating,
-                localAllyRating: tactical.localAllyRating,
-                strongestThreatRating: tactical.strongestThreatRating,
-                strongestThreatDist: tactical.strongestThreatDist,
-                strongestThreatClosing: tactical.strongestThreatClosing,
-                strongestImmediateThreatRating: tactical.strongestImmediateThreatRating,
-                strongestImmediateThreatDist: tactical.strongestImmediateThreatDist,
-                strongestImmediateThreatClosing: tactical.strongestImmediateThreatClosing,
-                recentIncomingDps,
-                selfEffectiveHp: selfProfile.effectiveHp,
-                lastAttackerRating: brain.lastAttackerRating,
-                lastAttackerAgeMs,
-                extraThreatKeepoutDist: tactical.rememberedDangerExtraKeepout,
-            });
+            const isFfaUnifiedBot = isMega && Boolean(getUnifiedBrainWeightsForBot(botEntity, botState.botId, ruleset));
+            if (isFfaUnifiedBot && isFfa) {
+                // Unified RL bots consume planetDangerMap & selfProfile directly; skip unused heuristic
+                // force-balance/target-utility/retreat loops while keeping planetDangerMap bit-identical!
+                if (!tactical.planetDangerMap) {
+                    tactical.planetDangerMap = new Map();
+                }
+                fillFfaPlanetDangerMap(tactical.planetDangerMap, botUuid, systemPlanets);
+                tactical.selfRating = selfProfile.combatRating;
+                tactical.selfDps = selfProfile.estimatedDps;
+                tactical.selfEffectiveHp = selfProfile.effectiveHp;
+                tactical.selfHealthRatio = selfHealthRatio;
+                tactical.retreatRecommended = false;
+            } else {
+                const squadLeaderTargetUuid = (
+                    botState.squadLeaderUuid
+                    && botState.squadLeaderUuid !== botUuid
+                )
+                    ? entities.get(botState.squadLeaderUuid)?.components.get(TargetComponent)?.target
+                    : undefined;
+                assessLocalForceBalanceInto(
+                    tactical,
+                    botUuid,
+                    botState,
+                    movement.position.x,
+                    movement.position.y,
+                    botEntity,
+                    selfEffectiveTier,
+                    selfPower,
+                    squadLeaderTargetUuid,
+                    systemId,
+                    provocations,
+                    time.time,
+                    isFfa,
+                    selfProfile,
+                    systemPlanets,
+                    movement.rotation.angle,
+                );
+                tactical.retreatRecommended = shouldBotRetreat({
+                    selfTier: selfEffectiveTier,
+                    selfHealthRatio,
+                    friendlyPower: tactical.friendlyPower,
+                    enemyPower: tactical.enemyPower,
+                    maxEnemyTier: tactical.maxEnemyTier,
+                    isGarrison: botState.garrison,
+                    personality,
+                    isFfa,
+                    directThreatPower: tactical.directThreatPower,
+                    maxDirectThreatTier: tactical.maxDirectThreatTier,
+                    selfRating: selfProfile.combatRating,
+                    localAllyRating: tactical.localAllyRating,
+                    strongestThreatRating: tactical.strongestThreatRating,
+                    strongestThreatDist: tactical.strongestThreatDist,
+                    strongestThreatClosing: tactical.strongestThreatClosing,
+                    strongestImmediateThreatRating: tactical.strongestImmediateThreatRating,
+                    strongestImmediateThreatDist: tactical.strongestImmediateThreatDist,
+                    strongestImmediateThreatClosing: tactical.strongestImmediateThreatClosing,
+                    recentIncomingDps,
+                    selfEffectiveHp: selfProfile.effectiveHp,
+                    lastAttackerRating: brain.lastAttackerRating,
+                    lastAttackerAgeMs,
+                    extraThreatKeepoutDist: tactical.rememberedDangerExtraKeepout,
+                });
+            }
             tactical.lastAttacker = curLastAttacker;
             tactical.provocationSig = curProvocationSig;
             tactical.shipCount = ships.length;
@@ -2234,7 +2261,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
             if (!cargo || cargo.length === 0) {
                 return mktMult;
             }
-            const landedPlanet = systemPlanets.find(sp => sameResourceId(sp.id, planetId));
+            const landedPlanet = planetByBareIdScratch.get(bareResourceId(planetId));
             const landedPos: readonly [number, number] | undefined = landedPlanet
                 ? [landedPlanet.position.x, landedPlanet.position.y]
                 : resolveMegaAnyStellarPosition(planetId);
@@ -2249,14 +2276,17 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     weightedMult += entry.tons * mktMult;
                     continue;
                 }
-                const origin = resolveSystemPlanetOrigin(entry.originPlanetId, systemPlanets, true);
+                const origSp = planetByBareIdScratch.get(bareResourceId(entry.originPlanetId));
+                const originPos = origSp
+                    ? ([origSp.position.x, origSp.position.y] as const)
+                    : resolveMegaAnyStellarPosition(entry.originPlanetId);
                 const prov = evaluatePlanetaryCargoProvenance({
                     originPlanetId: entry.originPlanetId,
-                    originPlanetName: origin.name,
+                    originPlanetName: origSp?.name,
                     landedPlanetId: planetId,
                     landedPlanetName: landedPlanet?.name,
                     isMegaSystem: true,
-                    originPosition: origin.position,
+                    originPosition: originPos,
                     landedPosition: landedPos,
                 });
                 const effMult = prov.isLocalOversupply ? prov.multiplier : prov.multiplier * mktMult;

@@ -116,6 +116,7 @@ class _PureBitFunction(torch.autograd.Function):
         ctx.save_for_backward(x_eff, scale, w_f)
         ctx.has_bias = bias is not None
         ctx.layer = layer
+        ctx.time_scale = float(layer.grad_accum_time_scale)
         y = F.linear(x_eff, w_f) * scale
         if bias is not None:
             y = y + bias
@@ -143,6 +144,9 @@ class _PureBitFunction(torch.autograd.Function):
         # Accumulate unscaled gradient for deferred PPO-safe Morris conviction step!
         if layer.training and layer.accum_enabled:
             g_det = g_unscaled.detach()
+            ts = float(getattr(ctx, "time_scale", 1.0))
+            if ts > 1.0:
+                g_det = g_det * (1.0 / ts)
             if layer._grad_accum is None:
                 layer._grad_accum = g_det.clone()
             else:
@@ -200,6 +204,7 @@ class PureBitLinear(nn.Module):
         self.use_pe3 = use_pe3
         self.pe3_groups = max(1, int(pe3_groups))
         self.accum_enabled: bool = True
+        self.grad_accum_time_scale: float = 1.0
         self.last_snr: float = 1.0
 
         # ONLY 1D float parameters (scale + bias) — strictly ZERO 2D float parameters!
@@ -295,6 +300,19 @@ class PureBitLinear(nn.Module):
         self._grad_accum_b = snap["gab"].clone() if snap["gab"] is not None else None
         self._grad_accum_na = int(snap["gna"])
         self._grad_accum_nb = int(snap["gnb"])
+
+    @torch.no_grad()
+    def clamp_scale(
+        self,
+        min_scale: float = 0.015,
+        max_scale: float = 24.0,
+        max_median_ratio: Optional[float] = None,
+    ) -> None:
+        self.scale.clamp_(min=min_scale, max=max_scale)
+        if max_median_ratio is not None and max_median_ratio > 0.0:
+            med = float(self.scale.median().item())
+            cap = min(max_scale, max(min_scale * 2.0, max_median_ratio * med))
+            self.scale.clamp_(max=cap)
 
     @torch.no_grad()
     def commit_morris_step(

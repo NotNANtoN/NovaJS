@@ -137,6 +137,99 @@ const fedThreatenedByScratch = new Set<string>();
 const aurThreatenedByScratch = new Set<string>();
 const planetAllyDefenseScratch = new Map<string, number>();
 
+interface FfaPlanetTop2 {
+    planetId: string;
+    top1Rating: number;
+    top1Root: string;
+    top2Rating: number;
+    top2Root: string;
+}
+
+const ffaPlanetDangerScratch: FfaPlanetTop2[] = [];
+let ffaPlanetDangerValid = false;
+
+/**
+ * Exact O(ships * planets) precomputation of the top-2 distinct fleet roots
+ * within `CONQUEST_PLANET_DANGER_RADIUS` of each planet in FFA mode.
+ * For any bot `botUuid`, its exact hostile planet danger is `top1Rating` if
+ * `top1Root !== botUuid`, else `top2Rating` (16x less work than per-bot loops).
+ */
+export function buildFfaPlanetDangerTable(
+    systemPlanets: readonly ConquestSystemPlanet[] | undefined,
+): void {
+    ffaPlanetDangerValid = false;
+    if (!systemPlanets || systemPlanets.length === 0) {
+        ffaPlanetDangerScratch.length = 0;
+        return;
+    }
+    const pLen = systemPlanets.length;
+    for (let pIdx = 0; pIdx < pLen; pIdx++) {
+        const pl = systemPlanets[pIdx]!;
+        let entry = ffaPlanetDangerScratch[pIdx];
+        if (!entry) {
+            entry = {
+                planetId: pl.id,
+                top1Rating: 0,
+                top1Root: '',
+                top2Rating: 0,
+                top2Root: '',
+            };
+            ffaPlanetDangerScratch[pIdx] = entry;
+        } else {
+            entry.planetId = pl.id;
+            entry.top1Rating = 0;
+            entry.top1Root = '';
+            entry.top2Rating = 0;
+            entry.top2Root = '';
+        }
+        const px = pl.position.x;
+        const py = pl.position.y;
+        for (let i = 0; i < tacticalShipScratch.length; i++) {
+            const cand = tacticalShipScratch[i]!;
+            if (cand.isDisabled) continue;
+            const pdx = wrappedDelta(px, cand.x);
+            const pdy = wrappedDelta(py, cand.y);
+            if (pdx * pdx + pdy * pdy > PLANET_DANGER_RADIUS_SQ) continue;
+            const root = cand.ownerUuid ?? cand.uuid;
+            const r = cand.combatRating;
+            if (root === entry.top1Root) {
+                if (r > entry.top1Rating) entry.top1Rating = r;
+            } else if (r > entry.top1Rating) {
+                entry.top2Rating = entry.top1Rating;
+                entry.top2Root = entry.top1Root;
+                entry.top1Rating = r;
+                entry.top1Root = root;
+            } else if (root === entry.top2Root) {
+                if (r > entry.top2Rating) entry.top2Rating = r;
+            } else if (r > entry.top2Rating) {
+                entry.top2Rating = r;
+                entry.top2Root = root;
+            }
+        }
+    }
+    ffaPlanetDangerScratch.length = pLen;
+    ffaPlanetDangerValid = true;
+}
+
+export function fillFfaPlanetDangerMap(
+    outMap: Map<string, number>,
+    botUuid: string,
+    systemPlanets: readonly ConquestSystemPlanet[] | undefined,
+): void {
+    outMap.clear();
+    if (!systemPlanets || systemPlanets.length === 0) return;
+    if (ffaPlanetDangerValid && ffaPlanetDangerScratch.length === systemPlanets.length) {
+        for (let pIdx = 0; pIdx < ffaPlanetDangerScratch.length; pIdx++) {
+            const e = ffaPlanetDangerScratch[pIdx]!;
+            outMap.set(e.planetId, e.top1Root !== botUuid ? e.top1Rating : e.top2Rating);
+        }
+        return;
+    }
+    for (let pIdx = 0; pIdx < systemPlanets.length; pIdx++) {
+        outMap.set(systemPlanets[pIdx]!.id, 0);
+    }
+}
+
 export function buildTacticalShipSummaries(
     ships: ConquestShipsRows,
     nowMs = 0,
@@ -406,7 +499,13 @@ export function assessLocalForceBalanceInto(
     } else {
         out.planetDangerMap.clear();
     }
-    if (systemPlanets) {
+    const useFastFfaPlanetDanger = isFfa
+        && ffaPlanetDangerValid
+        && systemPlanets !== undefined
+        && ffaPlanetDangerScratch.length === systemPlanets.length;
+    if (useFastFfaPlanetDanger) {
+        fillFfaPlanetDangerMap(out.planetDangerMap, botUuid, systemPlanets);
+    } else if (systemPlanets) {
         for (let pIdx = 0; pIdx < systemPlanets.length; pIdx++) {
             out.planetDangerMap.set(systemPlanets[pIdx]!.id, 0);
         }
@@ -629,7 +728,7 @@ export function assessLocalForceBalanceInto(
         }
 
         // Record net planet danger pressure for every landable planet within 700u of this live hostile
-        if (systemPlanets && systemPlanets.length > 0) {
+        if (!useFastFfaPlanetDanger && systemPlanets && systemPlanets.length > 0) {
             for (let pIdx = 0; pIdx < systemPlanets.length; pIdx++) {
                 const planet = systemPlanets[pIdx]!;
                 const pdx = wrappedDelta(planet.position.x, cand.x);

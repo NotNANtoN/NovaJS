@@ -314,6 +314,12 @@ const spawnedMovementStarts = new WeakMap<object, { x: number; y: number }>();
 const aabbBroadphase = new AabbBroadphase(256, 256, 4096);
 let hitDispScratch = new Float64Array(512);
 let hurtDispScratch = new Float64Array(512);
+const hitboxEntriesScratch: (HitboxEntry | undefined)[] = [];
+const hurtboxEntriesScratch: (HurtboxEntry | undefined)[] = [];
+let hitStampScratch = new Uint32Array(256);
+let hurtStampScratch = new Uint32Array(256);
+let collisionEntryStamp = 0;
+const contactsScratch: { entry: HurtboxEntry, other: HitboxEntry, time: number }[] = [];
 const ZERO_VEC = { x: 0, y: 0 };
 
 /**
@@ -428,6 +434,12 @@ export const UpdateHitboxHullSystem = new System({
                 ({ frame, angle } = getFrameFromMovement(animation, movement));
             }
             hull.frame = frame;
+        } else if (
+            hull.pos.x === movement.position.x
+            && hull.pos.y === movement.position.y
+            && hull.angle === angle
+        ) {
+            return;
         }
 
         hull.pos.x = movement.position.x;
@@ -577,9 +589,23 @@ export const CollisionSystem = new System({
         }
 
         const outPairs = aabbBroadphase.outPairs;
-        const hitboxEntries: (HitboxEntry | undefined)[] = new Array(hitCount);
-        const hurtboxEntries: (HurtboxEntry | undefined)[] = new Array(hurtCount);
-        const contacts: { entry: HurtboxEntry, other: HitboxEntry, time: number }[] = [];
+        collisionEntryStamp = (collisionEntryStamp + 1) >>> 0;
+        if (collisionEntryStamp === 0) {
+            hitStampScratch.fill(0);
+            hurtStampScratch.fill(0);
+            collisionEntryStamp = 1;
+        }
+        if (hitStampScratch.length < hitCount) {
+            hitStampScratch = new Uint32Array(Math.max(hitCount * 2, 256));
+        }
+        if (hurtStampScratch.length < hurtCount) {
+            hurtStampScratch = new Uint32Array(Math.max(hurtCount * 2, 256));
+        }
+        const stamp = collisionEntryStamp;
+        const hitboxEntries = hitboxEntriesScratch;
+        const hurtboxEntries = hurtboxEntriesScratch;
+        contactsScratch.length = 0;
+        const contacts = contactsScratch;
 
         // Cache per-hurtbox projectile metadata across multiple overlapping hitboxes.
         let lastHurtIdx = -1;
@@ -589,7 +615,7 @@ export const CollisionSystem = new System({
         for (let p = 0; p < pairCount; p++) {
             const hurtIdx = outPairs[p << 1];
             const hitIdx = outPairs[(p << 1) + 1];
-            let entry = hurtboxEntries[hurtIdx];
+            let entry = hurtStampScratch[hurtIdx] === stamp ? hurtboxEntries[hurtIdx] : undefined;
             if (!entry) {
                 const [hull, uuid, hitter, projectile, movement, lag] = hurtboxColliders[hurtIdx];
                 const isProj = projectile !== undefined;
@@ -619,8 +645,9 @@ export const CollisionSystem = new System({
                     viewDelayMs,
                 };
                 hurtboxEntries[hurtIdx] = entry;
+                hurtStampScratch[hurtIdx] = stamp;
             }
-            let other = hitboxEntries[hitIdx];
+            let other = hitStampScratch[hitIdx] === stamp ? hitboxEntries[hitIdx] : undefined;
             if (!other) {
                 const [hull, uuid, vulnerability, movement] = hitboxColliders[hitIdx];
                 const dx = hitDispScratch[hitIdx << 1];
@@ -640,6 +667,7 @@ export const CollisionSystem = new System({
                     vulnerability,
                 };
                 hitboxEntries[hitIdx] = other;
+                hitStampScratch[hitIdx] = stamp;
             }
             if (other.uuid === entry.uuid) {
                 continue;
@@ -757,6 +785,21 @@ export const CollisionSystem = new System({
         }
 
         if (contacts.length === 0) {
+            return;
+        }
+
+        if (contacts.length === 1) {
+            const { entry, other, time: contactT } = contacts[0]!;
+            const contact: SweptCollisionContact = { other: other.uuid, initiator: true };
+            if (entry.projectile && contactT < 1
+                && (entry.displacement.x !== 0 || entry.displacement.y !== 0)) {
+                contact.impactPosition = {
+                    x: entry.position.x - entry.displacement.x * (1 - contactT),
+                    y: entry.position.y - entry.displacement.y * (1 - contactT),
+                };
+            }
+            emitNow(CollisionEvent, contact, [entry.uuid]);
+            emitNow(CollisionEvent, { other: entry.uuid, initiator: false }, [other.uuid]);
             return;
         }
 

@@ -844,9 +844,9 @@ const ProjectileDeathSystem = new System({
 const ProjectileDeletedSoundCleanupSystem = new System({
     name: 'ProjectileDeletedSoundCleanupSystem',
     events: [DeleteEvent],
-    args: [ProjectileDataComponent, Entities, UUID, Emit] as const,
-    step(projectileData, entities, uuid, emit) {
-        if (!projectileData.sound || !projectileData.loopSound) {
+    args: [ProjectileDataComponent, Entities, UUID, Emit, Optional(PlatformResource)] as const,
+    step(projectileData, entities, uuid, emit, platform) {
+        if (platform === 'node' || !projectileData.sound || !projectileData.loopSound) {
             return;
         }
         let otherActive = false;

@@ -274,6 +274,10 @@ interface ShopRec {
 
 interface BotTraj {
     flight: FlightRec[];
+    flatFlight?: Float32Array;
+    flatFlightCap: number;
+    flatFlightCount: number;
+    flatFlightStride: number;
     dock: DockRec[];
     shop: ShopRec[];
     lastWorthLog: number;
@@ -293,9 +297,15 @@ interface BotTraj {
     pendingNewEp: boolean;
 }
 
-function makeBotTraj(): BotTraj {
+function makeBotTraj(flatFlightStride = 0, initCap = 0): BotTraj {
     return {
         flight: [],
+        flatFlight: flatFlightStride > 0 && initCap > 0
+            ? new Float32Array(flatFlightStride * initCap)
+            : undefined,
+        flatFlightCap: initCap,
+        flatFlightCount: 0,
+        flatFlightStride,
         dock: [],
         shop: [],
         lastWorthLog: 0,
@@ -316,6 +326,23 @@ function makeBotTraj(): BotTraj {
     };
 }
 
+function ensureFlatFlightCap(tr: BotTraj, needCount: number): Float32Array {
+    if (!tr.flatFlight || needCount > tr.flatFlightCap) {
+        const nextCap = Math.max(needCount, Math.max(1024, tr.flatFlightCap * 2));
+        const next = new Float32Array(nextCap * tr.flatFlightStride);
+        if (tr.flatFlight && tr.flatFlightCount > 0) {
+            next.set(tr.flatFlight.subarray(0, tr.flatFlightCount * tr.flatFlightStride));
+        }
+        tr.flatFlight = next;
+        tr.flatFlightCap = nextCap;
+    }
+    return tr.flatFlight;
+}
+
+function trajFlightLen(tr: BotTraj): number {
+    return tr.flatFlightStride > 0 ? tr.flatFlightCount : tr.flight.length;
+}
+
 function writeBinaryDataset(
     outBinPath: string,
     botTrajs: Iterable<BotTraj>,
@@ -325,15 +352,15 @@ function writeBinaryDataset(
     shopDim: number = SHOPPER_FEAT_DIM,
     maxShopCands: number = MAX_SHOP_CANDS,
 ): { flightN: number; dockN: number; shopN: number } {
-    const allFlight: FlightRec[] = [];
+    const trajList = [...botTrajs];
+    let flightN = 0;
     const allDock: DockRec[] = [];
     const allShop: ShopRec[] = [];
 
-    for (const tr of botTrajs) {
-        const baseFlightIdx = allFlight.length;
-        for (let i = 0; i < tr.flight.length; i++) {
-            allFlight.push(tr.flight[i]!);
-        }
+    for (let t = 0; t < trajList.length; t++) {
+        const tr = trajList[t]!;
+        const baseFlightIdx = flightN;
+        flightN += trajFlightLen(tr);
         for (let i = 0; i < tr.dock.length; i++) {
             const d = tr.dock[i]!;
             d.flightIdx = d.flightIdx >= 0 ? baseFlightIdx + d.flightIdx : -1;
@@ -346,7 +373,6 @@ function writeBinaryDataset(
         }
     }
 
-    const flightN = allFlight.length;
     const dockN = allDock.length;
     const shopN = allShop.length;
 
@@ -371,18 +397,27 @@ function writeBinaryDataset(
 
     const f32 = new Float32Array(buf.buffer, buf.byteOffset + headerBytes, totalFloats);
     let off = 0;
-    for (let i = 0; i < flightN; i++) {
-        const r = allFlight[i]!;
-        f32.set(r.obs.length === obsDim ? r.obs : r.obs.subarray(0, obsDim), off); off += obsDim;
-        f32.set(r.gruBefore.length === gruH ? r.gruBefore : r.gruBefore.subarray(0, gruH), off); off += gruH;
-        f32.set(r.rawLogits.length === actDim ? r.rawLogits : r.rawLogits.subarray(0, actDim), off); off += actDim;
-        f32.set(r.sampledAct.length === actDim ? r.sampledAct : r.sampledAct.subarray(0, actDim), off); off += actDim;
-        f32[off++] = r.rew;
-        f32[off++] = r.dtSec;
-        f32[off++] = r.done;
-        f32[off++] = r.isNewEp;
-        f32[off++] = r.intent;
-        f32[off++] = r.intentResel;
+    for (let t = 0; t < trajList.length; t++) {
+        const tr = trajList[t]!;
+        if (tr.flatFlightStride === flightStride && tr.flatFlight && tr.flatFlightCount > 0) {
+            const nFloats = tr.flatFlightCount * flightStride;
+            f32.set(tr.flatFlight.subarray(0, nFloats), off);
+            off += nFloats;
+        } else {
+            for (let i = 0; i < tr.flight.length; i++) {
+                const r = tr.flight[i]!;
+                f32.set(r.obs.length === obsDim ? r.obs : r.obs.subarray(0, obsDim), off); off += obsDim;
+                f32.set(r.gruBefore.length === gruH ? r.gruBefore : r.gruBefore.subarray(0, gruH), off); off += gruH;
+                f32.set(r.rawLogits.length === actDim ? r.rawLogits : r.rawLogits.subarray(0, actDim), off); off += actDim;
+                f32.set(r.sampledAct.length === actDim ? r.sampledAct : r.sampledAct.subarray(0, actDim), off); off += actDim;
+                f32[off++] = r.rew;
+                f32[off++] = r.dtSec;
+                f32[off++] = r.done;
+                f32[off++] = r.isNewEp;
+                f32[off++] = r.intent;
+                f32[off++] = r.intentResel;
+            }
+        }
     }
     for (let i = 0; i < dockN; i++) {
         const d = allDock[i]!;
@@ -1048,7 +1083,24 @@ async function runPpoRollout(
     const steSet = new Set<string>();
     const heurSet = new Set<string>();
     const leagueBotSnapPath = new Map<string, string>();
+    const presetIdxByBot = new Map<string, number>();
     const trajs = new Map<string, BotTraj>();
+    const actDim = unifiedW.flightActDim;
+    const obsDim = unifiedW.obsDim;
+    const gruDim = unifiedW.gruDim;
+    const shopDim = unifiedW.shopDim;
+    const maxShopCands = unifiedW.isV12 ? MAX_SHOP_CANDS_V12 : MAX_SHOP_CANDS;
+    const shipCntOff = unifiedW.isV13 ? 76 : (unifiedW.isV12 ? 68 : 60);
+    const projCntOff = unifiedW.isV13 ? 125 : (unifiedW.isV12 ? 117 : 109);
+    const flGruOff = obsDim;
+    const flRawOff = flGruOff + gruDim;
+    const flActOff = flRawOff + actDim;
+    const flRewOff = flActOff + actDim;
+    const flDoneOff = flRewOff + 2;
+    const scratchSampled = new Float32Array(actDim);
+    const rolloutFlightStride = req.outBinPath ? (obsDim + gruDim + actDim + actDim + 6) : 0;
+    const initFlightCap = req.outBinPath ? Math.ceil(durationSec * 20) + 128 : 0;
+    const makeRolloutTraj = () => makeBotTraj(rolloutFlightStride, initFlightCap);
 
     // Permute roster deterministically by seed so spawn slots are balanced across factions
     const order = roster.map((_, i) => i);
@@ -1109,6 +1161,7 @@ async function runPpoRollout(
             const presetIdx = isInterleavedOpp
                 ? (Math.floor(k / (oppMode === 'h2h_8v8' ? 2 : 4)) % groupPresets.length)
                 : (k % groupPresets.length);
+            presetIdxByBot.set(rb.botId, presetIdx);
             const preset = groupPresets[presetIdx]!;
             rb.shipId = preset.shipId;
             rb.tier = preset.tier;
@@ -1130,7 +1183,7 @@ async function runPpoRollout(
             if (grp === 0) {
                 setBotIdUnifiedBrainOverride(botId, unifiedW);
                 unifiedSet.add(botId);
-                trajs.set(botId, makeBotTraj());
+                trajs.set(botId, makeRolloutTraj());
             } else if (grp === 1) {
                 if ((oppMode === 'v8_gauntlet' || oppMode === 'pure_rl_eval') && baselines.v8Unified) {
                     // Slot 1 = frozen UNI v8!
@@ -1176,16 +1229,22 @@ async function runPpoRollout(
         }
     } else if (oppMode === 'h2h_8v8') {
         // 100% Symmetric 8v8 Direct Head-to-Head Cage Match: even slots = candidate (unifiedSet), odd slots = opponent (steSet)!
+        // Supports either a Unified weights JSON path OR the literal string 'heuristic' for real-retail Heuristic bots.
         const oppPath = req.leagueSlotPaths?.[0] ?? req.leaguePoolPaths?.[0];
-        const oppW = oppPath ? loadCachedUnifiedWeights(oppPath) : undefined;
+        const oppIsHeur = oppPath === 'heuristic';
+        const oppW = (!oppIsHeur && oppPath) ? loadCachedUnifiedWeights(oppPath) : undefined;
         for (let k = 0; k < order.length; k++) {
             const botId = roster[order[k]!]!.botId;
             if (k % 2 === 0) {
                 setBotIdUnifiedBrainOverride(botId, unifiedW);
                 unifiedSet.add(botId);
-                trajs.set(botId, makeBotTraj());
+                trajs.set(botId, makeRolloutTraj());
             } else {
-                setBotIdUnifiedBrainOverride(botId, oppW ?? unifiedW);
+                if (oppIsHeur) {
+                    setBotIdAiBackendOverride(botId, 'heuristic');
+                } else {
+                    setBotIdUnifiedBrainOverride(botId, oppW ?? unifiedW);
+                }
                 steSet.add(botId);
             }
         }
@@ -1202,7 +1261,7 @@ async function runPpoRollout(
             if (k < nLive) {
                 setBotIdUnifiedBrainOverride(botId, unifiedW);
                 unifiedSet.add(botId);
-                trajs.set(botId, makeBotTraj());
+                trajs.set(botId, makeRolloutTraj());
             } else if (k < nLive + nLeagueSnap) {
                 const slotIdx = k - nLive;
                 const snapPath = slotPaths.length > 0
@@ -1239,7 +1298,7 @@ async function runPpoRollout(
             if (k < nUni) {
                 setBotIdUnifiedBrainOverride(botId, unifiedW);
                 unifiedSet.add(botId);
-                trajs.set(botId, makeBotTraj());
+                trajs.set(botId, makeRolloutTraj());
             } else if (oppMode === 'champion_only') {
                 setBotIdAiModelOverride(botId, 'v4');
                 champSet.add(botId);
@@ -1375,10 +1434,14 @@ async function runPpoRollout(
                         const killedByPort = typeof lastAttacker === 'string' && lastAttacker.startsWith('port:');
                         if (killedByPort) portDeaths++;
                         const tr = trajs.get(bot.botId)!;
-                        if (tr.flight.length > 0) {
-                            const last = tr.flight[tr.flight.length - 1]!;
+                        if (tr.flatFlightCount > 0 && tr.flatFlight) {
+                            const lastBase = (tr.flatFlightCount - 1) * tr.flatFlightStride;
                             // Dying drops worth -> 0! baseDeathPen=1.35 > kill+dmg prevents Tier-0 kamikaze trading,
                             // while portDeath +1.10 enforces ironclad pD=0 discipline without suppressing open-space combat!
+                            tr.flatFlight[lastBase + flRewOff]! -= tr.lastWorthLog * 1.2 + 1.35 + (killedByPort ? 1.10 : 0);
+                            tr.flatFlight[lastBase + flDoneOff] = 1;
+                        } else if (tr.flight.length > 0) {
+                            const last = tr.flight[tr.flight.length - 1]!;
                             last.rew -= tr.lastWorthLog * 1.2 + 1.35 + (killedByPort ? 1.10 : 0);
                             last.done = 1;
                         }
@@ -1411,12 +1474,23 @@ async function runPpoRollout(
     let dockUndocks = 0;
     let shopBuys = { save: 0, hull: 0, outfit: 0, sell: 0 };
 
-    const actDim = unifiedW.flightActDim;
-    const obsDim = unifiedW.obsDim;
-    const shopDim = unifiedW.shopDim;
-    const maxShopCands = unifiedW.isV12 ? MAX_SHOP_CANDS_V12 : MAX_SHOP_CANDS;
-    const shipCntOff = unifiedW.isV13 ? 76 : (unifiedW.isV12 ? 68 : 60);
-    const projCntOff = unifiedW.isV13 ? 125 : (unifiedW.isV12 ? 117 : 109);
+    const calcOutfitValuation = (owned: Readonly<Record<string, number>> | undefined): { cnt: number; val: number } => {
+        let cnt = 0;
+        let val = 0;
+        if (owned) {
+            const outfitGet = sim.gameData.data.Outfit.getCached;
+            for (const oid in owned) {
+                const c = owned[oid]!;
+                if (c <= 0) continue;
+                cnt += c;
+                const op = outfitGet ? outfitGet.call(sim.gameData.data.Outfit, oid)?.price : undefined;
+                const unitVal = op && op > 0 ? op : 28_000;
+                const keepFrac = (oid === 'nova:188' || oid.startsWith('conquest:vellos_')) ? 1.0 : 0.60;
+                val += c * unitVal * keepFrac;
+            }
+        }
+        return { cnt, val };
+    };
 
     const intentCounts = [0, 0, 0, 0, 0];
     setUnifiedBrainHook({
@@ -1454,7 +1528,7 @@ async function runPpoRollout(
                 if (!unifiedSet.has(botId)) return;
                 const tr = trajs.get(botId)!;
 
-                const sampled = new Float32Array(actDim);
+                const sampled = scratchSampled;
                 if (deterministic) {
                     sampled[0] = rawLogits[0]!;
                     actionsOut[0] = Math.tanh(rawLogits[0]!);
@@ -1513,18 +1587,7 @@ async function runPpoRollout(
                     if (tr.pendingNewEp) {
                         const rb0 = sim.matchController.getRosterBot(botId);
                         if (rb0) {
-                            let outfitCnt0 = 0;
-                            let outfitVal0 = 0;
-                            if (rb0.ownedOutfits) {
-                                for (const [oid, cnt] of Object.entries(rb0.ownedOutfits)) {
-                                    if (cnt <= 0) continue;
-                                    outfitCnt0 += cnt;
-                                    const op = sim.gameData.data.Outfit.getCached?.(oid)?.price;
-                                    const unitVal = op && op > 0 ? op : 28_000;
-                                    const keepFrac = (oid === 'nova:188' || oid.startsWith('conquest:vellos_')) ? 1.0 : 0.60;
-                                    outfitVal0 += cnt * unitVal * keepFrac;
-                                }
-                            }
+                            const { cnt: outfitCnt0, val: outfitVal0 } = calcOutfitValuation(rb0.ownedOutfits);
                             const shipCost0 = rb0.shipId ? (sim.gameData.data.Ship.getCached?.(rb0.shipId)?.cost ?? 0) : 0;
                             const hullVal0 = shipCost0 > 0 ? shipCost0 : Math.max(10_000, hullCumulativeCost(rb0.tier));
                             const worth0 = rb0.gatheredCredits
@@ -1542,22 +1605,12 @@ async function runPpoRollout(
                             pendingDmgRew.set(botId, 0);
                             pendingAstDmgRew.set(botId, 0);
                         }
-                    } else if (tr.flight.length > 0) {
-                        const prev = tr.flight[tr.flight.length - 1]!;
+                    } else if (tr.flatFlightCount > 0 && tr.flatFlight) {
+                        const prevBase = (tr.flatFlightCount - 1) * tr.flatFlightStride;
+                        const flat = tr.flatFlight;
                         const rb = sim.matchController.getRosterBot(botId);
                         if (rb) {
-                            let outfitCnt = 0;
-                            let outfitVal = 0;
-                            if (rb.ownedOutfits) {
-                                for (const [oid, cnt] of Object.entries(rb.ownedOutfits)) {
-                                    if (cnt <= 0) continue;
-                                    outfitCnt += cnt;
-                                    const op = sim.gameData.data.Outfit.getCached?.(oid)?.price;
-                                    const unitVal = op && op > 0 ? op : 28_000;
-                                    const keepFrac = (oid === 'nova:188' || oid.startsWith('conquest:vellos_')) ? 1.0 : 0.60;
-                                    outfitVal += cnt * unitVal * keepFrac;
-                                }
-                            }
+                            const { cnt: outfitCnt, val: outfitVal } = calcOutfitValuation(rb.ownedOutfits);
                             const shipCost = rb.shipId ? (sim.gameData.data.Ship.getCached?.(rb.shipId)?.cost ?? 0) : 0;
                             const hullVal = shipCost > 0 ? shipCost : Math.max(10_000, hullCumulativeCost(rb.tier));
                             const worthNow = rb.gatheredCredits
@@ -1588,20 +1641,22 @@ async function runPpoRollout(
                             // Balanced trigger discipline & exact real ArenaProtectionPlugin feedback:
                             // NEVER penalize firing during an active open-space dogfight (obs[47] >= 0.5)!
                             let disciplinePen = 0;
-                            if (prev.sampledAct[3]! >= 0.5) {
-                                const enemyInRange = prev.obs[47]! >= 0.5;
-                                const astAimed = prev.obs[50]! < 0.60 && prev.obs[49]! > 0.65;
+                            const prevFirePri = flat[prevBase + flActOff + 3]!;
+                            const prevFireSec = flat[prevBase + flActOff + 4]!;
+                            if (prevFirePri >= 0.5) {
+                                const enemyInRange = flat[prevBase + 47]! >= 0.5;
+                                const astAimed = flat[prevBase + 50]! < 0.60 && flat[prevBase + 49]! > 0.65;
                                 if (!enemyInRange && !astAimed) {
                                     disciplinePen -= 0.0010;
                                 }
                             }
-                            if (prev.sampledAct[4]! >= 0.5 && prev.obs[47]! < 0.5) {
+                            if (prevFireSec >= 0.5 && flat[prevBase + 47]! < 0.5) {
                                 // Mild discipline on secondary ordnance when no unprotected enemy is in range
                                 disciplinePen -= 0.0005;
                             }
                             // Pure damage+kill trigger discipline (ZERO synthetic leadLockBonus so fire never drifts to 40%!)
                             const leadLockBonus = 0;
-                            const firingAny = prev.sampledAct[3]! >= 0.5 || prev.sampledAct[4]! >= 0.5;
+                            const firingAny = prevFirePri >= 0.5 || prevFireSec >= 0.5;
                             // New 3-state orbital sentry perimeter: ANY non-PD discharge inside 220u triggers
                             // Warning EMP (1s jam) -> 15s hostile defense & landing denial, even with 0 ships around!
                             if (tickInSafeOrbit && firingAny) {
@@ -1626,8 +1681,8 @@ async function runPpoRollout(
 
                             // Sharper damage-taken penalty on warships tracking incoming projectiles (obs[projCntOff] > 0)
                             // drives true missile/bolt dodging through the boosted p1/p2 projectile encoder!
-                            const dodgeHpMult = (prev.obs[16]! >= 0.25 && prev.obs[projCntOff]! > 0.5) ? 0.42 : 0.22;
-                            prev.rew += dWl * 2.4
+                            const dodgeHpMult = (flat[prevBase + 16]! >= 0.25 && flat[prevBase + projCntOff]! > 0.5) ? 0.42 : 0.22;
+                            flat[prevBase + flRewOff]! += dWl * 2.4
                                 + hullStepBonus
                                 + dTier * 0.40
                                 + killBonus
@@ -1647,19 +1702,19 @@ async function runPpoRollout(
                         }
                     }
 
-                    tr.flight.push({
-                        obs: new Float32Array(obs.subarray(0, obsDim)),
-                        gruBefore: new Float32Array(gruBefore.subarray(0, unifiedW.gruDim)),
-                        rawLogits: new Float32Array(rawLogits.subarray(0, actDim)),
-                        sampledAct: sampled,
-                        rew: 0,
-                        dtSec,
-                        done: 0,
-                        isNewEp: tr.pendingNewEp ? 1 : 0,
-                        intent,
-                        intentResel: intentResel ? 1 : 0,
-                        timeMs: sim.nowMs,
-                    });
+                    const dst = ensureFlatFlightCap(tr, tr.flatFlightCount + 1);
+                    let wOff = tr.flatFlightCount * tr.flatFlightStride;
+                    dst.set(obs.length === obsDim ? obs : obs.subarray(0, obsDim), wOff); wOff += obsDim;
+                    dst.set(gruBefore.length === gruDim ? gruBefore : gruBefore.subarray(0, gruDim), wOff); wOff += gruDim;
+                    dst.set(rawLogits.length === actDim ? rawLogits : rawLogits.subarray(0, actDim), wOff); wOff += actDim;
+                    dst.set(sampled, wOff); wOff += actDim;
+                    dst[wOff++] = 0; // rew
+                    dst[wOff++] = dtSec;
+                    dst[wOff++] = 0; // done
+                    dst[wOff++] = tr.pendingNewEp ? 1 : 0;
+                    dst[wOff++] = intent;
+                    dst[wOff++] = intentResel ? 1 : 0;
+                    tr.flatFlightCount++;
                     tr.pendingNewEp = false;
                 }
             },
@@ -1679,18 +1734,31 @@ async function runPpoRollout(
                 if (req.outBinPath) {
                     // Penalize pointless empty healthy re-docking (no cargo, cannot afford hull/outfit, healthy, no predator)
                     // once on the first tick of each new dock visit so Shuttles break out of 12s Earth/Mars re-dock loops!
-                    const curFidx = tr.flight.length - 1;
+                    const curFidx = trajFlightLen(tr) - 1;
                     if (curFidx >= 0 && curFidx !== tr.lastDockFlightIdx) {
                         tr.lastDockFlightIdx = curFidx;
-                        const pf = tr.flight[curFidx]!;
-                        if (
-                            pf.obs[5]! > 0.85
-                            && pf.obs[19]! < 0.02
-                            && pf.obs[21]! < 0.5
-                            && pf.obs[22]! < 0.5
-                            && pf.obs[59]! < 0.20
-                        ) {
-                            pf.rew -= 0.45;
+                        if (tr.flatFlight && tr.flatFlightStride > 0) {
+                            const pb = curFidx * tr.flatFlightStride;
+                            if (
+                                tr.flatFlight[pb + 5]! > 0.85
+                                && tr.flatFlight[pb + 19]! < 0.02
+                                && tr.flatFlight[pb + 21]! < 0.5
+                                && tr.flatFlight[pb + 22]! < 0.5
+                                && tr.flatFlight[pb + 59]! < 0.20
+                            ) {
+                                tr.flatFlight[pb + flRewOff]! -= 0.45;
+                            }
+                        } else if (tr.flight[curFidx]) {
+                            const pf = tr.flight[curFidx]!;
+                            if (
+                                pf.obs[5]! > 0.85
+                                && pf.obs[19]! < 0.02
+                                && pf.obs[21]! < 0.5
+                                && pf.obs[22]! < 0.5
+                                && pf.obs[59]! < 0.20
+                            ) {
+                                pf.rew -= 0.45;
+                            }
                         }
                     }
                     // Mild immediate shaping on top of unified continuous-time post-undock return:
@@ -1712,7 +1780,7 @@ async function runPpoRollout(
                         rew: imm,
                         dtSec: 0.5,
                         done: 0,
-                        flightIdx: tr.flight.length - 1,
+                        flightIdx: curFidx,
                         timeMs: sim.nowMs,
                     });
                 }
@@ -1853,7 +1921,7 @@ async function runPpoRollout(
                         rew: shopImmRew,
                         dtSec: 0,
                         done: 0,
-                        flightIdx: tr.flight.length - 1,
+                        flightIdx: trajFlightLen(tr) - 1,
                         timeMs: sim.nowMs,
                     });
                 }
@@ -1929,11 +1997,16 @@ async function runPpoRollout(
                     outfitVal += cnt * (op && op > 0 ? op : 28_000);
                 }
             }
-            if (tr.flight.length > 0 && !tr.pendingNewEp) {
+            if (!tr.pendingNewEp) {
                 const hullVal = shipCost > 0 ? shipCost : hullCumulativeCost(rb.tier);
                 const worthNow = rb.gatheredCredits + hullVal + outfitVal;
                 const wlNow = worthLog(worthNow);
-                tr.flight[tr.flight.length - 1]!.rew += clamp(wlNow - tr.lastWorthLog, -2.5, 2.0) * 1.2;
+                const finalBonus = clamp(wlNow - tr.lastWorthLog, -2.5, 2.0) * 1.2;
+                if (tr.flatFlightCount > 0 && tr.flatFlight) {
+                    tr.flatFlight[(tr.flatFlightCount - 1) * tr.flatFlightStride + flRewOff]! += finalBonus;
+                } else if (tr.flight.length > 0) {
+                    tr.flight[tr.flight.length - 1]!.rew += finalBonus;
+                }
             }
         }
     }
@@ -1950,6 +2023,22 @@ async function runPpoRollout(
     const champStats = champSet.size > 0 ? summarizeRosterGroup(sim, champSet, killCounts, deathCounts) : undefined;
     const steStats = steSet.size > 0 ? summarizeRosterGroup(sim, steSet, killCounts, deathCounts) : undefined;
     const heurStats = heurSet.size > 0 ? summarizeRosterGroup(sim, heurSet, killCounts, deathCounts) : undefined;
+    const liveScoreByPreset = new Map<number, { sum: number; cnt: number }>();
+    for (const bId of unifiedSet) {
+        const pIdx = presetIdxByBot.get(bId);
+        if (pIdx === undefined) continue;
+        const rb = sim.matchController.getRosterBot(bId);
+        if (!rb) continue;
+        const ks = killCounts.get(bId) ?? rb.kills ?? 0;
+        const sc = rb.tier * 500 + ks * 200 + (rb.bountyCredits ?? 0) / 500;
+        const acc = liveScoreByPreset.get(pIdx);
+        if (acc) {
+            acc.sum += sc;
+            acc.cnt++;
+        } else {
+            liveScoreByPreset.set(pIdx, { sum: sc, cnt: 1 });
+        }
+    }
     const leagueResults: Array<{ path: string; score: number; worth: number; kd: number; beatLive: boolean }> = [];
     for (const [bId, snapPath] of leagueBotSnapPath) {
         const rb = sim.matchController.getRosterBot(bId);
@@ -1959,12 +2048,15 @@ async function runPpoRollout(
         const sc = rb.tier * 500 + ks * 200 + (rb.bountyCredits ?? 0) / 500;
         const shipCost = rb.shipId ? (sim.gameData.data.Ship.getCached?.(rb.shipId)?.cost ?? 0) : 0;
         const hullVal = shipCost > 0 ? shipCost : hullCumulativeCost(rb.tier);
+        const pIdx = presetIdxByBot.get(bId);
+        const band = pIdx !== undefined ? liveScoreByPreset.get(pIdx) : undefined;
+        const refScore = band && band.cnt > 0 ? band.sum / band.cnt : unifiedStats.avgScore;
         leagueResults.push({
             path: snapPath,
             score: sc,
             worth: Math.round(rb.gatheredCredits + hullVal),
             kd: ks / Math.max(1, ds),
-            beatLive: sc > unifiedStats.avgScore,
+            beatLive: sc > refScore,
         });
     }
 

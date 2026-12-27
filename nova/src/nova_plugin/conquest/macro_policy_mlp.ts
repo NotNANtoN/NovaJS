@@ -549,11 +549,20 @@ export function fillSaveCreditsFeatures(
     return out;
 }
 
+const shipDataDpsCache = new WeakMap<GameDataInterface, WeakMap<ShipData, number>>();
+
 export function estimateShipDataDps(
     shipData: ShipData | undefined,
     gameData: GameDataInterface,
 ): number {
     if (!shipData) return 0;
+    let perGd = shipDataDpsCache.get(gameData);
+    if (!perGd) {
+        perGd = new WeakMap<ShipData, number>();
+        shipDataDpsCache.set(gameData, perGd);
+    }
+    const cached = perGd.get(shipData);
+    if (cached !== undefined) return cached;
     let dps = 0;
     for (const [outfitId, oCount] of Object.entries(shipData.outfits ?? {})) {
         if (oCount <= 0) continue;
@@ -572,6 +581,7 @@ export function estimateShipDataDps(
             dps += (dmg / reloadSec) * wCount * oCount;
         }
     }
+    perGd.set(shipData, dps);
     return dps;
 }
 
