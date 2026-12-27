@@ -1495,8 +1495,8 @@ async function runPpoRollout(
                     if (prot?.portWarnSec && prot.portWarnSec > 0) tickPortWarn = true;
                     if (prot?.safeOrbit) tickInSafeOrbit = true;
                 }
-                const newlyPortWarned = !tr.pendingNewEp && tickPortWarn && !tr.lastPortWarn;
-                const newlyPortAggroed = !tr.pendingNewEp && tickPortAggro && !tr.lastPortAggro;
+                const newlyPortWarned = tickPortWarn && !tr.lastPortWarn;
+                const newlyPortAggroed = tickPortAggro && !tr.lastPortAggro;
                 if (newlyPortWarned) portWarns++;
                 if (newlyPortAggroed) portAggros++;
                 tr.lastPortWarn = tickPortWarn;
@@ -1592,7 +1592,7 @@ async function runPpoRollout(
                                 const enemyInRange = prev.obs[47]! >= 0.5;
                                 const astAimed = prev.obs[50]! < 0.60 && prev.obs[49]! > 0.65;
                                 if (!enemyInRange && !astAimed) {
-                                    disciplinePen -= 0.0004;
+                                    disciplinePen -= 0.0010;
                                 }
                             }
                             if (prev.sampledAct[4]! >= 0.5 && prev.obs[47]! < 0.5) {

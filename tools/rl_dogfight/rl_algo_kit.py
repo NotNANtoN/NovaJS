@@ -222,6 +222,8 @@ def aspo_factorized_flight_loss(
     w_int: float = 1.0,
     seq_is_w: Optional[torch.Tensor] = None,
     int_is_w: Optional[torch.Tensor] = None,
+    fire_ent_mult: float = 1.0,
+    safe_orbit_mask: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Action-group factorized Asymmetric SPO loss + entropy (decouples turn from 6 Bernoullis & intent)."""
     d_turn_new = torch.distributions.Normal(logits_s[:, :, 0], turn_std)
@@ -248,7 +250,16 @@ def aspo_factorized_flight_loss(
     if seq_is_w is not None:
         j_comb = j_comb * seq_is_w.unsqueeze(1)
     pi_loss = -j_comb.mean()
-    ent = d_bern_new.entropy().mean() + 0.25 * d_int_new.entropy().mean()
+    bern_ent = d_bern_new.entropy()
+    if (fire_ent_mult != 1.0 or safe_orbit_mask is not None) and bern_ent.shape[-1] >= 4:
+        ew = torch.ones_like(bern_ent)
+        if fire_ent_mult != 1.0:
+            ew[:, :, 2:4] = fire_ent_mult
+        if safe_orbit_mask is not None:
+            # Never reward firing entropy inside 220u orbital sentry perimeters (obs[60] > 0.5)!
+            ew[:, :, 2:4] = ew[:, :, 2:4] * (1.0 - safe_orbit_mask.unsqueeze(-1))
+        bern_ent = bern_ent * ew
+    ent = bern_ent.mean() + 0.25 * d_int_new.entropy().mean()
     return pi_loss, ent
 
 

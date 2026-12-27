@@ -1772,11 +1772,18 @@ def run_phase1_ppo(
                     continue
 
                 is_w_mb = seq_is_w_t[pos] if seq_is_w_t is not None else None
+                safe_mask_mb = (
+                    (obs_seq[idx, K_burn:, 60] > 0.5).float()
+                    if (model.v12 and args.sentry_mask_fire_ent)
+                    else None
+                )
                 if args.aspo_cispo:
                     pi_loss, ent = aspo_factorized_flight_loss(
                         logits_s, ilg_s, old_lg_sel[pos], old_ilg_sel[pos],
                         act_seq[idx], int_seq[idx], int_res_seq[idx], adv_seq[idx],
                         turn_std, inv_bt, seq_is_w=is_w_mb,
+                        fire_ent_mult=args.fire_ent_mult,
+                        safe_orbit_mask=safe_mask_mb,
                     )
                     ekl_t, _ = exact_flight_kl(old_lg_sel[pos], old_ilg_sel[pos], logits_s, ilg_s, int_res_seq[idx], turn_std, inv_bt)
                     approx_kl = float(ekl_t.item())
@@ -2285,6 +2292,8 @@ def main():
     ap.add_argument("--bern-temp-end", type=float, default=0.55)
     ap.add_argument("--ent-start", type=float, default=0.006)
     ap.add_argument("--ent-end", type=float, default=0.0015)
+    ap.add_argument("--fire-ent-mult", type=float, default=1.0, help="Scale fire_pri/fire_sec Bernoulli entropy (e.g. 0.25) to prevent blind-spray drift")
+    ap.add_argument("--sentry-mask-fire-ent", action="store_true", help="Zero fire_pri/fire_sec entropy bonus inside 220u sentry perimeters (obs[60]>0.5)")
     ap.add_argument("--eval-every", type=int, default=10)
     ap.add_argument("--eval-matches", type=int, default=4)
     ap.add_argument("--eval-sec", type=int, default=240)
