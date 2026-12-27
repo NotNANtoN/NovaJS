@@ -47,6 +47,7 @@ from rl_algo_kit import (
     compute_dtvb_smdp_returns,
     encoder_equilibrium_loss,
     exact_flight_kl,
+    exact_shop_kl,
     sample_event_stratified_windows,
 )
 
@@ -1253,9 +1254,9 @@ def run_phase1_ppo(
         for p in m_ema.parameters():
             p.requires_grad_(False)
 
-    # Optional frozen Champion Anchor model for exact analytical KL anti-drift tether (--anchor-kl)
+    # Optional frozen Champion Anchor model for exact analytical KL anti-drift tether (--anchor-kl / --shop-anchor-kl)
     anchor_model: UnifiedFfaPureBitNet | None = None
-    if args.anchor_kl > 0.0:
+    if args.anchor_kl > 0.0 or args.shop_anchor_kl > 0.0:
         anchor_model = copy.deepcopy(model)
         anchor_model.eval()
         for p in anchor_model.parameters():
@@ -1278,6 +1279,7 @@ def run_phase1_ppo(
     twin_alpha_sh = 0.5
     phase_to_id = {"early": 0, "midgame": 1, "endgame": 2, "skirmish": 3}
     ppg_buf: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    sh_critic_buf: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]] = []
 
     t0 = time.time()
     total_updates = start_update + args.ppo_updates
@@ -1897,11 +1899,47 @@ def run_phase1_ppo(
                 sh_adv_c = (sh_adv_c - sh_adv_c.mean()) / (sh_adv_c.std() + 1e-5)
                 lg_sh0 = (model.shop_logits(sh_h_t, sh_cands_t) * inv_sh_t).masked_fill(~sh_msk, -1e9)
                 sh_oldlp_exact = F.log_softmax(lg_sh0, dim=-1).gather(1, sh_act_t.unsqueeze(1)).squeeze(1)
-            # Fit tiny shop critic (12 fast epochs on ~200 rows = <5ms) so ev_shop actually converges!
-            for _ in range(12 if (model.hl_gauss or model.dtvb_smdp) else 4):
-                opt_critic.zero_grad()
-                model.value_shop_loss(sh_h_t, sh_cands_t, sh_msk, sh_ret_t, sh_phase_oh_t).backward()
-                opt_critic.step()
+                anc_sh_lg = (
+                    anchor_model.shop_logits(sh_h_t, sh_cands_t)
+                    if (anchor_model is not None and args.shop_anchor_kl > 0.0)
+                    else None
+                )
+            # Fit shop critic (rolling multi-update minibatch replay buffer eliminates single-batch overfitting!)
+            if args.shop_critic_buf > 1:
+                sh_critic_buf.append((
+                    sh_h_t.detach().clone(),
+                    sh_cands_t.detach().clone(),
+                    sh_msk.detach().clone(),
+                    sh_ret_t.detach().clone(),
+                    sh_phase_oh_t.detach().clone() if sh_phase_oh_t is not None else None,
+                ))
+                if len(sh_critic_buf) > args.shop_critic_buf:
+                    sh_critic_buf.pop(0)
+                buf_h = torch.cat([x[0] for x in sh_critic_buf], dim=0)
+                buf_c = torch.cat([x[1] for x in sh_critic_buf], dim=0)
+                buf_m = torch.cat([x[2] for x in sh_critic_buf], dim=0)
+                buf_r = torch.cat([x[3] for x in sh_critic_buf], dim=0)
+                buf_p = torch.cat([x[4] for x in sh_critic_buf], dim=0) if sh_phase_oh_t is not None else None
+                n_buf = buf_h.shape[0]
+                sh_bs = min(256, n_buf)
+                for _ in range(6 if (model.hl_gauss or model.dtvb_smdp) else 3):
+                    perm_b = torch.randperm(n_buf)
+                    for b0 in range(0, n_buf, sh_bs):
+                        bi = perm_b[b0 : b0 + sh_bs]
+                        if bi.numel() < 4:
+                            continue
+                        opt_critic.zero_grad()
+                        model.value_shop_loss(
+                            buf_h[bi], buf_c[bi], buf_m[bi], buf_r[bi],
+                            buf_p[bi] if buf_p is not None else None,
+                        ).backward()
+                        torch.nn.utils.clip_grad_norm_(critic_params, 2.0)
+                        opt_critic.step()
+            else:
+                for _ in range(12 if (model.hl_gauss or model.dtvb_smdp) else 4):
+                    opt_critic.zero_grad()
+                    model.value_shop_loss(sh_h_t, sh_cands_t, sh_msk, sh_ret_t, sh_phase_oh_t).backward()
+                    opt_critic.step()
             if not is_critic_warmup:
                 for _ in range(3):
                     opt_shop.zero_grad()
@@ -1919,6 +1957,8 @@ def run_phase1_ppo(
                         sh_reg = 2.0e-4 * (raw_lg_sh.pow(2) * sh_msk.float()).sum() / sh_msk.float().sum().clamp(min=1.0)
                         l_sh = -torch.min(r_sh * sh_adv_c, r_sh.clamp(0.8, 1.2) * sh_adv_c).mean() - 0.008 * ent_sh + sh_reg
                         sh_kl = float(((r_sh - 1.0) - log_r_sh).mean().item())
+                    if anc_sh_lg is not None and args.shop_anchor_kl > 0.0:
+                        l_sh = l_sh + args.shop_anchor_kl * exact_shop_kl(anc_sh_lg, raw_lg_sh, sh_msk, inv_sh_t)
                     l_sh.backward()
                     if model.v13 and args.v13_col_boost > 1.0 and model.sh1.weight.grad is not None:
                         model.sh1.weight.grad[:, -8:].mul_(args.v13_col_boost)
@@ -2093,22 +2133,24 @@ def run_phase1_ppo(
             metric = u_sc + u_w / 200.0 - 30.0 * float(ev.get("portDeaths", 0))
             if ev_mid is not None:
                 m_u = ev_mid["unified"]
+                m_scale = 4.0 / max(1, args.eval_midgame_matches)
                 metric += (
                     0.30 * float(m_u["avgScore"])
                     + float(m_u["avgWorth"]) / 2000.0
                     + 180.0 * min(4.0, float(m_u["kd"]))
                     + 280.0 * (float(m_u["wins"]) / max(1, args.eval_midgame_matches))
-                    - 35.0 * float(ev_mid.get("portDeaths", 0))
+                    - 35.0 * float(ev_mid.get("portDeaths", 0)) * m_scale
                 )
             if ev_endg is not None:
                 e_u = ev_endg["unified"]
+                e_scale = 4.0 / max(1, args.eval_endgame_matches)
                 metric += (
                     0.20 * float(e_u["avgScore"])
                     + float(e_u["avgWorth"]) / 15000.0
                     + 160.0 * min(4.0, float(e_u["kd"]))
                     + 260.0 * (float(e_u["wins"]) / max(1, args.eval_endgame_matches))
-                    + 6.0 * min(40.0, float(ev_endg.get("wpnOutfitCount", 0)))
-                    - 35.0 * float(ev_endg.get("portDeaths", 0))
+                    + 6.0 * min(40.0, float(ev_endg.get("wpnOutfitCount", 0)) * e_scale)
+                    - 35.0 * float(ev_endg.get("portDeaths", 0)) * e_scale
                 )
             # Save lightweight per-eval .pt (keep latest 12) so breakout checkpoints are never lost
             eval_pt = out_dir / f"eval_u{upd:04d}.pt"
@@ -2230,6 +2272,8 @@ def main():
     ap.add_argument("--league-max-pool", type=int, default=16)
     ap.add_argument("--min-scale", type=float, default=0.01)
     ap.add_argument("--anchor-kl", type=float, default=0.0)
+    ap.add_argument("--shop-anchor-kl", type=float, default=0.0)
+    ap.add_argument("--shop-critic-buf", type=int, default=1)
     ap.add_argument("--v13-col-boost", type=float, default=1.0)
     ap.add_argument("--reset-best", action="store_true")
     args = ap.parse_args()

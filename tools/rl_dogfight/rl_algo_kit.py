@@ -284,6 +284,22 @@ def cispo_shop_loss(
     return pg_loss - ent_coef * ent + reg, approx_kl
 
 
+def exact_shop_kl(
+    anc_raw_lg: torch.Tensor,
+    live_raw_lg: torch.Tensor,
+    sh_msk: torch.Tensor,
+    inv_sh_t: float,
+) -> torch.Tensor:
+    """Exact analytical masked Categorical KL(p_anchor || p_live) for the variable-arm Shopper."""
+    lg0 = (anc_raw_lg * inv_sh_t).masked_fill(~sh_msk, -1e9)
+    lg1 = (live_raw_lg * inv_sh_t).masked_fill(~sh_msk, -1e9)
+    log_p0 = F.log_softmax(lg0, dim=-1)
+    log_p1 = F.log_softmax(lg1, dim=-1)
+    p0 = torch.exp(log_p0).masked_fill(~sh_msk, 0.0)
+    kl = (p0 * (log_p0 - log_p1).clamp(-20.0, 20.0)).sum(dim=-1)
+    return kl.mean()
+
+
 # ── 5. DTVB-SMDP: Dual-Horizon Value-Bridge + Truncation Fix + Chaining ─────
 
 def compute_dtvb_smdp_returns(

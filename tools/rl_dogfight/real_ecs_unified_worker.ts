@@ -1782,7 +1782,8 @@ async function runPpoRollout(
                     } else if (act > 0 && chosen[0]! < 0.5) {
                         const curTierEst = (chosen[12] ?? 0) * 7;
                         if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[18] ?? 0) > 0.5 && curTierEst >= 0.85) {
-                            shopImmRew = 0.35; // Escape Pod
+                            // Escape Pod: on Tier 4+ warships & Capitals, re-insuring a 2M-15M hull beats buying a 4th gun!
+                            shopImmRew = curTierEst >= 4.0 ? 0.95 : 0.35;
                         } else if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[19] ?? 0) > 0.5) {
                             shopImmRew = 0.55; // Cloaking Device / Cloak Organ
                         } else if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[19] ?? 0) < -0.5) {
