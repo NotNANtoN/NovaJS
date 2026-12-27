@@ -1568,21 +1568,30 @@ def run_phase1_ppo(
         p for n, p in model.named_parameters()
         if p.requires_grad and n.startswith(enc_prefixes)
     ]
+    attn_res_params = [
+        p for n, p in model.named_parameters()
+        if p.requires_grad and n.startswith(("attn_res_q", "attn_res_b"))
+    ]
     head_params = [
         p for n, p in model.named_parameters()
-        if p.requires_grad and not n.startswith(("v_", "vd_", "vsh_", "sh1.", "sh2.")) and not n.startswith(enc_prefixes)
+        if p.requires_grad
+        and not n.startswith(("v_", "vd_", "vsh_", "sh1.", "sh2.", "attn_res_q", "attn_res_b"))
+        and not n.startswith(enc_prefixes)
     ]
-    actor_float_params = enc_params + head_params
+    actor_float_params = enc_params + head_params + attn_res_params
     shop_params = [
         p for n, p in model.named_parameters()
         if p.requires_grad and n.startswith(("sh1.", "sh2."))
     ]
     critic_params = model.critic_params()
     shop_critic_params = model.shop_critic_params()
-    opt_actor = torch.optim.Adam([
+    actor_groups = [
         {"params": enc_params, "lr": args.ppo_lr * args.enc_lr_mult, "lr_mult": args.enc_lr_mult},
         {"params": head_params, "lr": args.ppo_lr, "lr_mult": 1.0},
-    ])
+    ]
+    if attn_res_params:
+        actor_groups.append({"params": attn_res_params, "lr": args.ppo_lr * 3.0, "lr_mult": 3.0})
+    opt_actor = torch.optim.Adam(actor_groups)
     opt_shop = torch.optim.Adam(shop_params, lr=args.shop_lr)
     critic_lr_eff = args.critic_lr * (3.0 if model.hl_gauss else 1.0)
     if args.simbav2_critics:
@@ -3131,7 +3140,7 @@ def main():
                     if model.fc2d.bias is not None:
                         model.fc2d.bias.zero_()
                 if model.attn_res and model.attn_res_b is not None and model.fc2d is not None:
-                    model.attn_res_b[-1].data[-1] = -4.0
+                    model.attn_res_b[-1].data[-1] = -2.2
 
                 # Empirical readout calibration on realistic probe batch (zero DC/scale shock at step 0!)
                 g_p = torch.Generator().manual_seed(2026)

@@ -88,10 +88,10 @@
       "generation": 5,
       "date": "2026-12-27",
       "deployed_live": true,
-      "is_current_live": true,
+      "is_current_live": false,
       "gauntlet": "24/24",
-      "weights_path": "nova/src/nova_plugin/conquest/unified_ffa_weights.json",
-      "highlight": "LIVE CHAMP: 24/24 Gauntlet sweep, 0 port deaths, dedicated shop critic"
+      "weights_path": "tools/rl_dogfight/runs/unified_ffa_v13f_apex_sovereign/eval_u0048_weights.json",
+      "highlight": "Prev live champ: 24/24 Gauntlet sweep, 0 port deaths, dedicated shop critic"
     },
     "heuristic": {
       "label": "Heuristic",
@@ -112,6 +112,36 @@
       "gauntlet": "19/20",
       "weights_path": "tools/rl_dogfight/runs/unified_ffa_v13g_sentry_sovereign/v13g_u024.json",
       "highlight": "Sentry-masked fire entropy (pD=0, Early 8/8 KD=13.4, Endg 16.1M)"
+    },
+    "v14a_u024": {
+      "label": "v14a-u024",
+      "generation": 7,
+      "date": "2026-12-27",
+      "deployed_live": false,
+      "is_current_live": false,
+      "gauntlet": "",
+      "weights_path": "tools/rl_dogfight/runs/v14a_postcenter/unified_ffa_weights.json",
+      "highlight": "V14-A: PostCenteredRMSNorm + bounded 3x Morris scales (sinks 50x->3x, bitH 0.43->0.69)"
+    },
+    "v14b_u024": {
+      "label": "v14b-u024",
+      "generation": 7,
+      "date": "2026-12-27",
+      "deployed_live": false,
+      "is_current_live": false,
+      "gauntlet": "",
+      "weights_path": "tools/rl_dogfight/runs/v14b_dualrouter_tgt/eval_u0024_weights.json",
+      "highlight": "V14-B: +20 Hz Nav/Tac Dual-Router + 5-Slot TargetPtr (deletes 500ms Intent & FiLM)"
+    },
+    "v14c_u024": {
+      "label": "v14c-u024",
+      "generation": 7,
+      "date": "2026-12-27",
+      "deployed_live": true,
+      "is_current_live": true,
+      "gauntlet": "24/24",
+      "weights_path": "nova/src/nova_plugin/conquest/unified_ffa_weights.json",
+      "highlight": "LIVE CHAMP: v14-AttnRes4 (FullAttnRes depth=4 + Dual-Router + TargetPtr), +104 Elo over v13f, +729 over Heuristic!"
     }
   },
   "matches": [
@@ -484,6 +514,223 @@
           "tm_b": 9.0,
           "w1_a": 10,
           "w1_b": 6
+        }
+      }
+    },
+    {
+      "id": "v14a_u024_vs_v13f_u048_20261227",
+      "date": "2026-12-27",
+      "bot_a": "v14a_u024",
+      "bot_b": "v13f_u048",
+      "ruleset": "ffa_mega_v13_3state_sentry",
+      "mirrored": true,
+      "phases": {
+        "early": {
+          "n": 12,
+          "tm_a": 4.0,
+          "tm_b": 8.0,
+          "w1_a": 5,
+          "w1_b": 7
+        },
+        "midgame": {
+          "n": 12,
+          "tm_a": 5.0,
+          "tm_b": 7.0,
+          "w1_a": 9,
+          "w1_b": 3
+        },
+        "endgame": {
+          "n": 12,
+          "tm_a": 5.0,
+          "tm_b": 7.0,
+          "w1_a": 7,
+          "w1_b": 5
+        }
+      }
+    },
+    {
+      "id": "v14a_u024_vs_v13e_u072_20261227",
+      "date": "2026-12-27",
+      "bot_a": "v14a_u024",
+      "bot_b": "v13e_u072",
+      "ruleset": "ffa_mega_v13_3state_sentry",
+      "mirrored": true,
+      "phases": {
+        "early": {
+          "n": 12,
+          "tm_a": 9.0,
+          "tm_b": 3.0,
+          "w1_a": 5,
+          "w1_b": 7
+        },
+        "midgame": {
+          "n": 12,
+          "tm_a": 6.0,
+          "tm_b": 6.0,
+          "w1_a": 6,
+          "w1_b": 6
+        },
+        "endgame": {
+          "n": 12,
+          "tm_a": 7.0,
+          "tm_b": 5.0,
+          "w1_a": 7,
+          "w1_b": 5
+        }
+      }
+    },
+    {
+      "id": "v14b_u024_vs_v13f_u048_20261227",
+      "date": "2026-12-27",
+      "bot_a": "v14b_u024",
+      "bot_b": "v13f_u048",
+      "ruleset": "ffa_mega_v13_3state_sentry",
+      "mirrored": true,
+      "phases": {
+        "early": {
+          "n": 12,
+          "tm_a": 4.0,
+          "tm_b": 8.0,
+          "w1_a": 4,
+          "w1_b": 8
+        },
+        "midgame": {
+          "n": 12,
+          "tm_a": 6.0,
+          "tm_b": 6.0,
+          "w1_a": 6,
+          "w1_b": 6
+        },
+        "endgame": {
+          "n": 12,
+          "tm_a": 6.0,
+          "tm_b": 6.0,
+          "w1_a": 6,
+          "w1_b": 6
+        }
+      }
+    },
+    {
+      "id": "v14b_u024_vs_v14a_u024_20261227",
+      "date": "2026-12-27",
+      "bot_a": "v14b_u024",
+      "bot_b": "v14a_u024",
+      "ruleset": "ffa_mega_v13_3state_sentry",
+      "mirrored": true,
+      "phases": {
+        "early": {
+          "n": 12,
+          "tm_a": 6.0,
+          "tm_b": 6.0,
+          "w1_a": 4,
+          "w1_b": 8
+        },
+        "midgame": {
+          "n": 12,
+          "tm_a": 8.0,
+          "tm_b": 4.0,
+          "w1_a": 6,
+          "w1_b": 6
+        },
+        "endgame": {
+          "n": 12,
+          "tm_a": 7.0,
+          "tm_b": 5.0,
+          "w1_a": 4,
+          "w1_b": 8
+        }
+      }
+    },
+    {
+      "id": "v14c_u024_vs_v13f_u048_20261227",
+      "date": "2026-12-27",
+      "bot_a": "v14c_u024",
+      "bot_b": "v13f_u048",
+      "ruleset": "ffa_mega_v13_3state_sentry",
+      "mirrored": true,
+      "phases": {
+        "early": {
+          "n": 12,
+          "tm_a": 6.0,
+          "tm_b": 6.0,
+          "w1_a": 5,
+          "w1_b": 7
+        },
+        "midgame": {
+          "n": 12,
+          "tm_a": 8.0,
+          "tm_b": 4.0,
+          "w1_a": 7,
+          "w1_b": 5
+        },
+        "endgame": {
+          "n": 12,
+          "tm_a": 8.0,
+          "tm_b": 4.0,
+          "w1_a": 7,
+          "w1_b": 5
+        }
+      }
+    },
+    {
+      "id": "v14c_u024_vs_v14b_u024_20261227",
+      "date": "2026-12-27",
+      "bot_a": "v14c_u024",
+      "bot_b": "v14b_u024",
+      "ruleset": "ffa_mega_v13_3state_sentry",
+      "mirrored": true,
+      "phases": {
+        "early": {
+          "n": 12,
+          "tm_a": 7.0,
+          "tm_b": 5.0,
+          "w1_a": 5,
+          "w1_b": 7
+        },
+        "midgame": {
+          "n": 12,
+          "tm_a": 8.0,
+          "tm_b": 4.0,
+          "w1_a": 6,
+          "w1_b": 6
+        },
+        "endgame": {
+          "n": 12,
+          "tm_a": 9.0,
+          "tm_b": 3.0,
+          "w1_a": 9,
+          "w1_b": 3
+        }
+      }
+    },
+    {
+      "id": "v14c_u024_vs_v14a_u024_20261227",
+      "date": "2026-12-27",
+      "bot_a": "v14c_u024",
+      "bot_b": "v14a_u024",
+      "ruleset": "ffa_mega_v13_3state_sentry",
+      "mirrored": true,
+      "phases": {
+        "early": {
+          "n": 12,
+          "tm_a": 9.0,
+          "tm_b": 3.0,
+          "w1_a": 8,
+          "w1_b": 4
+        },
+        "midgame": {
+          "n": 12,
+          "tm_a": 9.0,
+          "tm_b": 3.0,
+          "w1_a": 7,
+          "w1_b": 5
+        },
+        "endgame": {
+          "n": 12,
+          "tm_a": 10.0,
+          "tm_b": 2.0,
+          "w1_a": 9,
+          "w1_b": 3
         }
       }
     }
