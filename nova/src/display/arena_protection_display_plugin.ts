@@ -1,4 +1,5 @@
 import { Emit, UUID } from 'nova_ecs/arg_types';
+import { wrappedDistSq } from 'nova_ecs/datatypes/position';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
@@ -37,16 +38,17 @@ import { Space } from './space_resource';
 import { getTexturesFromFramesCached, texturesFromFrames } from './textures_from_frames';
 
 export const PORT_SENTRY_COUNT = 4;
-export const PORT_SENTRY_ORBIT_SPEED_RAD_PER_SEC = 0.16;
-export const PORT_SENTRY_DISPLAY_SIZE = 38;
+const PORT_SENTRY_ORBIT_SPEED_RAD_PER_SEC = 0.16;
+const PORT_SENTRY_DISPLAY_SIZE = 38;
 const PORT_BEAM_LIFETIME_MS = 460;
 const PORT_SENTRY_CULL_RADIUS = 3_200;
 const PORT_SENTRY_SOUND_RANGE_SQ = 1_800 ** 2;
+const ASSET_RETRY_BACKOFF_MS = 30_000;
 const EMP_EXPLOSION_SPRITE_ID = 'nova:4010'; // Retail EV Nova expl nova:135 (EMP Torpedo electric starburst)
 const EMP_WEAPON_SOUND_ID = 'nova:227';      // Retail EV Nova EMP Torpedo sound
 const TWO_PI = Math.PI * 2;
 
-export type PortSentryAttackStyle =
+type PortSentryAttackStyle =
     | 'fed_twin_laser'
     | 'auroran_railgun'
     | 'polaris_biorelay'
@@ -71,7 +73,7 @@ export interface PortSentryStyleSpec {
     readonly soundId: string;
 }
 
-export const PORT_SENTRY_STYLES: Readonly<Record<PortSentryAttackStyle, PortSentryStyleSpec>> = {
+const PORT_SENTRY_STYLES: Readonly<Record<PortSentryAttackStyle, PortSentryStyleSpec>> = {
     fed_twin_laser: {
         style: 'fed_twin_laser',
         spriteUrl: '/assets/sentry_fed.webp',
@@ -173,9 +175,11 @@ export const PORT_SENTRY_STYLES: Readonly<Record<PortSentryAttackStyle, PortSent
 };
 
 const sentryTextureCache = new Map<PortSentryAttackStyle, PIXI.Texture>();
-const sentryTextureLoading = new Set<PortSentryAttackStyle>();
+const sentryTextureInflight = new Map<PortSentryAttackStyle, Promise<PIXI.Texture | undefined>>();
+const sentryTextureRetryAfter = new Map<PortSentryAttackStyle, number>();
 const retailSheetCache = new Map<string, PIXI.Texture[]>();
-const retailSheetLoading = new Set<string>();
+const retailSheetInflight = new Map<string, Promise<PIXI.Texture[] | undefined>>();
+const retailSheetRetryAfter = new Map<string, number>();
 let cachedSentryCoronaTexture: PIXI.Texture | undefined;
 let cachedSentryGlowTexture: PIXI.Texture | undefined;
 
@@ -231,6 +235,75 @@ function getSentryGlowTexture(): PIXI.Texture {
     return cachedSentryGlowTexture;
 }
 
+function loadRetailSheet(
+    spriteId: string,
+    gameData?: GameDataInterface,
+): Promise<PIXI.Texture[] | undefined> {
+    const cached = retailSheetCache.get(spriteId);
+    if (cached && cached.length > 0 && !cached[0]!.destroyed) {
+        return Promise.resolve(cached);
+    }
+    const gottenFrames = (gameData?.data?.SpriteSheetFrames as unknown as {
+        gotten?: Record<string, SpriteSheetFramesData>;
+    })?.gotten?.[spriteId];
+    if (gottenFrames) {
+        const syncTex = getTexturesFromFramesCached(gottenFrames);
+        if (syncTex && syncTex.length > 0 && !syncTex[0]!.destroyed) {
+            retailSheetCache.set(spriteId, syncTex);
+            retailSheetRetryAfter.delete(spriteId);
+            return Promise.resolve(syncTex);
+        }
+    }
+    const inflight = retailSheetInflight.get(spriteId);
+    if (inflight) {
+        return inflight;
+    }
+    const retryAfter = retailSheetRetryAfter.get(spriteId);
+    if (retryAfter !== undefined && Date.now() < retryAfter) {
+        return Promise.resolve(undefined);
+    }
+    const canUseGameData = typeof gameData?.data?.SpriteSheetFrames?.get === 'function';
+    const canFetchBrowser = typeof window !== 'undefined' && typeof Image !== 'undefined';
+    if (!canUseGameData && !canFetchBrowser) {
+        return Promise.resolve(undefined);
+    }
+
+    const promise = (async (): Promise<PIXI.Texture[] | undefined> => {
+        let framesData: SpriteSheetFramesData | undefined;
+        if (canUseGameData) {
+            framesData = await gameData!.data.SpriteSheetFrames.get(spriteId);
+        } else {
+            const cleanBase = dataPath.endsWith('/') ? dataPath.slice(0, -1) : dataPath;
+            const res = await fetch(`${cleanBase}/SpriteSheetFrames/${encodeURIComponent(spriteId)}.json`);
+            if (!res.ok) {
+                throw new Error(`HTTP ${res.status}`);
+            }
+            const raw = await res.json() as { data?: SpriteSheetFramesData } | SpriteSheetFramesData;
+            framesData = (raw && typeof raw === 'object' && 'data' in raw && raw.data
+                ? raw.data
+                : raw) as SpriteSheetFramesData;
+        }
+        if (!framesData || !framesData.frames) {
+            throw new Error(`Missing SpriteSheetFrames for ${spriteId}`);
+        }
+        const textures = await texturesFromFrames(framesData);
+        if (textures.length === 0 || textures[0]!.destroyed) {
+            throw new Error(`Empty textures for ${spriteId}`);
+        }
+        retailSheetCache.set(spriteId, textures);
+        retailSheetRetryAfter.delete(spriteId);
+        return textures;
+    })().catch(() => {
+        retailSheetRetryAfter.set(spriteId, Date.now() + ASSET_RETRY_BACKOFF_MS);
+        return undefined;
+    }).finally(() => {
+        retailSheetInflight.delete(spriteId);
+    });
+
+    retailSheetInflight.set(spriteId, promise);
+    return promise;
+}
+
 function getOrLoadRetailSheet(
     spriteId: string,
     gameData?: GameDataInterface,
@@ -239,49 +312,54 @@ function getOrLoadRetailSheet(
     if (cached && cached.length > 0 && !cached[0]!.destroyed) {
         return cached;
     }
-    const gottenFrames = (gameData?.data.SpriteSheetFrames as unknown as {
+    const gottenFrames = (gameData?.data?.SpriteSheetFrames as unknown as {
         gotten?: Record<string, SpriteSheetFramesData>;
     })?.gotten?.[spriteId];
     if (gottenFrames) {
         const syncTex = getTexturesFromFramesCached(gottenFrames);
         if (syncTex && syncTex.length > 0 && !syncTex[0]!.destroyed) {
             retailSheetCache.set(spriteId, syncTex);
+            retailSheetRetryAfter.delete(spriteId);
             return syncTex;
         }
     }
-    if (
-        retailSheetLoading.has(spriteId)
-        || typeof window === 'undefined'
-        || typeof Image === 'undefined'
-    ) {
-        return undefined;
-    }
-    retailSheetLoading.add(spriteId);
-    const loadPromise = (async () => {
-        let framesData: SpriteSheetFramesData | undefined;
-        if (gameData) {
-            framesData = await gameData.data.SpriteSheetFrames.get(spriteId);
-        } else {
-            const cleanBase = dataPath.endsWith('/') ? dataPath.slice(0, -1) : dataPath;
-            const res = await fetch(`${cleanBase}/SpriteSheetFrames/${encodeURIComponent(spriteId)}.json`);
-            if (res.ok) {
-                framesData = await res.json() as SpriteSheetFramesData;
-            }
-        }
-        if (!framesData) {
-            return;
-        }
-        const textures = await texturesFromFrames(framesData);
-        if (textures.length > 0 && !textures[0]!.destroyed) {
-            retailSheetCache.set(spriteId, textures);
-        }
-    })();
-    void loadPromise.catch(() => {
-        // Fallback to procedural additive GPU glow if retail sheet is unavailable
-    }).finally(() => {
-        retailSheetLoading.delete(spriteId);
-    });
+    void loadRetailSheet(spriteId, gameData);
     return undefined;
+}
+
+function loadSentryTexture(spec: PortSentryStyleSpec): Promise<PIXI.Texture | undefined> {
+    const cached = sentryTextureCache.get(spec.style);
+    if (cached && !cached.destroyed) {
+        return Promise.resolve(cached);
+    }
+    const inflight = sentryTextureInflight.get(spec.style);
+    if (inflight) {
+        return inflight;
+    }
+    const retryAfter = sentryTextureRetryAfter.get(spec.style);
+    if (retryAfter !== undefined && Date.now() < retryAfter) {
+        return Promise.resolve(undefined);
+    }
+    if (typeof window === 'undefined' || typeof Image === 'undefined') {
+        return Promise.resolve(undefined);
+    }
+
+    const promise = PIXI.Assets.load<PIXI.Texture>(spec.spriteUrl).then(tex => {
+        if (!tex || tex.destroyed) {
+            throw new Error(`Invalid sentry texture ${spec.spriteUrl}`);
+        }
+        sentryTextureCache.set(spec.style, tex);
+        sentryTextureRetryAfter.delete(spec.style);
+        return tex;
+    }).catch(() => {
+        sentryTextureRetryAfter.set(spec.style, Date.now() + ASSET_RETRY_BACKOFF_MS);
+        return undefined;
+    }).finally(() => {
+        sentryTextureInflight.delete(spec.style);
+    });
+
+    sentryTextureInflight.set(spec.style, promise);
+    return promise;
 }
 
 function getOrLoadSentryTexture(spec: PortSentryStyleSpec): PIXI.Texture | undefined {
@@ -289,28 +367,12 @@ function getOrLoadSentryTexture(spec: PortSentryStyleSpec): PIXI.Texture | undef
     if (cached && !cached.destroyed) {
         return cached;
     }
-    if (
-        sentryTextureLoading.has(spec.style)
-        || typeof window === 'undefined'
-        || typeof Image === 'undefined'
-    ) {
-        return undefined;
-    }
-    sentryTextureLoading.add(spec.style);
-    void PIXI.Assets.load<PIXI.Texture>(spec.spriteUrl).then(tex => {
-        if (tex && !tex.destroyed) {
-            sentryTextureCache.set(spec.style, tex);
-        }
-    }).catch(() => {
-        // Keep procedural fallback if asset fetch fails
-    }).finally(() => {
-        sentryTextureLoading.delete(spec.style);
-    });
+    void loadSentryTexture(spec);
     return undefined;
 }
 
-/** Preloads all 7 pre-rendered EV Nova orbital sentry sprites plus retail weapon/explosion sheets. */
-export async function preloadPortSentryTextures(gameData?: GameDataInterface): Promise<void> {
+/** Warms all 7 pre-rendered EV Nova orbital sentry sprites plus retail weapon/explosion sheets. */
+async function preloadPortSentryTextures(gameData?: GameDataInterface): Promise<void> {
     if (typeof window === 'undefined' || typeof Image === 'undefined') {
         return;
     }
@@ -320,46 +382,8 @@ export async function preloadPortSentryTextures(gameData?: GameDataInterface): P
         sheetIds.add(spec.explosionSpriteId);
     }
     await Promise.all([
-        ...Object.values(PORT_SENTRY_STYLES).map(async spec => {
-            const cached = sentryTextureCache.get(spec.style);
-            if (cached && !cached.destroyed) {
-                return;
-            }
-            try {
-                const tex = await PIXI.Assets.load<PIXI.Texture>(spec.spriteUrl);
-                if (tex && !tex.destroyed) {
-                    sentryTextureCache.set(spec.style, tex);
-                }
-            } catch {
-                // Keep procedural fallback if asset fetch fails
-            }
-        }),
-        ...[...sheetIds].map(async spriteId => {
-            const cached = retailSheetCache.get(spriteId);
-            if (cached && cached.length > 0 && !cached[0]!.destroyed) {
-                return;
-            }
-            try {
-                let framesData: SpriteSheetFramesData | undefined;
-                if (gameData) {
-                    framesData = await gameData.data.SpriteSheetFrames.get(spriteId);
-                } else {
-                    const cleanBase = dataPath.endsWith('/') ? dataPath.slice(0, -1) : dataPath;
-                    const res = await fetch(`${cleanBase}/SpriteSheetFrames/${encodeURIComponent(spriteId)}.json`);
-                    if (res.ok) {
-                        framesData = await res.json() as SpriteSheetFramesData;
-                    }
-                }
-                if (framesData) {
-                    const textures = await texturesFromFrames(framesData);
-                    if (textures.length > 0 && !textures[0]!.destroyed) {
-                        retailSheetCache.set(spriteId, textures);
-                    }
-                }
-            } catch {
-                // Fallback to GPU additive glow if retail sprite sheet is unavailable
-            }
-        }),
+        ...Object.values(PORT_SENTRY_STYLES).map(spec => loadSentryTexture(spec)),
+        ...[...sheetIds].map(spriteId => loadRetailSheet(spriteId, gameData)),
     ]);
 }
 
@@ -456,10 +480,10 @@ export function pickNearestPortSentry(
     nowMs: number,
 ): PortSentryPose {
     let best = computePortSentryPose(planetX, planetY, planetId, 0, nowMs);
-    let bestDistSq = (best.x - targetX) ** 2 + (best.y - targetY) ** 2;
+    let bestDistSq = wrappedDistSq(best.x, best.y, targetX, targetY);
     for (let i = 1; i < PORT_SENTRY_COUNT; i++) {
         const candidate = computePortSentryPose(planetX, planetY, planetId, i, nowMs);
-        const distSq = (candidate.x - targetX) ** 2 + (candidate.y - targetY) ** 2;
+        const distSq = wrappedDistSq(candidate.x, candidate.y, targetX, targetY);
         if (distSq < bestDistSq) {
             bestDistSq = distSq;
             best = candidate;
@@ -468,7 +492,7 @@ export function pickNearestPortSentry(
     return best;
 }
 
-export type PortSentryAlertLevel = 'calm' | 'warning' | 'hostile';
+type PortSentryAlertLevel = 'calm' | 'warning' | 'hostile';
 
 export interface ResolvedPortSentryAlert {
     readonly alert: PortSentryAlertLevel;
@@ -504,9 +528,7 @@ export function resolvePortSentryAlertState(params: {
 
     for (let i = 0; i < ships.length; i++) {
         const ship = ships[i]!;
-        const dx = ship.x - planetX;
-        const dy = ship.y - planetY;
-        const distSq = dx * dx + dy * dy;
+        const distSq = wrappedDistSq(ship.x, ship.y, planetX, planetY);
         if (ship.isLocal) {
             localPos = { x: ship.x, y: ship.y };
         }
@@ -544,7 +566,7 @@ export function resolvePortSentryAlertState(params: {
     }
     if (localHostile) {
         const trackLocal = localPos
-            && ((localPos.x - planetX) ** 2 + (localPos.y - planetY) ** 2) <= 1_400 ** 2;
+            && wrappedDistSq(localPos.x, localPos.y, planetX, planetY) <= 1_400 ** 2;
         return {
             alert: 'hostile',
             localHostile: true,
@@ -1570,7 +1592,7 @@ const PortDefenseBeamDisplaySystem = new System({
                         let bestDistSq = Infinity;
                         for (let p = 0; p < inhabitedPorts.length; p++) {
                             const cand = inhabitedPorts[p]!;
-                            const dSq = (cand.x - prot.portBeamPx) ** 2 + (cand.y - prot.portBeamPy) ** 2;
+                            const dSq = wrappedDistSq(cand.x, cand.y, prot.portBeamPx, prot.portBeamPy);
                             if (dSq < bestDistSq) {
                                 bestDistSq = dSq;
                                 matchedPort = cand;
@@ -1613,7 +1635,7 @@ const PortDefenseBeamDisplaySystem = new System({
                     // Play authentic retail EV Nova faction weapon audio at the sentry's world position
                     if (
                         !localPos
-                        || ((fromX - localPos.x) ** 2 + (fromY - localPos.y) ** 2) <= PORT_SENTRY_SOUND_RANGE_SQ
+                        || wrappedDistSq(fromX, fromY, localPos.x, localPos.y) <= PORT_SENTRY_SOUND_RANGE_SQ
                     ) {
                         SoundEvent.emit(emit, {
                             id: isEmp ? EMP_WEAPON_SOUND_ID : style.soundId,
@@ -1670,12 +1692,8 @@ const PortDefenseBeamDisplaySystem = new System({
 
             for (let p = 0; p < inhabitedPorts.length; p++) {
                 const port = inhabitedPorts[p]!;
-                if (localPos) {
-                    const pdx = port.x - localPos.x;
-                    const pdy = port.y - localPos.y;
-                    if (pdx * pdx + pdy * pdy > cullSq) {
-                        continue;
-                    }
+                if (localPos && wrappedDistSq(port.x, port.y, localPos.x, localPos.y) > cullSq) {
+                    continue;
                 }
                 const resolved = resolvePortSentryAlertState({
                     planetId: port.id,
@@ -1980,6 +1998,13 @@ export const ArenaProtectionDisplayPlugin: Plugin = {
             beams: [],
         });
         world.addSystem(PortDefenseBeamDisplaySystem);
+        if (
+            typeof window !== 'undefined'
+            && typeof Image !== 'undefined'
+            && isArenaRealmMode(world.resources.get(RealmModeResource))
+        ) {
+            void preloadPortSentryTextures(world.resources.get(GameDataResource));
+        }
     },
     remove(world) {
         world.removeSystem(PortDefenseBeamDisplaySystem);

@@ -5,15 +5,19 @@ import { Vector } from 'nova_ecs/datatypes/vector';
 import { Entity } from 'nova_ecs/entity';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
-import { World } from 'nova_ecs/world';
+import { System } from 'nova_ecs/system';
+import { SingletonComponent, World } from 'nova_ecs/world';
+import type { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import {
     ARENA_PORT_DEFENSE_ORBIT_RADIUS,
     ArenaProtectionComponent,
 } from '../nova_plugin/arena_protection';
+import { GameDataResource } from '../nova_plugin/game_data_resource';
 import { PlanetComponent } from '../nova_plugin/planet_plugin';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { createInitialPlayerState, PlayerStateComponent } from '../nova_plugin/player_state';
 import { RealmModeResource } from '../nova_plugin/realm';
+import { SoundEvent, SoundEventData } from '../nova_plugin/sound_event';
 import {
     ArenaProtectionDisplayPlugin,
     computePortSentryPose,
@@ -312,6 +316,142 @@ describe('Option 3 Orbital Sentry Defense Display & 7 Planet Attack Styles', () 
         expect(sentryLayer?.visible).toBeFalse();
 
         await world.removePlugin(ArenaProtectionDisplayPlugin);
+    });
+
+    it('emits faction SoundEvent in range and across toroidal ±BOUNDARY seam, suppresses out-of-range audio, and backs off failed SpriteSheetFrames loads', async () => {
+        const world = new World('nova:130');
+        const space = new PIXI.Container();
+        const timeRes = { time: 20_000, delta_s: 0.016, delta_ms: 16, frame: 1 };
+        const emittedSounds: SoundEventData[] = [];
+        const soundSink = new System({
+            name: 'TestSoundSink',
+            events: [SoundEvent],
+            args: [SingletonComponent, SoundEvent] as const,
+            step(_singleton, payload) {
+                emittedSounds.push(payload);
+            },
+        });
+
+        const sheetFetchCounts = new Map<string, number>();
+        const failingGameData = {
+            data: {
+                SpriteSheetFrames: {
+                    get: async (id: string) => {
+                        sheetFetchCounts.set(id, (sheetFetchCounts.get(id) ?? 0) + 1);
+                        throw new Error(`Simulated 404 for ${id}`);
+                    },
+                },
+            },
+        } as unknown as GameDataInterface;
+
+        world.resources.set(Space, space);
+        world.resources.set(TimeResource, timeRes);
+        world.resources.set(RealmModeResource, 'ffa_mega');
+        world.resources.set(GameDataResource, failingGameData);
+        world.addSystem(soundSink);
+        await world.addPlugin(ArenaProtectionDisplayPlugin);
+
+        // Place Mars right near the +10,000 toroidal boundary seam
+        const mars = new Entity('mars');
+        mars.components.set(PlanetComponent, { id: 'nova:158', name: 'Mars', canLand: true, inhabited: true });
+        mars.components.set(MovementStateComponent, {
+            position: new Position(9_950, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        world.entities.set('mars', mars);
+
+        // Place local pilot across the wrap seam at -9,960 (wrapped distance = 90u << 1,800u!)
+        const local = new Entity('local-pilot');
+        const ps = createInitialPlayerState();
+        ps.gameMode = 'ffa_mega';
+        local.components.set(PlayerShipSelector, undefined);
+        local.components.set(PlayerStateComponent, ps);
+        local.components.set(MovementStateComponent, {
+            position: new Position(-9_960, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        local.components.set(ArenaProtectionComponent, { spawnProtected: false, safeOrbit: true });
+        world.entities.set('local-pilot', local);
+
+        // Seed seq=0
+        world.step();
+        expect(emittedSounds.length).toBe(0);
+
+        // 1. EMP warning shot across toroidal seam -> emits EMP sound nova:227 and triggers failed retail sheet load ONCE
+        timeRes.time = 20_050;
+        local.components.set(ArenaProtectionComponent, {
+            spawnProtected: false,
+            safeOrbit: true,
+            portWarnPlanetId: 'nova:158',
+            portWarnSec: 15,
+            weaponsJammedSec: 1,
+            portBeamPx: 9_950,
+            portBeamPy: 0,
+            portBeamPlanetId: 'nova:158',
+            portBeamEmp: true,
+            portBeamSeq: 1,
+        });
+        world.step();
+        // Allow rejected promise microtasks to flush into backoff map
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(emittedSounds.map(s => s.id)).toEqual(['nova:227']);
+        expect(sheetFetchCounts.get('nova:4010')).toBe(1);
+
+        // Consecutive active-beam frames MUST respect 30s backoff (zero 60 FPS retry storm!)
+        timeRes.time = 20_070;
+        world.step();
+        timeRes.time = 20_090;
+        world.step();
+        await Promise.resolve();
+        expect(sheetFetchCounts.get('nova:4010')).toBe(1);
+
+        // 2. Hostile Mars 200mm Railgun shot across toroidal seam -> emits Mars sound nova:215
+        timeRes.time = 20_600;
+        local.components.set(ArenaProtectionComponent, {
+            spawnProtected: false,
+            safeOrbit: true,
+            portAggroSec: 15,
+            portAggroPlanetIds: ['nova:158'],
+            portBeamPx: 9_950,
+            portBeamPy: 0,
+            portBeamPlanetId: 'nova:158',
+            portBeamEmp: false,
+            portBeamSeq: 2,
+        });
+        world.step();
+        expect(emittedSounds.map(s => s.id)).toEqual(['nova:227', 'nova:215']);
+
+        // 3. Move local pilot far out of audible range (x = 4,000 -> ~5,950u wrapped away > 1,800u)
+        //    A remote ship getting shot at Mars MUST NOT emit local sound!
+        local.components.get(MovementStateComponent)!.position = new Position(4_000, 0);
+        const remote = new Entity('remote-pilot');
+        remote.components.set(MovementStateComponent, {
+            position: new Position(9_900, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        remote.components.set(ArenaProtectionComponent, { spawnProtected: false, safeOrbit: true });
+        world.entities.set('remote-pilot', remote);
+        timeRes.time = 20_700;
+        world.step();
+
+        timeRes.time = 20_800;
+        remote.components.set(ArenaProtectionComponent, {
+            spawnProtected: false,
+            safeOrbit: true,
+            portAggroSec: 15,
+            portAggroPlanetIds: ['nova:158'],
+            portBeamPx: 9_950,
+            portBeamPy: 0,
+            portBeamPlanetId: 'nova:158',
+            portBeamEmp: false,
+            portBeamSeq: 1,
+        });
+        world.step();
+        expect(emittedSounds.length).toBe(2);
+
+        await world.removePlugin(ArenaProtectionDisplayPlugin);
+        world.removeSystem(soundSink);
     });
 
     it('renders hostile and warning planet states on the H SmallMap cleanly', () => {
