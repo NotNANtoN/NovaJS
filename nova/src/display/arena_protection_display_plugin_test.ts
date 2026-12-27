@@ -38,12 +38,17 @@ describe('Option 3 Orbital Sentry Defense Display & 7 Planet Attack Styles', () 
         ] as const;
 
         const seenStyles = new Set<string>();
+        const seenSprites = new Set<string>();
         for (const hub of hubs) {
             const spec = resolvePortSentryStyle(hub.id, hub.name);
             expect(spec.style).toBe(hub.expected);
+            expect(spec.spriteUrl.startsWith('/assets/sentry_')).toBeTrue();
+            expect(spec.spriteUrl.endsWith('.webp')).toBeTrue();
             seenStyles.add(spec.style);
+            seenSprites.add(spec.spriteUrl);
         }
         expect(seenStyles.size).toBe(7);
+        expect(seenSprites.size).toBe(7);
         // Alias ID for Mars resolves identically
         expect(resolvePortSentryStyle('conquest:sol_mars', 'Mars').style).toBe('auroran_railgun');
     });

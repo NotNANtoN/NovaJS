@@ -1,4 +1,4 @@
-import { UUID } from 'nova_ecs/arg_types';
+import { Emit, UUID } from 'nova_ecs/arg_types';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
@@ -7,7 +7,10 @@ import { Query } from 'nova_ecs/query';
 import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
 import { SingletonComponent } from 'nova_ecs/world';
+import type { GameDataInterface } from 'novadatainterface/GameDataInterface';
+import type { SpriteSheetFramesData } from 'novadatainterface/SpriteSheetData';
 import * as PIXI from 'pixi.js';
+import { dataPath } from '../common/GameDataPaths';
 import { sameResourceId } from '../common/resource_id';
 import {
     ARENA_PORT_DEFENSE_ORBIT_RADIUS,
@@ -18,10 +21,12 @@ import {
 } from '../nova_plugin/arena_protection';
 import { isStellarInhabited } from '../nova_plugin/conquest_cargo';
 import { isArenaMode } from '../nova_plugin/conquest_config';
+import { GameDataResource } from '../nova_plugin/game_data_resource';
 import { PlanetComponent, PlanetDataComponent } from '../nova_plugin/planet_plugin';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { isArenaRealmMode, RealmModeResource } from '../nova_plugin/realm';
+import { SoundEvent } from '../nova_plugin/sound_event';
 import { targetableStellars } from '../nova_plugin/stellar_visibility';
 import {
     COMM_COLOR_NOTICE,
@@ -29,12 +34,17 @@ import {
     CommStatusBarResource,
 } from './comm_status_bar_plugin';
 import { Space } from './space_resource';
+import { getTexturesFromFramesCached, texturesFromFrames } from './textures_from_frames';
 
 export const PORT_SENTRY_COUNT = 4;
 export const PORT_SENTRY_ORBIT_SPEED_RAD_PER_SEC = 0.16;
-const PORT_BEAM_LIFETIME_MS = 380;
-const PORT_SENTRY_MUZZLE_OFFSET = 10;
+export const PORT_SENTRY_DISPLAY_SIZE = 38;
+const PORT_BEAM_LIFETIME_MS = 460;
 const PORT_SENTRY_CULL_RADIUS = 3_200;
+const PORT_SENTRY_SOUND_RANGE_SQ = 1_800 ** 2;
+const EMP_EXPLOSION_SPRITE_ID = 'nova:4010'; // Retail EV Nova expl nova:135 (EMP Torpedo electric starburst)
+const EMP_WEAPON_SOUND_ID = 'nova:227';      // Retail EV Nova EMP Torpedo sound
+const TWO_PI = Math.PI * 2;
 
 export type PortSentryAttackStyle =
     | 'fed_twin_laser'
@@ -47,71 +57,311 @@ export type PortSentryAttackStyle =
 
 export interface PortSentryStyleSpec {
     readonly style: PortSentryAttackStyle;
+    readonly spriteUrl: string;
+    readonly muzzleOffset: number;
     readonly hullColor: number;
     readonly trimColor: number;
     readonly calmColor: number;
     readonly beamOuterColor: number;
     readonly beamCoreColor: number;
+    readonly projectileSpriteId?: string;
+    readonly explosionSpriteId: string;
+    readonly explosionTint?: number;
+    readonly explosionAdd?: boolean;
+    readonly soundId: string;
 }
 
 export const PORT_SENTRY_STYLES: Readonly<Record<PortSentryAttackStyle, PortSentryStyleSpec>> = {
     fed_twin_laser: {
         style: 'fed_twin_laser',
+        spriteUrl: '/assets/sentry_fed.webp',
+        muzzleOffset: 15,
         hullColor: 0x626b76,
         trimColor: 0xb2becb,
         calmColor: 0x6cb8e6,
-        beamOuterColor: 0xd63838,
-        beamCoreColor: 0xfff0b8,
+        beamOuterColor: 0xff3b1f,       // Authentic EV Nova Heavy Blaster / Fed Laser crimson-amber corona
+        beamCoreColor: 0xfff4c8,
+        projectileSpriteId: 'nova:204', // Retail EV Nova Heavy Blaster Turret bolt
+        explosionSpriteId: 'nova:4000', // Retail EV Nova expl nova:128 fiery plasma detonation
+        explosionAdd: true,
+        soundId: 'nova:206',            // Retail EV Nova Heavy Blaster Turret sound
     },
     auroran_railgun: {
         style: 'auroran_railgun',
+        spriteUrl: '/assets/sentry_auroran.webp',
+        muzzleOffset: 17,
         hullColor: 0x5c4a42,
         trimColor: 0xb68b6c,
-        calmColor: 0xd98a36,
-        beamOuterColor: 0xff7b24,
-        beamCoreColor: 0xfff7dc,
+        calmColor: 0xd94848,
+        beamOuterColor: 0x1d7aff,       // Authentic EV Nova 200mm Railgun cobalt-sapphire plasma wake (#1242ff)
+        beamCoreColor: 0xe8f8ff,
+        projectileSpriteId: 'nova:230', // Retail EV Nova Fixed Railgun (200mm) 75px streak
+        explosionSpriteId: 'nova:4016', // Retail EV Nova expl nova:138 200mm Railgun shockwave flare
+        explosionAdd: true,
+        soundId: 'nova:215',            // Retail EV Nova 200mm Railgun crack
     },
     polaris_biorelay: {
         style: 'polaris_biorelay',
+        spriteUrl: '/assets/sentry_polaris.webp',
+        muzzleOffset: 15,
         hullColor: 0x4b4768,
         trimColor: 0x9aa4cf,
-        calmColor: 0x66d4c8,
-        beamOuterColor: 0xa855f7,
-        beamCoreColor: 0x5ef5e2,
+        calmColor: 0x9c7cff,
+        beamOuterColor: 0xd946ef,       // Authentic EV Nova Polaron Cannon (#ff73e2) + Pulse Laser (#ff00ff)
+        beamCoreColor: 0xffd6ff,
+        projectileSpriteId: 'nova:222', // Retail EV Nova Polaron Torp magenta star-plasma
+        explosionSpriteId: 'nova:4022', // Retail EV Nova expl nova:141 Polaron crystalline burst
+        explosionAdd: true,
+        soundId: 'nova:210',            // Retail EV Nova Polaron Cannon sound
     },
     pirate_flak_rocket: {
         style: 'pirate_flak_rocket',
+        spriteUrl: '/assets/sentry_pirate.webp',
+        muzzleOffset: 16,
         hullColor: 0x58534d,
         trimColor: 0xa49582,
         calmColor: 0xd67c32,
-        beamOuterColor: 0xf97316,
+        beamOuterColor: 0xf97316,       // Authentic EV Nova Storm Chaingun + Hellhound Missile (#fa4e19)
         beamCoreColor: 0xfff0ad,
+        projectileSpriteId: 'nova:242', // Retail EV Nova Hellhound Missile winged sprite
+        explosionSpriteId: 'nova:4024', // Retail EV Nova expl nova:142 Hellhound ember detonation
+        explosionAdd: true,
+        soundId: 'nova:217',            // Retail EV Nova Raven Rocket / salvo sound
     },
     rebel_grav_lance: {
         style: 'rebel_grav_lance',
+        spriteUrl: '/assets/sentry_rebel.webp',
+        muzzleOffset: 14,
         hullColor: 0x45584e,
         trimColor: 0x93b8a2,
         calmColor: 0x4cc980,
-        beamOuterColor: 0x22c55e,
-        beamCoreColor: 0xd9ffe6,
+        beamOuterColor: 0x00e962,       // Authentic EV Nova Thunderhead Lance (#00e962) + Graviton Beam
+        beamCoreColor: 0xe6fff0,
+        explosionSpriteId: 'nova:4020', // Retail EV Nova expl nova:140 energy pulse (tinted emerald)
+        explosionTint: 0x4cff96,
+        explosionAdd: true,
+        soundId: 'nova:224',            // Retail EV Nova Thunderhead Lance sound
     },
     venus_plasma_arc: {
         style: 'venus_plasma_arc',
+        spriteUrl: '/assets/sentry_venus.webp',
+        muzzleOffset: 16,
         hullColor: 0x705d3f,
         trimColor: 0xcab07b,
         calmColor: 0xe2b857,
-        beamOuterColor: 0xf59e0b,
-        beamCoreColor: 0xfff8cc,
+        beamOuterColor: 0xff8400,       // Authentic EV Nova Fusion Pulse (#ff7400) + Solar Lance (#ffff00)
+        beamCoreColor: 0xffffd4,
+        projectileSpriteId: 'nova:218', // Retail EV Nova Fusion Pulse plasma fireball
+        explosionSpriteId: 'nova:4008', // Retail EV Nova expl nova:134 Fusion Pulse golden shockwave ring
+        explosionAdd: true,
+        soundId: 'nova:202',            // Retail EV Nova Fusion Pulse Cannon sound
     },
     triton_cryo_beam: {
         style: 'triton_cryo_beam',
+        spriteUrl: '/assets/sentry_triton.webp',
+        muzzleOffset: 15,
         hullColor: 0x566876,
         trimColor: 0xa8c6db,
         calmColor: 0x82d8f5,
-        beamOuterColor: 0x38bdf8,
-        beamCoreColor: 0xf0fbff,
+        beamOuterColor: 0x07e8ff,       // Authentic EV Nova Winter Tempest (#07fff7) + Ion Cannon (#34c2ff)
+        beamCoreColor: 0xf0ffff,
+        projectileSpriteId: 'nova:238', // Retail EV Nova Enormous Ion radiant comet orb
+        explosionSpriteId: 'nova:4012', // Retail EV Nova expl nova:136 icy blue-white kinetic flare
+        explosionAdd: true,
+        soundId: 'nova:235',            // Retail EV Nova Winter Tempest sound
     },
 };
+
+const sentryTextureCache = new Map<PortSentryAttackStyle, PIXI.Texture>();
+const sentryTextureLoading = new Set<PortSentryAttackStyle>();
+const retailSheetCache = new Map<string, PIXI.Texture[]>();
+const retailSheetLoading = new Set<string>();
+let cachedSentryCoronaTexture: PIXI.Texture | undefined;
+let cachedSentryGlowTexture: PIXI.Texture | undefined;
+
+function getSentryCoronaTexture(): PIXI.Texture {
+    if (cachedSentryCoronaTexture && !cachedSentryCoronaTexture.destroyed) {
+        return cachedSentryCoronaTexture;
+    }
+    const width = 4;
+    const height = 64;
+    const pixels = new Uint8Array(width * height * 4);
+    const half = (height - 1) / 2;
+    for (let y = 0; y < height; y++) {
+        const dist = Math.abs(y - half) / half;
+        // Exact same smooth quadratic falloff used by EV Nova BeamDisplaySystem
+        const alpha = Math.max(0, Math.min(255, Math.round(Math.pow(1 - dist, 2.2) * 255)));
+        for (let x = 0; x < width; x++) {
+            const idx = (y * width + x) * 4;
+            pixels[idx] = 255;
+            pixels[idx + 1] = 255;
+            pixels[idx + 2] = 255;
+            pixels[idx + 3] = alpha;
+        }
+    }
+    const source = new PIXI.BufferImageSource({ resource: pixels, width, height });
+    source.style.scaleMode = 'linear';
+    cachedSentryCoronaTexture = new PIXI.Texture({ source });
+    return cachedSentryCoronaTexture;
+}
+
+function getSentryGlowTexture(): PIXI.Texture {
+    if (cachedSentryGlowTexture && !cachedSentryGlowTexture.destroyed) {
+        return cachedSentryGlowTexture;
+    }
+    const size = 64;
+    const pixels = new Uint8Array(size * size * 4);
+    const half = (size - 1) / 2;
+    for (let y = 0; y < size; y++) {
+        const dy = (y - half) / half;
+        for (let x = 0; x < size; x++) {
+            const dx = (x - half) / half;
+            const r = Math.min(1, Math.hypot(dx, dy));
+            const alpha = Math.max(0, Math.min(255, Math.round(Math.pow(1 - r, 2.4) * 255)));
+            const idx = (y * size + x) * 4;
+            pixels[idx] = 255;
+            pixels[idx + 1] = 255;
+            pixels[idx + 2] = 255;
+            pixels[idx + 3] = alpha;
+        }
+    }
+    const source = new PIXI.BufferImageSource({ resource: pixels, width: size, height: size });
+    source.style.scaleMode = 'linear';
+    cachedSentryGlowTexture = new PIXI.Texture({ source });
+    return cachedSentryGlowTexture;
+}
+
+function getOrLoadRetailSheet(
+    spriteId: string,
+    gameData?: GameDataInterface,
+): PIXI.Texture[] | undefined {
+    const cached = retailSheetCache.get(spriteId);
+    if (cached && cached.length > 0 && !cached[0]!.destroyed) {
+        return cached;
+    }
+    const gottenFrames = (gameData?.data.SpriteSheetFrames as unknown as {
+        gotten?: Record<string, SpriteSheetFramesData>;
+    })?.gotten?.[spriteId];
+    if (gottenFrames) {
+        const syncTex = getTexturesFromFramesCached(gottenFrames);
+        if (syncTex && syncTex.length > 0 && !syncTex[0]!.destroyed) {
+            retailSheetCache.set(spriteId, syncTex);
+            return syncTex;
+        }
+    }
+    if (
+        retailSheetLoading.has(spriteId)
+        || typeof window === 'undefined'
+        || typeof Image === 'undefined'
+    ) {
+        return undefined;
+    }
+    retailSheetLoading.add(spriteId);
+    const loadPromise = (async () => {
+        let framesData: SpriteSheetFramesData | undefined;
+        if (gameData) {
+            framesData = await gameData.data.SpriteSheetFrames.get(spriteId);
+        } else {
+            const cleanBase = dataPath.endsWith('/') ? dataPath.slice(0, -1) : dataPath;
+            const res = await fetch(`${cleanBase}/SpriteSheetFrames/${encodeURIComponent(spriteId)}.json`);
+            if (res.ok) {
+                framesData = await res.json() as SpriteSheetFramesData;
+            }
+        }
+        if (!framesData) {
+            return;
+        }
+        const textures = await texturesFromFrames(framesData);
+        if (textures.length > 0 && !textures[0]!.destroyed) {
+            retailSheetCache.set(spriteId, textures);
+        }
+    })();
+    void loadPromise.catch(() => {
+        // Fallback to procedural additive GPU glow if retail sheet is unavailable
+    }).finally(() => {
+        retailSheetLoading.delete(spriteId);
+    });
+    return undefined;
+}
+
+function getOrLoadSentryTexture(spec: PortSentryStyleSpec): PIXI.Texture | undefined {
+    const cached = sentryTextureCache.get(spec.style);
+    if (cached && !cached.destroyed) {
+        return cached;
+    }
+    if (
+        sentryTextureLoading.has(spec.style)
+        || typeof window === 'undefined'
+        || typeof Image === 'undefined'
+    ) {
+        return undefined;
+    }
+    sentryTextureLoading.add(spec.style);
+    void PIXI.Assets.load<PIXI.Texture>(spec.spriteUrl).then(tex => {
+        if (tex && !tex.destroyed) {
+            sentryTextureCache.set(spec.style, tex);
+        }
+    }).catch(() => {
+        // Keep procedural fallback if asset fetch fails
+    }).finally(() => {
+        sentryTextureLoading.delete(spec.style);
+    });
+    return undefined;
+}
+
+/** Preloads all 7 pre-rendered EV Nova orbital sentry sprites plus retail weapon/explosion sheets. */
+export async function preloadPortSentryTextures(gameData?: GameDataInterface): Promise<void> {
+    if (typeof window === 'undefined' || typeof Image === 'undefined') {
+        return;
+    }
+    const sheetIds = new Set<string>([EMP_EXPLOSION_SPRITE_ID]);
+    for (const spec of Object.values(PORT_SENTRY_STYLES)) {
+        if (spec.projectileSpriteId) sheetIds.add(spec.projectileSpriteId);
+        sheetIds.add(spec.explosionSpriteId);
+    }
+    await Promise.all([
+        ...Object.values(PORT_SENTRY_STYLES).map(async spec => {
+            const cached = sentryTextureCache.get(spec.style);
+            if (cached && !cached.destroyed) {
+                return;
+            }
+            try {
+                const tex = await PIXI.Assets.load<PIXI.Texture>(spec.spriteUrl);
+                if (tex && !tex.destroyed) {
+                    sentryTextureCache.set(spec.style, tex);
+                }
+            } catch {
+                // Keep procedural fallback if asset fetch fails
+            }
+        }),
+        ...[...sheetIds].map(async spriteId => {
+            const cached = retailSheetCache.get(spriteId);
+            if (cached && cached.length > 0 && !cached[0]!.destroyed) {
+                return;
+            }
+            try {
+                let framesData: SpriteSheetFramesData | undefined;
+                if (gameData) {
+                    framesData = await gameData.data.SpriteSheetFrames.get(spriteId);
+                } else {
+                    const cleanBase = dataPath.endsWith('/') ? dataPath.slice(0, -1) : dataPath;
+                    const res = await fetch(`${cleanBase}/SpriteSheetFrames/${encodeURIComponent(spriteId)}.json`);
+                    if (res.ok) {
+                        framesData = await res.json() as SpriteSheetFramesData;
+                    }
+                }
+                if (framesData) {
+                    const textures = await texturesFromFrames(framesData);
+                    if (textures.length > 0 && !textures[0]!.destroyed) {
+                        retailSheetCache.set(spriteId, textures);
+                    }
+                }
+            } catch {
+                // Fallback to GPU additive glow if retail sprite sheet is unavailable
+            }
+        }),
+    ]);
+}
 
 export function resolvePortSentryStyle(
     planetId: string | undefined,
@@ -336,9 +586,67 @@ interface ActivePortBeam {
     seed: number;
 }
 
+class FxSpritePool {
+    readonly container: PIXI.Container;
+    private readonly sprites: PIXI.Sprite[] = [];
+    private activeCount = 0;
+    private prevActiveCount = 0;
+
+    constructor(label: string, zIndex: number) {
+        this.container = new PIXI.Container();
+        this.container.label = label;
+        this.container.zIndex = zIndex;
+    }
+
+    beginFrame(): void {
+        for (let i = 0; i < this.prevActiveCount; i++) {
+            const s = this.sprites[i];
+            if (s && !s.destroyed) {
+                s.visible = false;
+            }
+        }
+        this.prevActiveCount = 0;
+        this.activeCount = 0;
+    }
+
+    acquire(texture: PIXI.Texture): PIXI.Sprite {
+        const index = this.activeCount++;
+        let sprite = this.sprites[index];
+        if (!sprite || sprite.destroyed) {
+            sprite = new PIXI.Sprite(texture);
+            this.sprites[index] = sprite;
+            this.container.addChild(sprite);
+        } else if (sprite.texture !== texture) {
+            sprite.texture = texture;
+        }
+        sprite.visible = true;
+        sprite.scale.set(1, 1);
+        sprite.rotation = 0;
+        sprite.tint = 0xffffff;
+        sprite.alpha = 1;
+        sprite.blendMode = 'normal';
+        sprite.anchor.set(0.5, 0.5);
+        if (this.activeCount > this.prevActiveCount) {
+            this.prevActiveCount = this.activeCount;
+        }
+        return sprite;
+    }
+
+    destroy(): void {
+        this.sprites.length = 0;
+        if (!this.container.destroyed) {
+            this.container.destroy({ children: true });
+        }
+    }
+}
+
 interface PortDefenseDisplayState {
     perimeterGraphics?: PIXI.Graphics;
+    sentrySpriteContainer?: PIXI.Container;
+    sentrySprites: Map<string, PIXI.Sprite>;
+    activeSpriteKeys: Set<string>;
     sentryGraphics?: PIXI.Graphics;
+    beamSpritePool?: FxSpritePool;
     beamGraphics?: PIXI.Graphics;
     lastSeqByUuid: Map<string, number>;
     seenUuids: Set<string>;
@@ -483,6 +791,30 @@ function drawSentryChassis(
     }
 }
 
+function drawSentrySpriteAlertBeacon(
+    g: PIXI.Graphics,
+    sx: number,
+    sy: number,
+    angle: number,
+    beaconColor: number,
+    alert: PortSentryAlertLevel,
+    pulse: number,
+): void {
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    const bx = sx + 2 * cos;
+    const by = sy + 2 * sin;
+    if (alert === 'calm') {
+        // Subtle calm navigation pinpoint so the pre-rendered EV Nova hull art reads cleanly
+        g.circle(bx, by, 1.4).fill({ color: beaconColor, alpha: 0.42 + 0.18 * pulse });
+        return;
+    }
+    // Crisp pulsing yellow caution / crimson hostile sensor beacon over the sprite's turret hub
+    g.circle(bx, by, 4.4 + 1.1 * pulse).fill({ color: beaconColor, alpha: 0.24 + 0.16 * pulse });
+    g.circle(bx, by, 2.1).fill({ color: beaconColor, alpha: 0.82 + 0.18 * pulse });
+    g.circle(bx, by, 1.0).fill({ color: 0xfff8e6, alpha: 0.85 });
+}
+
 function drawSentryCone(
     g: PIXI.Graphics,
     sx: number,
@@ -492,23 +824,54 @@ function drawSentryCone(
     halfSpreadRad: number,
     color: number,
     fillAlpha: number,
-    edgeAlpha: number,
-    drawCenterSightline = false,
+    sightlineLen = 0,
+    sightlineAlpha = 0,
 ): void {
-    const lx = sx + Math.cos(aimAngle - halfSpreadRad) * length;
-    const ly = sy + Math.sin(aimAngle - halfSpreadRad) * length;
-    const rx = sx + Math.cos(aimAngle + halfSpreadRad) * length;
-    const ry = sy + Math.sin(aimAngle + halfSpreadRad) * length;
-    g.poly([sx, sy, lx, ly, rx, ry]).fill({ color, alpha: fillAlpha });
-    if (edgeAlpha > 0) {
-        g.moveTo(sx, sy).lineTo(lx, ly).stroke({ width: 0.8, color, alpha: edgeAlpha });
-        g.moveTo(sx, sy).lineTo(rx, ry).stroke({ width: 0.8, color, alpha: edgeAlpha });
+    // 8-step seamless volumetric searchlight taper: smooth continuous falloff with zero harsh cutoff or banding.
+    const steps = 8;
+    for (let i = 0; i < steps; i++) {
+        const frac = 1 - i / steps;
+        const r = length * frac;
+        const spread = halfSpreadRad * (0.82 + 0.18 * frac);
+        const lx = sx + Math.cos(aimAngle - spread) * r;
+        const ly = sy + Math.sin(aimAngle - spread) * r;
+        const rx = sx + Math.cos(aimAngle + spread) * r;
+        const ry = sy + Math.sin(aimAngle + spread) * r;
+        // Weight stronger near turret nozzle, smoothly vanishing toward tip
+        const weight = 0.065 + 0.095 * (1 - frac);
+        g.poly([sx, sy, lx, ly, rx, ry]).fill({ color, alpha: fillAlpha * weight });
     }
-    if (drawCenterSightline) {
-        const tipX = sx + Math.cos(aimAngle) * length;
-        const tipY = sy + Math.sin(aimAngle) * length;
-        g.moveTo(sx, sy).lineTo(tipX, tipY).stroke({ width: 1, color, alpha: Math.min(0.65, edgeAlpha * 1.4) });
+    if (sightlineLen > 0 && sightlineAlpha > 0) {
+        const tipX = sx + Math.cos(aimAngle) * sightlineLen;
+        const tipY = sy + Math.sin(aimAngle) * sightlineLen;
+        g.moveTo(sx, sy).lineTo(tipX, tipY).stroke({ width: 0.8, color, alpha: sightlineAlpha });
     }
+}
+
+/**
+ * True when the line segment from sentry `(sx, sy)` to target `(tx, ty)` clears
+ * the planet's central body disk `(px, py)` so laser designators never poke
+ * awkwardly through the planet from a far-side sentry.
+ */
+function sentryHasClearLineOfSight(
+    sx: number,
+    sy: number,
+    tx: number,
+    ty: number,
+    px: number,
+    py: number,
+    bodyClearRadius = 72,
+): boolean {
+    const vx = tx - sx;
+    const vy = ty - sy;
+    const lenSq = vx * vx + vy * vy;
+    if (lenSq < 1) return true;
+    const t = Math.max(0, Math.min(1, ((px - sx) * vx + (py - sy) * vy) / lenSq));
+    const closestX = sx + vx * t;
+    const closestY = sy + vy * t;
+    const dx = closestX - px;
+    const dy = closestY - py;
+    return dx * dx + dy * dy >= bodyClearRadius * bodyClearRadius;
 }
 
 function drawDashedArc(
@@ -537,7 +900,178 @@ function drawDashedArc(
     }
 }
 
+function drawCoronaBeam(
+    pool: FxSpritePool,
+    fromX: number,
+    fromY: number,
+    toX: number,
+    toY: number,
+    coronaWidth: number,
+    coreWidth: number,
+    coronaColor: number,
+    coreColor: number,
+    alpha: number,
+): void {
+    const dx = toX - fromX;
+    const dy = toY - fromY;
+    const len = Math.hypot(dx, dy);
+    if (len < 1) return;
+    const angle = Math.atan2(dy, dx);
+
+    const corona = pool.acquire(getSentryCoronaTexture());
+    corona.anchor.set(0, 0.5);
+    corona.position.set(fromX, fromY);
+    corona.rotation = angle;
+    corona.width = len;
+    corona.height = Math.max(2, coronaWidth);
+    corona.tint = coronaColor;
+    corona.alpha = Math.min(1, alpha * 0.92);
+    corona.blendMode = 'add';
+
+    if (coreWidth > 0) {
+        const core = pool.acquire(PIXI.Texture.WHITE);
+        core.anchor.set(0, 0.5);
+        core.position.set(fromX, fromY);
+        core.rotation = angle;
+        core.width = len;
+        core.height = Math.max(1, coreWidth);
+        core.tint = coreColor;
+        core.alpha = Math.min(1, alpha);
+        core.blendMode = 'add';
+    }
+}
+
+function drawRadialGlow(
+    pool: FxSpritePool,
+    x: number,
+    y: number,
+    diameter: number,
+    color: number,
+    alpha: number,
+): void {
+    if (diameter <= 1 || alpha <= 0.01) return;
+    const glow = pool.acquire(getSentryGlowTexture());
+    glow.position.set(x, y);
+    glow.width = diameter;
+    glow.height = diameter;
+    glow.tint = color;
+    glow.alpha = Math.min(1, alpha);
+    glow.blendMode = 'add';
+}
+
+function drawRetailDirectionalSprite(
+    pool: FxSpritePool,
+    frames: PIXI.Texture[] | undefined,
+    x: number,
+    y: number,
+    travelAngleRad: number,
+    scale: number,
+    alpha: number,
+    blendMode: 'normal' | 'add' = 'add',
+    tint = 0xffffff,
+): boolean {
+    if (!frames || frames.length === 0) return false;
+    // EV Nova 36/64-frame weapon sheets have frame 0 pointing North (-Y), rotating clockwise.
+    const evnAngle = travelAngleRad + Math.PI * 0.5;
+    const wrapped = ((evnAngle % TWO_PI) + TWO_PI) % TWO_PI;
+    const step = TWO_PI / frames.length;
+    const shifted = wrapped + step * 0.5;
+    const rawFrame = Math.floor(shifted / step);
+    const frameIndex = ((rawFrame % frames.length) + frames.length) % frames.length;
+    const residual = (shifted - rawFrame * step) - step * 0.5;
+    const tex = frames[frameIndex];
+    if (!tex || tex.destroyed) return false;
+    const sprite = pool.acquire(tex);
+    sprite.position.set(x, y);
+    sprite.scale.set(scale, scale);
+    sprite.rotation = residual;
+    sprite.alpha = Math.min(1, Math.max(0, alpha));
+    sprite.blendMode = blendMode;
+    sprite.tint = tint;
+    return true;
+}
+
+function drawRetailExplosion(
+    pool: FxSpritePool,
+    frames: PIXI.Texture[] | undefined,
+    x: number,
+    y: number,
+    progress01: number,
+    scale: number,
+    alpha = 1,
+    blendMode: 'normal' | 'add' = 'add',
+    tint = 0xffffff,
+): boolean {
+    if (!frames || frames.length === 0 || progress01 < 0 || progress01 >= 1) return false;
+    const frameIndex = Math.min(frames.length - 1, Math.max(0, Math.floor(progress01 * frames.length)));
+    const tex = frames[frameIndex];
+    if (!tex || tex.destroyed) return false;
+    const sprite = pool.acquire(tex);
+    sprite.position.set(x, y);
+    sprite.scale.set(scale, scale);
+    sprite.alpha = Math.min(1, Math.max(0, alpha));
+    sprite.blendMode = blendMode;
+    sprite.tint = tint;
+    return true;
+}
+
+function drawPixelSparkBurst(
+    g: PIXI.Graphics,
+    x: number,
+    y: number,
+    count: number,
+    radius: number,
+    progress: number,
+    seed: number,
+    primaryColor: number,
+    secondaryColor: number,
+    alpha: number,
+): void {
+    const spread = 0.25 + progress * 0.95;
+    for (let i = 0; i < count; i++) {
+        const a = seed * 1.9 + i * (TWO_PI / count) + Math.sin(seed + i * 3.7) * 0.35;
+        const speedMul = 0.45 + ((Math.sin(seed * 2.3 + i * 5.1) + 1) * 0.5) * 0.7;
+        const dist = radius * spread * speedMul;
+        const px = x + Math.cos(a) * dist;
+        const py = y + Math.sin(a) * dist;
+        const size = i % 3 === 0 ? 2.4 : 1.7;
+        g.rect(px - size * 0.5, py - size * 0.5, size, size)
+            .fill({ color: i % 2 === 0 ? primaryColor : secondaryColor, alpha });
+    }
+}
+
+function drawLightningPolyline(
+    g: PIXI.Graphics,
+    fromX: number,
+    fromY: number,
+    toX: number,
+    toY: number,
+    density: number,
+    amplitude: number,
+    phase: number,
+    width: number,
+    color: number,
+    alpha: number,
+): void {
+    const dx = toX - fromX;
+    const dy = toY - fromY;
+    const len = Math.max(1, Math.hypot(dx, dy));
+    const nx = -dy / len;
+    const ny = dx / len;
+    g.moveTo(fromX, fromY);
+    for (let s = 1; s <= density; s++) {
+        const t = s / (density + 1);
+        const env = Math.sin(t * Math.PI);
+        const jitter = Math.sin(phase * 3.1 + s * 2.71) * amplitude * env;
+        const jitter2 = Math.cos(phase * 1.9 - s * 4.13) * (amplitude * 0.42) * env;
+        g.lineTo(fromX + dx * t + nx * (jitter + jitter2), fromY + dy * t + ny * (jitter + jitter2));
+    }
+    g.lineTo(toX, toY);
+    g.stroke({ width, color, alpha });
+}
+
 function drawEmpLightningBeam(
+    pool: FxSpritePool,
     g: PIXI.Graphics,
     fromX: number,
     fromY: number,
@@ -546,272 +1080,374 @@ function drawEmpLightningBeam(
     life: number,
     seed: number,
     nowMs: number,
+    gameData?: GameDataInterface,
 ): void {
-    const dx = toX - fromX;
-    const dy = toY - fromY;
-    const len = Math.max(1, Math.hypot(dx, dy));
-    const nx = -dy / len;
-    const ny = dx / len;
-    const steps = 8;
+    const progress = 1 - life;
     const phase = Math.floor(nowMs / 45) * 1.7 + seed;
 
-    const ptsX = new Array<number>(steps + 1);
-    const ptsY = new Array<number>(steps + 1);
-    ptsX[0] = fromX;
-    ptsY[0] = fromY;
-    ptsX[steps] = toX;
-    ptsY[steps] = toY;
-    for (let s = 1; s < steps; s++) {
-        const t = s / steps;
-        const jitter = Math.sin(phase * 3.1 + s * 2.37) * 9.5 * Math.sin(t * Math.PI);
-        ptsX[s] = fromX + dx * t + nx * jitter;
-        ptsY[s] = fromY + dy * t + ny * jitter;
-    }
+    // 1. Authentic EV Nova TripHammer / Ion soft additive electric-cyan GPU corona channel
+    drawCoronaBeam(pool, fromX, fromY, toX, toY, 20 * (0.65 + 0.35 * life), 0, 0x34c2ff, 0xeaf8ff, 0.72 * life);
+    drawRadialGlow(pool, fromX, fromY, 24 * life, 0x60d8ff, 0.9 * life);
+    drawRadialGlow(pool, fromX, fromY, 11 * life, 0xffffff, 0.95 * life);
 
-    // Outer electric cyan glow
-    g.moveTo(ptsX[0]!, ptsY[0]!);
-    for (let s = 1; s <= steps; s++) {
-        g.lineTo(ptsX[s]!, ptsY[s]!);
-    }
-    g.stroke({ width: 4.2 * (0.5 + 0.5 * life), color: 0x38bdf8, alpha: 0.42 * life });
+    // 2. Dual intertwined TripHammer high-frequency lightning arcs (lDens=10)
+    drawLightningPolyline(g, fromX, fromY, toX, toY, 10, 9.5, phase, 3.6 * life, 0x34c2ff, 0.52 * life);
+    drawLightningPolyline(g, fromX, fromY, toX, toY, 10, 9.5, phase, 1.6 * life, 0xf2fbff, 0.98 * life);
+    drawLightningPolyline(g, fromX, fromY, toX, toY, 8, 6.2, phase + 4.2, 1.1 * life, 0xa8e8ff, 0.78 * life);
 
-    // Bright crackling core
-    g.moveTo(ptsX[0]!, ptsY[0]!);
-    for (let s = 1; s <= steps; s++) {
-        g.lineTo(ptsX[s]!, ptsY[s]!);
-    }
-    g.stroke({ width: 1.5 * (0.65 + 0.35 * life), color: 0xeaf8ff, alpha: 0.96 * life });
-
-    // Muzzle & impact EMP rings
-    g.circle(fromX, fromY, 4.5 * life).fill({ color: 0xeaf8ff, alpha: 0.78 * life });
-    g.circle(toX, toY, 8 + (1 - life) * 14).stroke({ width: 1.4, color: 0x60d8ff, alpha: 0.72 * life });
-    g.circle(toX, toY, 4 * life).fill({ color: 0xeaf8ff, alpha: 0.9 * life });
+    // 3. REAL retail EV Nova EMP Torpedo starburst shockwave explosion (expl nova:135 -> nova:4010)
+    const empExplFrames = getOrLoadRetailSheet(EMP_EXPLOSION_SPRITE_ID, gameData);
+    const explProg = (progress - 0.04) / 0.92;
+    const drewExpl = drawRetailExplosion(pool, empExplFrames, toX, toY, explProg, 0.85, Math.min(1, life * 1.25), 'add');
+    drawRadialGlow(pool, toX, toY, 34 * (0.5 + 0.5 * life), 0x38bdf8, (drewExpl ? 0.55 : 0.85) * life);
+    drawPixelSparkBurst(g, toX, toY, 12, 26, progress, seed, 0xd4ffff, 0x60d0ff, 0.9 * life);
 }
 
 function drawFactionAttackBeam(
+    pool: FxSpritePool,
     g: PIXI.Graphics,
     beam: ActivePortBeam,
     life: number,
     nowMs: number,
+    gameData?: GameDataInterface,
 ): void {
     const { fromX, fromY, toX, toY, style, seed } = beam;
     const dx = toX - fromX;
     const dy = toY - fromY;
     const len = Math.max(1, Math.hypot(dx, dy));
+    const angle = Math.atan2(dy, dx);
     const ux = dx / len;
     const uy = dy / len;
     const nx = -uy;
     const ny = ux;
     const progress = 1 - life;
 
+    const projFrames = style.projectileSpriteId
+        ? getOrLoadRetailSheet(style.projectileSpriteId, gameData)
+        : undefined;
+    const explFrames = getOrLoadRetailSheet(style.explosionSpriteId, gameData);
+
     switch (style.style) {
         case 'fed_twin_laser': {
-            // Parallel twin Federation crimson-white heavy lasers from left & right turret barrels
-            for (const side of [-3.4, 3.4]) {
+            // Twin parallel EV Nova GPU-corona Federation heavy lasers + Heavy Blaster bolts (nova:204)
+            for (const side of [-4.4, 4.4]) {
                 const fx = fromX + nx * side;
                 const fy = fromY + ny * side;
-                const tx = toX + nx * (side * 0.55);
-                const ty = toY + ny * (side * 0.55);
-                g.moveTo(fx, fy).lineTo(tx, ty)
-                    .stroke({ width: 3.4 * (0.55 + 0.45 * life), color: style.beamOuterColor, alpha: 0.42 * life });
-                g.moveTo(fx, fy).lineTo(tx, ty)
-                    .stroke({ width: 1.3 * (0.65 + 0.35 * life), color: style.beamCoreColor, alpha: 0.96 * life });
-                g.circle(fx, fy, 3.2 * life).fill({ color: style.beamCoreColor, alpha: 0.82 * life });
-                g.circle(tx, ty, 4.2 * life).fill({ color: style.beamOuterColor, alpha: 0.55 * life });
+                const tx = toX + nx * (side * 0.45);
+                const ty = toY + ny * (side * 0.45);
+                drawCoronaBeam(
+                    pool,
+                    fx,
+                    fy,
+                    tx,
+                    ty,
+                    12 * (0.6 + 0.4 * life),
+                    2.2 * (0.65 + 0.35 * life),
+                    style.beamOuterColor,
+                    style.beamCoreColor,
+                    life,
+                );
+                drawRadialGlow(pool, fx, fy, 16 * life, 0xffaa44, 0.85 * life);
+                // Real retail Heavy Blaster bolt streaking cleanly down each barrel's beam channel
+                const boltT = Math.min(1, progress * 1.9);
+                if (boltT < 0.98) {
+                    const bx = fx + (tx - fx) * boltT;
+                    const by = fy + (ty - fy) * boltT;
+                    drawRetailDirectionalSprite(pool, projFrames, bx, by, angle, 0.65, Math.min(1, life * 1.3), 'add');
+                }
             }
-            g.circle(toX, toY, 3.4 * life).fill({ color: style.beamCoreColor, alpha: 0.92 * life });
+            // Real retail EV Nova fiery plasma detonation (expl nova:128 -> nova:4000) + #ffbf00 hit sparks
+            const explProg = (progress - 0.08) / 0.88;
+            drawRetailExplosion(pool, explFrames, toX, toY, explProg, 0.95, Math.min(1, life * 1.3), 'add');
+            drawRadialGlow(pool, toX, toY, 28 * life, 0xff5522, 0.72 * life);
+            drawPixelSparkBurst(g, toX, toY, 10, 22, progress, seed, 0xffdd66, 0xff6622, 0.9 * life);
             break;
         }
         case 'auroran_railgun': {
-            // Supersonic white-gold 200mm railgun streak + muzzle shock ring + drifting copper embers
-            g.moveTo(fromX, fromY).lineTo(toX, toY)
-                .stroke({ width: 5.0 * (0.45 + 0.55 * life), color: style.beamOuterColor, alpha: 0.38 * life });
-            g.moveTo(fromX, fromY).lineTo(toX, toY)
-                .stroke({ width: 1.9 * (0.6 + 0.4 * life), color: style.beamCoreColor, alpha: 0.98 * life });
-            // Muzzle shockwave ring
-            const muzzleR = 4 + progress * 12;
-            g.circle(fromX + ux * 4, fromY + uy * 4, muzzleR)
-                .stroke({ width: 1.4 * life, color: style.beamOuterColor, alpha: 0.72 * life });
-            // Glowing ember wake along the slug path
-            for (let e = 1; e <= 7; e++) {
-                const frac = e / 8;
-                const drift = Math.sin(seed + e * 2.1) * (4 + progress * 11);
+            // AUTHENTIC EV NOVA 200mm RAILGUN (nova:158): cobalt-sapphire plasma wake (#1242ff) +
+            // icy blue-white 75px slug sprite (nova:230) + supersonic shockwave flare (expl nova:138 -> nova:4016)
+            drawCoronaBeam(
+                pool,
+                fromX,
+                fromY,
+                toX,
+                toY,
+                19 * (0.5 + 0.5 * life),
+                2.8 * (0.6 + 0.4 * life),
+                0x1d7aff,
+                0xe8f8ff,
+                life,
+            );
+            // Blinding cobalt-white muzzle flash + supersonic shock bloom
+            drawRadialGlow(pool, fromX, fromY, 26 * life, 0x38a8ff, 0.92 * life);
+            drawRadialGlow(pool, fromX, fromY, 11 * life, 0xffffff, life);
+            // Real retail 200mm Railgun slug streak (nova:230, 64 directional frames)
+            const slugT = Math.min(0.95, 0.14 + progress * 1.65);
+            if (progress < 0.72) {
+                drawRetailDirectionalSprite(
+                    pool,
+                    projFrames,
+                    fromX + dx * slugT,
+                    fromY + dy * slugT,
+                    angle,
+                    0.95,
+                    Math.min(1, life * 1.35),
+                    'add',
+                );
+            }
+            // Authentic EV Nova railgun ionized blue pixel trail particles (trail color #1242ff)
+            for (let e = 1; e <= 11; e++) {
+                const frac = e / 12;
+                const drift = Math.sin(seed * 1.7 + e * 2.4) * (3 + progress * 11);
                 const ex = fromX + dx * frac + nx * drift;
                 const ey = fromY + dy * frac + ny * drift;
-                g.circle(ex, ey, (1.8 - frac * 0.6) * life)
-                    .fill({ color: e % 2 === 0 ? style.beamCoreColor : style.beamOuterColor, alpha: 0.85 * life });
+                const sz = e % 3 === 0 ? 2.5 : 1.7;
+                g.rect(ex - sz * 0.5, ey - sz * 0.5, sz, sz)
+                    .fill({ color: e % 2 === 0 ? 0x7dd3fc : 0x1d7aff, alpha: 0.88 * life });
             }
-            // Heavy kinetic impact flare
-            g.circle(toX, toY, 9 * life).fill({ color: style.beamOuterColor, alpha: 0.45 * life });
-            g.circle(toX, toY, 4.2 * life).fill({ color: style.beamCoreColor, alpha: 0.96 * life });
+            // Real retail EV Nova 200mm Railgun blue-white vertical shockwave flare (nova:4016)
+            const explProg = (progress - 0.1) / 0.85;
+            drawRetailExplosion(pool, explFrames, toX, toY, explProg, 1.35, Math.min(1, life * 1.35), 'add');
+            drawRadialGlow(pool, toX, toY, 34 * life, 0x38a8ff, 0.82 * life);
+            drawRadialGlow(pool, toX, toY, 14 * life, 0xffffff, 0.95 * life);
+            drawPixelSparkBurst(g, toX, toY, 12, 26, progress, seed, 0xd8f4ff, 0x2575ff, 0.92 * life);
             break;
         }
         case 'polaris_biorelay': {
-            // Dual sinuous oscillating BioRelay filaments (violet aura + bio-teal core)
-            const steps = 14;
-            const wavePhase = nowMs * 0.028 + seed;
-            const drawWave = (amp: number, phaseOffset: number, width: number, color: number, alpha: number) => {
-                g.moveTo(fromX, fromY);
-                for (let s = 1; s <= steps; s++) {
-                    const t = s / steps;
-                    const env = Math.sin(t * Math.PI);
-                    const off = Math.sin(t * Math.PI * 3.5 - wavePhase + phaseOffset) * amp * env;
-                    g.lineTo(fromX + dx * t + nx * off, fromY + dy * t + ny * off);
-                }
-                g.stroke({ width, color, alpha });
-            };
-            drawWave(7.5, 0, 3.6 * life, style.beamOuterColor, 0.48 * life);
-            drawWave(5.5, Math.PI, 2.8 * life, 0x38d9c8, 0.56 * life);
-            drawWave(4.5, 0, 1.3 * life, style.beamCoreColor, 0.95 * life);
-            // Bioluminescent energy nodes pulsing along the filament
-            for (let n = 1; n <= 3; n++) {
-                const nt = ((n * 0.28 + progress * 0.7) % 0.92) + 0.04;
-                const nxPos = fromX + dx * nt;
-                const nyPos = fromY + dy * nt;
-                g.circle(nxPos, nyPos, 2.8 * life).fill({ color: style.beamCoreColor, alpha: 0.82 * life });
+            // AUTHENTIC EV NOVA POLARIS POLARON CANNON (nova:141) + PULSE LASER (nova:146) + POLARON TORP (nova:222)
+            const phase = Math.floor(nowMs / 48) * 1.6 + seed;
+            // Broad lavender-magenta additive GPU Pulse Laser corona
+            drawCoronaBeam(
+                pool,
+                fromX,
+                fromY,
+                toX,
+                toY,
+                21 * (0.55 + 0.45 * life),
+                2.0 * life,
+                0xd946ef,
+                0xffdcff,
+                0.9 * life,
+            );
+            // Authentic Polaron Cannon crackling magenta-violet lightning arc (#ff73e2 + #aeacff)
+            drawLightningPolyline(g, fromX, fromY, toX, toY, 7, 7.5, phase, 3.0 * life, 0xaeacff, 0.65 * life);
+            drawLightningPolyline(g, fromX, fromY, toX, toY, 7, 7.5, phase, 1.3 * life, 0xffa8f5, 0.95 * life);
+            drawRadialGlow(pool, fromX, fromY, 22 * life, 0xd946ef, 0.85 * life);
+            // Real retail Polaron star-plasma projectile pulsing down the beam toward target
+            const orbT = Math.min(0.92, 0.12 + progress * 1.35);
+            if (progress < 0.78) {
+                const ox = fromX + dx * orbT;
+                const oy = fromY + dy * orbT;
+                drawRetailDirectionalSprite(pool, projFrames, ox, oy, angle, 0.72, Math.min(1, life * 1.3), 'add');
+                drawRadialGlow(pool, ox, oy, 18 * life, 0xff66ff, 0.65 * life);
             }
-            g.circle(toX, toY, 7.5 * life).fill({ color: style.beamOuterColor, alpha: 0.45 * life });
-            g.circle(toX, toY, 3.5 * life).fill({ color: style.beamCoreColor, alpha: 0.92 * life });
+            // Real retail EV Nova Polaron Torp crystalline magenta burst (expl nova:141 -> nova:4022)
+            const explProg = (progress - 0.1) / 0.86;
+            drawRetailExplosion(pool, explFrames, toX, toY, explProg, 0.72, Math.min(1, life * 1.3), 'add');
+            drawRadialGlow(pool, toX, toY, 30 * life, 0xd946ef, 0.72 * life);
+            drawPixelSparkBurst(g, toX, toY, 12, 24, progress, seed, 0xff99ff, 0x5ef5e2, 0.9 * life);
             break;
         }
         case 'pirate_flak_rocket': {
-            // Jagged amber autocannon flak tracer stream + 2 curved-arc Hellhound micro-rockets
+            // AUTHENTIC EV NOVA STORM CHAINGUN (nova:161) + HELLHOUND MISSILE SALVO (nova:242 + expl nova:142)
+            // 1. Rapid Storm Chaingun kinetic tracer burst from upper rotary flak barrel
+            drawRadialGlow(pool, fromX + nx * -4, fromY + ny * -4, 18 * life, 0xff9933, 0.85 * life);
             const dashes = 6;
             for (let d = 0; d < dashes; d++) {
-                const t0 = d / dashes;
-                const t1 = Math.min(1, t0 + 0.11);
-                const jitter = Math.sin(seed + d * 4.3) * 3.2;
-                const x0 = fromX + dx * t0 + nx * jitter;
-                const y0 = fromY + dy * t0 + ny * jitter;
-                const x1 = fromX + dx * t1 + nx * jitter;
-                const y1 = fromY + dy * t1 + ny * jitter;
+                const t0 = ((d / dashes) + progress * 0.45) % 0.95;
+                const t1 = Math.min(0.99, t0 + 0.085);
+                const jitter = Math.sin(seed + d * 4.3) * 3.0;
+                const x0 = fromX + nx * -3 + dx * t0 + nx * jitter;
+                const y0 = fromY + ny * -3 + dy * t0 + ny * jitter;
+                const x1 = fromX + nx * -3 + dx * t1 + nx * jitter;
+                const y1 = fromY + ny * -3 + dy * t1 + ny * jitter;
                 g.moveTo(x0, y0).lineTo(x1, y1)
-                    .stroke({ width: 2.2 * life, color: style.beamOuterColor, alpha: 0.72 * life });
+                    .stroke({ width: 2.2 * life, color: 0xff9a3c, alpha: 0.78 * life });
                 g.moveTo(x0, y0).lineTo(x1, y1)
-                    .stroke({ width: 1.0 * life, color: style.beamCoreColor, alpha: 0.95 * life });
+                    .stroke({ width: 1.0 * life, color: 0xfff5cc, alpha: 0.96 * life });
             }
-            // 2 curved-trajectory micro-rockets with smoky tails
-            const rocketT = Math.min(1, progress * 1.45);
+            // 2. Twin REAL retail EV Nova Hellhound Missiles (nova:242) curving aggressively with smoky trails
+            const rocketT = Math.min(1, 0.14 + progress * 1.25);
             for (const side of [-1, 1]) {
-                const bow = Math.sin(rocketT * Math.PI) * 16 * side;
+                const bow = Math.sin(rocketT * Math.PI) * 20 * side;
                 const rx = fromX + dx * rocketT + nx * bow;
                 const ry = fromY + dy * rocketT + ny * bow;
-                for (let k = 1; k <= 3; k++) {
-                    const tailT = Math.max(0, rocketT - k * 0.08);
-                    const tailBow = Math.sin(tailT * Math.PI) * 16 * side;
-                    g.circle(
-                        fromX + dx * tailT + nx * tailBow,
-                        fromY + dy * tailT + ny * tailBow,
-                        (2.4 - k * 0.45) * life,
-                    ).fill({ color: k === 1 ? style.beamOuterColor : 0x9ca3af, alpha: (0.65 - k * 0.15) * life });
+                // Tangent angle along the curved missile arc so the winged Hellhound nose points accurately!
+                const dBowDt = Math.cos(rocketT * Math.PI) * Math.PI * 20 * side;
+                const rAngle = Math.atan2(dy + ny * dBowDt, dx + nx * dBowDt);
+
+                // Authentic EV Nova Hellhound pixel-smoke exhaust plume (#b8a08a)
+                for (let k = 1; k <= 7; k++) {
+                    const tailT = Math.max(0, rocketT - k * 0.048);
+                    const tailBow = Math.sin(tailT * Math.PI) * 20 * side;
+                    const sx = fromX + dx * tailT + nx * tailBow + Math.sin(seed + k * 2.1 + side) * 1.8;
+                    const sy = fromY + dy * tailT + ny * tailBow + Math.cos(seed + k * 1.7 - side) * 1.8;
+                    const rSmoke = (2.6 - k * 0.22) * (0.65 + 0.35 * life);
+                    g.circle(sx, sy, Math.max(1, rSmoke))
+                        .fill({ color: k <= 2 ? 0xff9a3c : 0xb8a08a, alpha: (0.72 - k * 0.08) * life });
                 }
-                g.circle(rx, ry, 2.4 * life).fill({ color: style.beamCoreColor, alpha: 0.96 * life });
+                if (rocketT < 0.96) {
+                    drawRadialGlow(pool, rx - Math.cos(rAngle) * 7, ry - Math.sin(rAngle) * 7, 13 * life, 0xff6a1a, 0.85 * life);
+                    const drewMissile = drawRetailDirectionalSprite(
+                        pool,
+                        projFrames,
+                        rx,
+                        ry,
+                        rAngle,
+                        0.88,
+                        Math.min(1, life * 1.35),
+                        'normal',
+                    );
+                    if (!drewMissile) {
+                        g.circle(rx, ry, 2.5 * life).fill({ color: 0xfff0ad, alpha: 0.96 * life });
+                    }
+                }
             }
-            if (rocketT > 0.72) {
-                const boom = (rocketT - 0.72) / 0.28;
-                g.circle(toX, toY, 5 + boom * 9).fill({ color: style.beamOuterColor, alpha: 0.52 * life });
-                g.circle(toX, toY, 3.8 * life).fill({ color: style.beamCoreColor, alpha: 0.95 * life });
-            }
+            // Real retail EV Nova Hellhound fiery ember detonation (expl nova:142 -> nova:4024) + shrapnel sparks
+            const explProg = (progress - 0.14) / 0.84;
+            drawRetailExplosion(pool, explFrames, toX, toY, explProg, 0.72, Math.min(1, life * 1.3), 'add');
+            drawRadialGlow(pool, toX, toY, 26 * life, 0xfa4e19, 0.68 * life);
+            drawPixelSparkBurst(g, toX, toY, 11, 24, progress, seed, 0xffaa44, 0x9ca3af, 0.9 * life);
             break;
         }
         case 'rebel_grav_lance': {
-            // Emerald-jade gravimetric disruptor lance + 3 expanding compression rings traveling toward target
-            g.moveTo(fromX, fromY).lineTo(toX, toY)
-                .stroke({ width: 4.0 * (0.5 + 0.5 * life), color: style.beamOuterColor, alpha: 0.44 * life });
-            g.moveTo(fromX, fromY).lineTo(toX, toY)
-                .stroke({ width: 1.4 * (0.65 + 0.35 * life), color: style.beamCoreColor, alpha: 0.96 * life });
+            // AUTHENTIC EV NOVA THUNDERHEAD LANCE (nova:166, #00e962) + WRAITH GRAVITON BEAM (nova:165)
+            const phase = Math.floor(nowMs / 50) * 1.5 + seed;
+            drawCoronaBeam(
+                pool,
+                fromX,
+                fromY,
+                toX,
+                toY,
+                20 * (0.55 + 0.45 * life),
+                2.5 * (0.65 + 0.35 * life),
+                0x00e962,
+                0xebfff2,
+                life,
+            );
+            // Crackling Wraith Graviton lightning tendrils hugging the emerald lance
+            drawLightningPolyline(g, fromX, fromY, toX, toY, 6, 8.2, phase, 2.0 * life, 0x34f58c, 0.68 * life);
+            drawLightningPolyline(g, fromX, fromY, toX, toY, 6, 5.0, phase + 3.1, 1.0 * life, 0xe6fff0, 0.9 * life);
+            drawRadialGlow(pool, fromX, fromY, 20 * life, 0x00e962, 0.85 * life);
+            // Traveling gravimetric compression glow nodes
             for (let r = 0; r < 3; r++) {
-                const rt = Math.min(1, progress * 1.25 + r * 0.22);
-                if (rt >= 1) continue;
+                const rt = (progress * 1.15 + r * 0.3) % 0.96;
                 const rx = fromX + dx * rt;
                 const ry = fromY + dy * rt;
-                const ringR = 3.5 + rt * 7.5;
-                g.circle(rx, ry, ringR).stroke({ width: 1.3 * life, color: style.beamOuterColor, alpha: 0.75 * life });
+                drawRadialGlow(pool, rx, ry, 14 * life, 0x4cff96, 0.62 * life);
+                g.circle(rx, ry, 3.2 + rt * 5.2)
+                    .stroke({ width: 1.1 * life, color: 0x7affb2, alpha: 0.55 * life });
             }
-            g.circle(fromX, fromY, 3.8 * life).fill({ color: style.beamCoreColor, alpha: 0.8 * life });
-            g.circle(toX, toY, 8 * life).stroke({ width: 1.5, color: style.beamOuterColor, alpha: 0.65 * life });
-            g.circle(toX, toY, 3.6 * life).fill({ color: style.beamCoreColor, alpha: 0.94 * life });
+            // Real retail energy burst (expl nova:140 -> nova:4020, emerald tinted) + crisp emerald hit sparks
+            const explProg = (progress - 0.08) / 0.88;
+            drawRetailExplosion(pool, explFrames, toX, toY, explProg, 0.95, Math.min(1, life * 1.3), 'add', 0x4cff96);
+            drawRadialGlow(pool, toX, toY, 30 * life, 0x00e962, 0.72 * life);
+            drawPixelSparkBurst(g, toX, toY, 10, 22, progress, seed, 0xd9ffe6, 0x00e962, 0.9 * life);
             break;
         }
         case 'venus_plasma_arc': {
-            // Crackling superheated amber-gold plasma-arc cutter with slight thermal jitter
-            const steps = 6;
-            const ptsX = new Array<number>(steps + 1);
-            const ptsY = new Array<number>(steps + 1);
-            ptsX[0] = fromX;
-            ptsY[0] = fromY;
-            ptsX[steps] = toX;
-            ptsY[steps] = toY;
-            const phase = Math.floor(nowMs / 55) + seed;
-            for (let s = 1; s < steps; s++) {
-                const t = s / steps;
-                const off = Math.sin(phase * 2.7 + s * 3.1) * 5.2 * Math.sin(t * Math.PI);
-                ptsX[s] = fromX + dx * t + nx * off;
-                ptsY[s] = fromY + dy * t + ny * off;
+            // AUTHENTIC EV NOVA FUSION PULSE CANNON (nova:143, sprite nova:218 + expl nova:134 golden ring) + SOLAR LANCE (nova:164)
+            const phase = Math.floor(nowMs / 55) * 1.4 + seed;
+            drawCoronaBeam(
+                pool,
+                fromX,
+                fromY,
+                toX,
+                toY,
+                18 * (0.55 + 0.45 * life),
+                2.2 * life,
+                0xff8400,
+                0xffffd4,
+                0.9 * life,
+            );
+            drawLightningPolyline(g, fromX, fromY, toX, toY, 6, 5.2, phase, 2.2 * life, 0xffb020, 0.65 * life);
+            drawLightningPolyline(g, fromX, fromY, toX, toY, 6, 5.2, phase, 1.1 * life, 0xffffe0, 0.95 * life);
+            drawRadialGlow(pool, fromX, fromY, 22 * life, 0xff8400, 0.88 * life);
+            // Twin real retail Fusion Pulse plasma fireballs (nova:218) racing down the thermal arc
+            for (const offset of [0.0, 0.24]) {
+                const ft = Math.min(0.96, 0.1 + progress * 1.35 + offset);
+                if (ft < 0.95) {
+                    const fx = fromX + dx * ft;
+                    const fy = fromY + dy * ft;
+                    drawRetailDirectionalSprite(pool, projFrames, fx, fy, angle, 1.15, Math.min(1, life * 1.35), 'add');
+                    drawRadialGlow(pool, fx, fy, 18 * life, 0xff7400, 0.65 * life);
+                }
             }
-            g.moveTo(ptsX[0]!, ptsY[0]!);
-            for (let s = 1; s <= steps; s++) g.lineTo(ptsX[s]!, ptsY[s]!);
-            g.stroke({ width: 4.4 * life, color: style.beamOuterColor, alpha: 0.45 * life });
-            g.moveTo(ptsX[0]!, ptsY[0]!);
-            for (let s = 1; s <= steps; s++) g.lineTo(ptsX[s]!, ptsY[s]!);
-            g.stroke({ width: 1.5 * life, color: style.beamCoreColor, alpha: 0.96 * life });
-            // Molten plasma spatter droplets at impact
-            for (let sp = 0; sp < 4; sp++) {
-                const a = seed + sp * 1.57 + progress * 1.8;
-                const d = 4 + progress * 11;
-                g.circle(toX + Math.cos(a) * d, toY + Math.sin(a) * d, 1.6 * life)
-                    .fill({ color: style.beamOuterColor, alpha: 0.85 * life });
-            }
-            g.circle(toX, toY, 4.2 * life).fill({ color: style.beamCoreColor, alpha: 0.94 * life });
+            // Real retail EV Nova Fusion Pulse golden shockwave ring explosion (expl nova:134 -> nova:4008)
+            const explProg = (progress - 0.08) / 0.88;
+            drawRetailExplosion(pool, explFrames, toX, toY, explProg, 1.05, Math.min(1, life * 1.35), 'add');
+            drawRadialGlow(pool, toX, toY, 30 * life, 0xff8800, 0.72 * life);
+            drawPixelSparkBurst(g, toX, toY, 11, 24, progress, seed, 0xffee88, 0xff6b00, 0.9 * life);
             break;
         }
         case 'triton_cryo_beam': {
-            // Razor-sharp glacial cyan-white particle lance + shimmering diamond frost shards
-            g.moveTo(fromX, fromY).lineTo(toX, toY)
-                .stroke({ width: 3.6 * (0.55 + 0.45 * life), color: style.beamOuterColor, alpha: 0.44 * life });
-            g.moveTo(fromX, fromY).lineTo(toX, toY)
-                .stroke({ width: 1.25 * (0.65 + 0.35 * life), color: style.beamCoreColor, alpha: 0.98 * life });
-            for (let c = 1; c <= 6; c++) {
-                const frac = c / 7;
-                const off = Math.sin(seed + c * 2.9) * (5 + progress * 4);
-                const cx = fromX + dx * frac + nx * off;
-                const cy = fromY + dy * frac + ny * off;
-                const r = 2.6 * life;
-                g.poly([cx, cy - r, cx + r * 0.7, cy, cx, cy + r, cx - r * 0.7, cy])
-                    .fill({ color: c % 2 === 0 ? style.beamCoreColor : style.beamOuterColor, alpha: 0.85 * life });
+            // AUTHENTIC EV NOVA WINTER TEMPEST (nova:174, lDens=10 lAmp=2 #07fff7) + ION CANNON (nova:142) + ENORMOUS ION (nova:238)
+            const phase = Math.floor(nowMs / 44) * 1.8 + seed;
+            drawCoronaBeam(
+                pool,
+                fromX,
+                fromY,
+                toX,
+                toY,
+                19 * (0.55 + 0.45 * life),
+                2.2 * (0.65 + 0.35 * life),
+                0x07e8ff,
+                0xf5ffff,
+                life,
+            );
+            // Signature Winter Tempest tight high-frequency cryo-lightning crackle (lDens=10, lAmp=2.8)
+            drawLightningPolyline(g, fromX, fromY, toX, toY, 10, 3.0, phase, 1.4 * life, 0x9ef8ff, 0.92 * life);
+            drawRadialGlow(pool, fromX, fromY, 20 * life, 0x07fff7, 0.85 * life);
+            // Real retail Enormous Ion glowing icy comet bolt (nova:238) streaking along the lance
+            const ionT = Math.min(0.95, 0.14 + progress * 1.45);
+            if (progress < 0.78) {
+                const ix = fromX + dx * ionT;
+                const iy = fromY + dy * ionT;
+                drawRetailDirectionalSprite(pool, projFrames, ix, iy, angle, 0.85, Math.min(1, life * 1.3), 'add');
+                drawRadialGlow(pool, ix, iy, 18 * life, 0x38bdf8, 0.6 * life);
             }
-            // Frost star burst at impact
-            const rHit = 7.5 * life;
-            g.moveTo(toX - rHit, toY).lineTo(toX + rHit, toY)
-                .stroke({ width: 1.2, color: style.beamCoreColor, alpha: 0.88 * life });
-            g.moveTo(toX, toY - rHit).lineTo(toX, toY + rHit)
-                .stroke({ width: 1.2, color: style.beamCoreColor, alpha: 0.88 * life });
-            g.circle(toX, toY, 3.6 * life).fill({ color: style.beamOuterColor, alpha: 0.65 * life });
+            // Real retail EV Nova icy blue-white kinetic flare (expl nova:136 -> nova:4012) + frost pixel burst
+            const explProg = (progress - 0.1) / 0.86;
+            drawRetailExplosion(pool, explFrames, toX, toY, explProg, 1.2, Math.min(1, life * 1.35), 'add');
+            drawRadialGlow(pool, toX, toY, 30 * life, 0x07e8ff, 0.72 * life);
+            drawPixelSparkBurst(g, toX, toY, 12, 24, progress, seed, 0xf0ffff, 0x34c2ff, 0.92 * life);
             break;
         }
     }
 }
 
 function drawEmpHullStatic(
+    pool: FxSpritePool,
     g: PIXI.Graphics,
     x: number,
     y: number,
     nowMs: number,
     seed: number,
 ): void {
-    const tick = Math.floor(nowMs / 60);
-    for (let arc = 0; arc < 3; arc++) {
-        const a0 = seed + tick * 1.15 + arc * 2.09;
-        const a1 = a0 + 0.95;
+    const tick = Math.floor(nowMs / 55);
+    // Soft additive electric-cyan ionization halo + EV Nova ionized spark crackle around the jammed hull
+    drawRadialGlow(pool, x, y, 42, 0x34c2ff, 0.28 + 0.12 * Math.sin(nowMs * 0.025 + seed));
+    for (let arc = 0; arc < 4; arc++) {
+        const a0 = seed + tick * 1.25 + arc * 1.57;
+        const a1 = a0 + 0.85;
         const r = 15 + ((tick + arc) % 3) * 2.5;
         const x0 = x + Math.cos(a0) * r;
         const y0 = y + Math.sin(a0) * r;
-        const xm = x + Math.cos((a0 + a1) * 0.5) * (r + 5);
-        const ym = y + Math.sin((a0 + a1) * 0.5) * (r + 5);
+        const xm = x + Math.cos((a0 + a1) * 0.5) * (r + 5.5);
+        const ym = y + Math.sin((a0 + a1) * 0.5) * (r + 5.5);
         const x1 = x + Math.cos(a1) * r;
         const y1 = y + Math.sin(a1) * r;
         g.moveTo(x0, y0).lineTo(xm, ym).lineTo(x1, y1)
-            .stroke({ width: 1.3, color: 0x7dd3fc, alpha: 0.82 });
+            .stroke({ width: 1.35, color: arc % 2 === 0 ? 0x9ef0ff : 0xc084fc, alpha: 0.88 });
+    }
+    // Crisp 2px ionized pixel sparks matching particles_plugin.ts IONIZED/DISABLED tints
+    for (let sp = 0; sp < 6; sp++) {
+        const a = seed * 2.1 + tick * 0.9 + sp * 1.05;
+        const r = 14 + ((tick * 7 + sp * 5) % 13);
+        const sx = x + Math.cos(a) * r;
+        const sy = y + Math.sin(a) * r;
+        g.rect(sx - 1, sy - 1, 2, 2)
+            .fill({ color: sp % 3 === 0 ? 0xffffff : sp % 3 === 1 ? 0x60d0ff : 0xb060ff, alpha: 0.9 });
     }
 }
 
@@ -833,11 +1469,13 @@ const PortDefenseBeamDisplaySystem = new System({
         ProtectedShipsQuery,
         LocalPlayerQuery,
         ArenaDisplayPlanetsQuery,
+        Emit,
         Optional(RealmModeResource),
         Optional(PortDefenseDisplayResource),
         Optional(CommStatusBarResource),
+        Optional(GameDataResource),
     ] as const,
-    step(_singleton, space, time, ships, localPlayers, planets, realmMode, state, commBar) {
+    step(_singleton, space, time, ships, localPlayers, planets, emit, realmMode, state, commBar, gameData) {
         if (!state) return;
         const now = time.time;
         const playerRow = localPlayers[0];
@@ -955,8 +1593,9 @@ const PortDefenseBeamDisplaySystem = new System({
                         mov.position.y - nearestSentry.y,
                         mov.position.x - nearestSentry.x,
                     );
-                    const fromX = nearestSentry.x + Math.cos(aimAngle) * PORT_SENTRY_MUZZLE_OFFSET;
-                    const fromY = nearestSentry.y + Math.sin(aimAngle) * PORT_SENTRY_MUZZLE_OFFSET;
+                    const fromX = nearestSentry.x + Math.cos(aimAngle) * style.muzzleOffset;
+                    const fromY = nearestSentry.y + Math.sin(aimAngle) * style.muzzleOffset;
+                    const isEmp = Boolean(prot.portBeamEmp);
                     state.beams.push({
                         planetId: portId,
                         sentryIndex: nearestSentry.index,
@@ -966,11 +1605,21 @@ const PortDefenseBeamDisplaySystem = new System({
                         fromY,
                         toX: mov.position.x,
                         toY: mov.position.y,
-                        emp: Boolean(prot.portBeamEmp),
+                        emp: isEmp,
                         startedAt: now,
                         expiresAt: now + PORT_BEAM_LIFETIME_MS,
                         seed: seq * 1.618 + nearestSentry.index * 0.73,
                     });
+                    // Play authentic retail EV Nova faction weapon audio at the sentry's world position
+                    if (
+                        !localPos
+                        || ((fromX - localPos.x) ** 2 + (fromY - localPos.y) ** 2) <= PORT_SENTRY_SOUND_RANGE_SQ
+                    ) {
+                        SoundEvent.emit(emit, {
+                            id: isEmp ? EMP_WEAPON_SOUND_ID : style.soundId,
+                            position: { x: fromX, y: fromY },
+                        });
+                    }
                 }
                 state.lastSeqByUuid.set(uuid, seq);
             } else if (prevSeq === undefined) {
@@ -984,6 +1633,7 @@ const PortDefenseBeamDisplaySystem = new System({
         }
 
         // 3. Draw orbiting sentry platforms & perimeter sweeps/cones for nearby inhabited Arena ports
+        state.activeSpriteKeys.clear();
         if (inhabitedPorts.length > 0) {
             if (!state.perimeterGraphics) {
                 const pg = new PIXI.Graphics();
@@ -992,18 +1642,27 @@ const PortDefenseBeamDisplaySystem = new System({
                 space.addChild(pg);
                 state.perimeterGraphics = pg;
             }
+            if (!state.sentrySpriteContainer) {
+                const sc = new PIXI.Container();
+                sc.label = 'PortSentrySprites';
+                sc.zIndex = 7.4;
+                space.addChild(sc);
+                state.sentrySpriteContainer = sc;
+            }
             if (!state.sentryGraphics) {
                 const sg = new PIXI.Graphics();
                 sg.label = 'PortSentryTurrets';
-                sg.zIndex = 7.5;
+                sg.zIndex = 7.6;
                 space.addChild(sg);
                 state.sentryGraphics = sg;
             }
             const pg = state.perimeterGraphics;
+            const sc = state.sentrySpriteContainer;
             const sg = state.sentryGraphics;
             pg.clear();
             sg.clear();
             pg.visible = true;
+            sc.visible = true;
             sg.visible = true;
 
             const pulse = 0.5 + 0.5 * Math.sin(now * 0.01);
@@ -1068,6 +1727,9 @@ const PortDefenseBeamDisplaySystem = new System({
                     );
                 }
 
+                const sentryTex = getOrLoadSentryTexture(port.style);
+                const coneOriginOffset = Math.max(8, port.style.muzzleOffset - 3);
+
                 for (let s = 0; s < PORT_SENTRY_COUNT; s++) {
                     const pose = computePortSentryPose(port.x, port.y, port.id, s, now);
                     const hasTrackTarget = resolved.targetX !== undefined && resolved.targetY !== undefined;
@@ -1090,77 +1752,145 @@ const PortDefenseBeamDisplaySystem = new System({
                         resolved.alert === 'calm' ? 0.16 : (0.34 + 0.18 * pulse),
                     );
 
-                    // Directional light / lock cone
+                    const coneX = pose.x + Math.cos(aimAngle) * coneOriginOffset;
+                    const coneY = pose.y + Math.sin(aimAngle) * coneOriginOffset;
+
+                    // Soft layered directional searchlight cone + clean line-of-sight target designator
                     if (resolved.alert === 'hostile' && hasTrackTarget) {
-                        const distToTarget = Math.hypot(
-                            resolved.targetX! - pose.x,
-                            resolved.targetY! - pose.y,
+                        const distToTarget = Math.max(
+                            0,
+                            Math.hypot(resolved.targetX! - coneX, resolved.targetY! - coneY),
                         );
-                        const coneLen = resolved.targetInsidePerimeter
-                            ? Math.min(distToTarget, 260)
-                            : Math.min(distToTarget, 110);
-                        drawSentryCone(
-                            pg,
+                        const clearLos = sentryHasClearLineOfSight(
                             pose.x,
                             pose.y,
+                            resolved.targetX!,
+                            resolved.targetY!,
+                            port.x,
+                            port.y,
+                        );
+                        const coneLen = resolved.targetInsidePerimeter && clearLos
+                            ? Math.min(distToTarget, 150)
+                            : 86;
+                        drawSentryCone(
+                            pg,
+                            coneX,
+                            coneY,
                             aimAngle,
                             coneLen,
-                            resolved.targetInsidePerimeter ? 0.12 : 0.16,
+                            clearLos ? 0.14 : 0.17,
                             0xef4444,
-                            resolved.targetInsidePerimeter ? (0.16 + 0.08 * pulse) : 0.11,
-                            resolved.targetInsidePerimeter ? 0.42 : 0.24,
-                            resolved.targetInsidePerimeter,
+                            resolved.targetInsidePerimeter
+                                ? (clearLos ? (0.34 + 0.12 * pulse) : 0.22)
+                                : 0.20,
+                            resolved.targetInsidePerimeter && clearLos ? distToTarget : 0,
+                            0.36 + 0.14 * pulse,
                         );
                     } else if (resolved.alert === 'warning' && hasTrackTarget) {
-                        const distToTarget = Math.hypot(
-                            resolved.targetX! - pose.x,
-                            resolved.targetY! - pose.y,
+                        const distToTarget = Math.max(
+                            0,
+                            Math.hypot(resolved.targetX! - coneX, resolved.targetY! - coneY),
                         );
-                        const coneLen = Math.min(distToTarget, 240);
-                        drawSentryCone(
-                            pg,
+                        const clearLos = sentryHasClearLineOfSight(
                             pose.x,
                             pose.y,
+                            resolved.targetX!,
+                            resolved.targetY!,
+                            port.x,
+                            port.y,
+                        );
+                        const coneLen = clearLos ? Math.min(distToTarget, 140) : 82;
+                        drawSentryCone(
+                            pg,
+                            coneX,
+                            coneY,
                             aimAngle,
                             coneLen,
-                            0.14,
+                            0.15,
                             0xf5b82e,
-                            0.13 + 0.06 * pulse,
-                            0.32,
-                            true,
+                            clearLos ? (0.28 + 0.10 * pulse) : 0.18,
+                            clearLos ? distToTarget : 0,
+                            0.28 + 0.10 * pulse,
                         );
                     } else {
                         // Whisper-faint calm forward patrol sweep along orbital tangent
                         drawSentryCone(
                             pg,
-                            pose.x,
-                            pose.y,
+                            coneX,
+                            coneY,
                             pose.tangentAngle,
                             56,
-                            0.22,
+                            0.20,
                             port.style.calmColor,
-                            0.065,
-                            0.13,
-                            false,
+                            0.18,
                         );
                     }
 
-                    drawSentryChassis(
-                        sg,
-                        pose.x,
-                        pose.y,
-                        aimAngle,
-                        port.style,
-                        beaconColor,
-                        resolved.alert,
-                        pulse,
-                    );
+                    if (sentryTex) {
+                        const key = `${port.id}:${s}`;
+                        state.activeSpriteKeys.add(key);
+                        let sprite = state.sentrySprites.get(key);
+                        if (!sprite || sprite.destroyed) {
+                            sprite = new PIXI.Sprite(sentryTex);
+                            sprite.anchor.set(0.5, 0.5);
+                            sprite.width = PORT_SENTRY_DISPLAY_SIZE;
+                            sprite.height = PORT_SENTRY_DISPLAY_SIZE;
+                            sc.addChild(sprite);
+                            state.sentrySprites.set(key, sprite);
+                        } else if (sprite.texture !== sentryTex) {
+                            sprite.texture = sentryTex;
+                            sprite.width = PORT_SENTRY_DISPLAY_SIZE;
+                            sprite.height = PORT_SENTRY_DISPLAY_SIZE;
+                        }
+                        sprite.position.set(pose.x, pose.y);
+                        sprite.rotation = aimAngle;
+                        sprite.tint = resolved.alert === 'hostile'
+                            ? 0xffd0d0
+                            : resolved.alert === 'warning'
+                                ? 0xfff0c8
+                                : 0xffffff;
+                        sprite.visible = true;
+                        drawSentrySpriteAlertBeacon(
+                            sg,
+                            pose.x,
+                            pose.y,
+                            aimAngle,
+                            beaconColor,
+                            resolved.alert,
+                            pulse,
+                        );
+                    } else {
+                        drawSentryChassis(
+                            sg,
+                            pose.x,
+                            pose.y,
+                            aimAngle,
+                            port.style,
+                            beaconColor,
+                            resolved.alert,
+                            pulse,
+                        );
+                    }
+                }
+            }
+
+            // Hide any pooled sprites for culled or removed ports
+            for (const [key, sprite] of state.sentrySprites) {
+                if (!state.activeSpriteKeys.has(key)) {
+                    if (sprite.destroyed) {
+                        state.sentrySprites.delete(key);
+                    } else {
+                        sprite.visible = false;
+                    }
                 }
             }
         } else {
             if (state.perimeterGraphics?.visible) {
                 state.perimeterGraphics.clear();
                 state.perimeterGraphics.visible = false;
+            }
+            if (state.sentrySpriteContainer?.visible) {
+                state.sentrySpriteContainer.visible = false;
             }
             if (state.sentryGraphics?.visible) {
                 state.sentryGraphics.clear();
@@ -1178,19 +1908,31 @@ const PortDefenseBeamDisplaySystem = new System({
         }
 
         if (state.beams.length === 0 && jammedShips.length === 0) {
+            if (state.beamSpritePool) {
+                state.beamSpritePool.beginFrame();
+                state.beamSpritePool.container.visible = false;
+            }
             if (state.beamGraphics?.visible) {
                 state.beamGraphics.clear();
                 state.beamGraphics.visible = false;
             }
             return;
         }
+        if (!state.beamSpritePool) {
+            const pool = new FxSpritePool('PortDefenseBeamSprites', 11.2);
+            space.addChild(pool.container);
+            state.beamSpritePool = pool;
+        }
         if (!state.beamGraphics) {
             const bg = new PIXI.Graphics();
             bg.label = 'PortDefenseBeams';
-            bg.zIndex = 11;
+            bg.zIndex = 11.6;
             space.addChild(bg);
             state.beamGraphics = bg;
         }
+        const fxPool = state.beamSpritePool;
+        fxPool.beginFrame();
+        fxPool.container.visible = true;
         const bg = state.beamGraphics;
         bg.clear();
         bg.visible = true;
@@ -1213,16 +1955,16 @@ const PortDefenseBeamDisplaySystem = new System({
             }
             const life = 1 - Math.max(0, Math.min(1, (now - beam.startedAt) / PORT_BEAM_LIFETIME_MS));
             if (beam.emp) {
-                drawEmpLightningBeam(bg, beam.fromX, beam.fromY, beam.toX, beam.toY, life, beam.seed, now);
+                drawEmpLightningBeam(fxPool, bg, beam.fromX, beam.fromY, beam.toX, beam.toY, life, beam.seed, now, gameData);
             } else {
-                drawFactionAttackBeam(bg, beam, life, now);
+                drawFactionAttackBeam(fxPool, bg, beam, life, now, gameData);
             }
         }
         state.beams.length = write;
 
         for (let i = 0; i < jammedShips.length; i++) {
             const j = jammedShips[i]!;
-            drawEmpHullStatic(bg, j.x, j.y, now, j.seed);
+            drawEmpHullStatic(fxPool, bg, j.x, j.y, now, j.seed);
         }
     },
 });
@@ -1231,6 +1973,8 @@ export const ArenaProtectionDisplayPlugin: Plugin = {
     name: 'ArenaProtectionDisplayPlugin',
     build(world) {
         world.resources.set(PortDefenseDisplayResource, {
+            sentrySprites: new Map<string, PIXI.Sprite>(),
+            activeSpriteKeys: new Set<string>(),
             lastSeqByUuid: new Map<string, number>(),
             seenUuids: new Set<string>(),
             beams: [],
@@ -1243,8 +1987,16 @@ export const ArenaProtectionDisplayPlugin: Plugin = {
         if (state?.perimeterGraphics && !state.perimeterGraphics.destroyed) {
             state.perimeterGraphics.destroy();
         }
+        if (state?.sentrySpriteContainer && !state.sentrySpriteContainer.destroyed) {
+            state.sentrySpriteContainer.destroy({ children: true });
+        }
+        state?.sentrySprites.clear();
+        state?.activeSpriteKeys.clear();
         if (state?.sentryGraphics && !state.sentryGraphics.destroyed) {
             state.sentryGraphics.destroy();
+        }
+        if (state?.beamSpritePool) {
+            state.beamSpritePool.destroy();
         }
         if (state?.beamGraphics && !state.beamGraphics.destroyed) {
             state.beamGraphics.destroy();
