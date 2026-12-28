@@ -28,6 +28,11 @@ export const SHIP_INFO_LAYOUT = {
     summary: slot(16, 415, 580, 18),
     /** Active missions, kept clear of the metal button block. */
     missions: slot(16, 448, 244, 80),
-    /** Inside the metal block at the bottom right. */
-    doneButton: { x: 120, y: 218 },
+    /**
+     * Raised brushed-steel button deck in the bottom-right of PICT 8507
+     * (pixels x=267..613, y=502..536 -> centered x=-40..+306, y=+233.5..+267.5).
+     */
+    buttonDeck: slot(267, 502, 347, 35),
+    /** Vertically centered inside the 35px metal deck (25px button: y=238..263). */
+    doneButton: { x: 120, y: 238 },
 } as const;

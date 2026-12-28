@@ -109,6 +109,15 @@ describe('pilot status layout', () => {
         expect(inside(SHIP_INFO_LAYOUT.outfits, upper)).toBeTrue();
         expect(inside(SHIP_INFO_LAYOUT.summary, strip)).toBeTrue();
         expect(inside(SHIP_INFO_LAYOUT.missions, lower)).toBeTrue();
+
+        // Done button (width 50 + 26px caps = 76px, height 25px) sits strictly inside the lower-right metal deck.
+        const doneBounds = {
+            x: SHIP_INFO_LAYOUT.doneButton.x,
+            y: SHIP_INFO_LAYOUT.doneButton.y,
+            width: 50 + 26,
+            height: 25,
+        };
+        expect(inside(doneBounds, SHIP_INFO_LAYOUT.buttonDeck)).toBeTrue();
     });
 
     it('does not overlap the two upper columns', () => {

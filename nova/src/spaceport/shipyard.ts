@@ -155,6 +155,10 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
             await this.infoDialog.show(selection, {
                 playerState: this.playerState,
                 planetId: this.planetData?.id,
+                ships: this.itemGrid?.allItems,
+                onSelectShip: (ship) => {
+                    this.itemGrid?.selectId(ship.id);
+                },
             });
         } catch (error) {
             console.warn('Failed to display shipyard info dialog', error);

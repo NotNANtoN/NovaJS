@@ -256,7 +256,8 @@ export class ClassicDialog<TData> extends Menu<TData> {
         this.actionInFlight = true;
         try {
             if (btnConfig.action) {
-                const result = await btnConfig.action(this, this.input);
+                const maybeResult = btnConfig.action(this, this.input);
+                const result = maybeResult instanceof Promise ? await maybeResult : maybeResult;
                 if (result !== undefined) {
                     this.customOutput = result;
                 }

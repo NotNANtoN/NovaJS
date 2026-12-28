@@ -181,6 +181,10 @@ export class ItemGrid<I extends Item> {
         return this.items.map(item => item.id);
     }
 
+    get allItems(): readonly I[] {
+        return this.items;
+    }
+
     /** Select by id; returns false when the item is not listed. */
     selectId(id: string): boolean {
         if (this.container.destroyed) return false;
