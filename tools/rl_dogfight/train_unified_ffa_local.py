@@ -2728,18 +2728,24 @@ def run_phase1_ppo(
                             continue
                         opt_actor.zero_grad()
                         opt_critic.zero_grad()
+                        bo_d = b_obs[bs:be].to(device)
+                        bn_d = b_new[bs:be].to(device)
+                        bh_d = b_h0[bs:be].to(device)
+                        bi_d = b_int[bs:be].to(device)
+                        br_d = b_ret[bs:be].to(device)
+                        blg_d = b_old_lg[bs:be].to(device)
                         lg_a, ilg_a, hs_a, _, h3_a = model.forward_flight_seq(
-                            b_obs[bs:be], b_new[bs:be], b_h0[bs:be], b_int[bs:be], burn_in=K_burn, return_h3=True,
+                            bo_d, bn_d, bh_d, bi_d, burn_in=K_burn, return_h3=True,
                         )
                         v_aux_in = torch.cat([h3_a, hs_a], dim=-1).reshape(-1, model.res_h + model.gru_h)
                         v_aux_out = model.v_aux(v_aux_in)
                         if model.hl_codec is not None:
-                            aux_v_loss = model.hl_codec.loss(v_aux_out, b_ret[bs:be].reshape(-1))
+                            aux_v_loss = model.hl_codec.loss(v_aux_out, br_d.reshape(-1))
                         else:
-                            aux_v_loss = F.mse_loss(v_aux_out.squeeze(-1), b_ret[bs:be].reshape(-1))
+                            aux_v_loss = F.mse_loss(v_aux_out.squeeze(-1), br_d.reshape(-1))
                         # KL-anchor flight logits so 1-bit trunk value distillation never disturbs steering/firing!
-                        kl_turn_a = 0.5 * ((lg_a[..., 0] - b_old_lg[bs:be, ..., 0]) / max(1e-4, turn_std)).pow(2)
-                        l0b = (b_old_lg[bs:be, ..., 1:] * inv_bt).clamp(-14.0, 14.0)
+                        kl_turn_a = 0.5 * ((lg_a[..., 0] - blg_d[..., 0]) / max(1e-4, turn_std)).pow(2)
+                        l0b = (blg_d[..., 1:] * inv_bt).clamp(-14.0, 14.0)
                         l1b = (lg_a[..., 1:] * inv_bt).clamp(-14.0, 14.0)
                         p0b = torch.sigmoid(l0b)
                         kl_bern_a = (p0b * (F.softplus(-l1b) - F.softplus(-l0b)) + (1.0 - p0b) * (F.softplus(l1b) - F.softplus(l0b))).sum(dim=-1)
@@ -2761,7 +2767,11 @@ def run_phase1_ppo(
             for l in model.morris_layers():
                 fl_n, _ = l.commit_morris_step(step_rate=0.6 * cur_sr, **morris_kw)
                 flips += int(fl_n)
-            model.clamp_morris_scales(args.min_scale)
+            model.clamp_morris_scales(args.min_scale, args.max_scale, args.max_scale_med_ratio)
+            if model.attn_res and model.attn_res_q is not None and args.attn_res_q_max > 0.0:
+                with torch.no_grad():
+                    qn = model.attn_res_q.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+                    model.attn_res_q.mul_(torch.clamp(args.attn_res_q_max / qn, max=1.0))
 
         flip_pct = 100.0 * flips / max(1, tot_w)
         mean_snr = float(np.mean([l.last_snr for l in model.morris_layers()]))
