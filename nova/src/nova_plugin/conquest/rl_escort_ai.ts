@@ -341,26 +341,39 @@ export const RlEscortAiSystem = new System({
         }
 
         // In defend mode with no threats nearby, return cleanly to crisp FollowEscortOwner formation!
-        const hasActionableEnemy = enemies.some(e => !e.inSafeOrbit);
+        const actionableEnemies = enemies.filter(e => !e.inSafeOrbit);
+        const hasActionableEnemy = actionableEnemies.length > 0;
         if (effOrder.mode === 'defend' && !hasActionableEnemy) {
             entity.components.delete(EscortRlControlledComponent);
             return;
         }
-        // In move mode once cleanly parked inside 65u with no threats, let FollowEscortOwner hold station
+        // In move mode with no nearby combat threats (pure transit or parked at waypoint),
+        // let FollowEscortOwner fly a crisp direct course and brake cleanly on arrival.
         if (effOrder.mode === 'move' && effOrder.waypoint) {
-            const wpDist = Math.hypot(
-                wrappedDelta(movement.position.x, effOrder.waypoint[0]),
-                wrappedDelta(movement.position.y, effOrder.waypoint[1]),
+            const hasNearbyThreat = actionableEnemies.some(e =>
+                Math.hypot(wrappedDelta(movement.position.x, e.x), wrappedDelta(movement.position.y, e.y)) <= 900,
             );
-            if (wpDist < 65 && !hasActionableEnemy) {
+            if (!hasNearbyThreat) {
                 entity.components.delete(EscortRlControlledComponent);
                 return;
             }
         }
-        // In attack mode with no enemies in range, fly formation until targets appear
-        if (effOrder.mode === 'attack' && !hasActionableEnemy) {
-            entity.components.delete(EscortRlControlledComponent);
-            return;
+        // In attack mode, hand off long-range pursuit (> 1,400u) to FollowAI so escorts
+        // burn straight to intercept, then hand back to RL dogfighting inside 1,400u.
+        if (effOrder.mode === 'attack') {
+            if (!hasActionableEnemy) {
+                entity.components.delete(EscortRlControlledComponent);
+                return;
+            }
+            const nearestActionableDist = Math.min(
+                ...actionableEnemies.map(e =>
+                    Math.hypot(wrappedDelta(movement.position.x, e.x), wrappedDelta(movement.position.y, e.y)),
+                ),
+            );
+            if (nearestActionableDist > 1_400) {
+                entity.components.delete(EscortRlControlledComponent);
+                return;
+            }
         }
 
         let st = stateMap.get(escortUuid);

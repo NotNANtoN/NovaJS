@@ -274,7 +274,7 @@ export class FleetDialog extends Menu<Entity> {
             'FLEET SURVIVAL & REPAIR',
             '• Docked ships repair at 25%/s (no instant heals).',
             '• On flagship loss, escorts retreat to nearest hub.',
-            '• Swap flagships with any ship docked here.',
+            '• Take Helm swaps you into any ship docked here.',
         ].join('\n'));
 
         // Unified weathered brushed-pewter steel backing plate for the 2×3 button deck,
@@ -294,7 +294,7 @@ export class FleetDialog extends Menu<Entity> {
         this.container.addChild(deckPlate);
 
         // Lower-right brushed-steel 2×3 EV Nova button deck (Button total width = middleWidth + 26)
-        this.flagshipBtn = new Button(gameData, 'Flagship', 76, { x: -28, y: 189 });
+        this.flagshipBtn = new Button(gameData, 'Take Helm', 76, { x: -28, y: 189 });
         this.outfitBtn = new Button(gameData, 'Outfit', 74, { x: 80, y: 189 });
         this.refillBtn = new Button(gameData, 'Refill', 76, { x: 186, y: 189 });
         this.buyShipBtn = new Button(gameData, 'Buy Ship', 76, { x: -28, y: 221 });
@@ -354,6 +354,33 @@ export class FleetDialog extends Menu<Entity> {
         }
     }
 
+    private anyShipRepairingHere(): boolean {
+        if (!this.planetData || !isInhabitedStellar(this.planetData)) return false;
+        const flagShield = this.input?.components.get(ShieldComponent);
+        const flagArmor = this.input?.components.get(ArmorComponent);
+        if (
+            (flagShield && flagShield.max > 0 && flagShield.current < flagShield.max - 1e-6)
+            || (flagArmor && flagArmor.max > 0 && flagArmor.current < flagArmor.max - 1e-6)
+        ) {
+            return true;
+        }
+        const nowMs = Date.now();
+        for (const es of this.getEscorts()) {
+            const metrics = computeEscortDisplayMetrics(
+                es,
+                this.shipCache.get(es.shipId),
+                this.outfitCache,
+                this.planetData.id,
+                this.planetData.name,
+                this.planetNameCache,
+                true,
+                nowMs,
+            );
+            if (metrics.repairing) return true;
+        }
+        return false;
+    }
+
     private startRepairTicker(): void {
         this.stopRepairTicker();
         if (typeof setInterval === 'undefined') return;
@@ -362,7 +389,7 @@ export class FleetDialog extends Menu<Entity> {
                 this.stopRepairTicker();
                 return;
             }
-            if (this.viewMode === 'roster' && !this.busy) {
+            if (this.viewMode === 'roster' && !this.busy && this.anyShipRepairingHere()) {
                 this.renderView(false);
             }
         }, 250);
@@ -486,6 +513,11 @@ export class FleetDialog extends Menu<Entity> {
         }
         available.sort((a, b) => a.cost - b.cost || b.displayWeight - a.displayWeight);
         this.buyableShips = available;
+        for (const s of available) {
+            if (s.pict) {
+                void this.gameData.textureFromPictAsync(s.pict, 80).catch(() => {});
+            }
+        }
         this.selectedBuyIndex = Math.min(this.selectedBuyIndex, Math.max(0, available.length - 1));
         this.buyScrollOffset = 0;
     }
@@ -530,6 +562,11 @@ export class FleetDialog extends Menu<Entity> {
             return b.displayWeight - a.displayWeight || a.price - b.price;
         });
         this.buyableOutfits = available;
+        for (const o of available) {
+            if (o.pict) {
+                void this.gameData.textureFromPictAsync(o.pict, 80).catch(() => {});
+            }
+        }
         this.selectedOutfitIndex = Math.min(this.selectedOutfitIndex, Math.max(0, available.length - 1));
         this.outfitScrollOffset = Math.min(this.outfitScrollOffset, Math.max(0, available.length - LIST_PAGE_SIZE));
     }
@@ -653,7 +690,7 @@ export class FleetDialog extends Menu<Entity> {
                 || (planetId && sameResourceId(selEscort.dockedAtPlanetId, planetId))));
             const canRefill = Boolean(atPort && this.escortNeedsAmmoRefill(selEscort));
 
-            this.flagshipBtn.setText('Flagship');
+            this.flagshipBtn.setText('Take Helm');
             this.outfitBtn.setText('Outfit');
             this.refillBtn.setText('Refill');
             this.buyShipBtn.setText('Buy Ship');
@@ -1379,8 +1416,8 @@ export class FleetDialog extends Menu<Entity> {
         addMaskedText(this.rightPane, 10, 321, 296, 14, {
             ...CLASSIC_MAC_FONT, fontSize: 8.8, fill: COLOR_DIM,
         }, selEscort
-            ? 'Click Outfit, Refill, or Flagship to manage this vessel.'
-            : 'Use Shipyard / Outfitter to upgrade Flagship, or select an escort.');
+            ? 'Take Helm swaps you into this ship; Outfit & Refill customize it.'
+            : 'Use Shipyard / Outfitter for Flagship, or select an escort.');
     }
 
     private renderBuyShipView(seq: number): void {
