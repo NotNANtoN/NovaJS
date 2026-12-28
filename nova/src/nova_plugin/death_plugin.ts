@@ -58,6 +58,7 @@ import {
     ESCAPE_POD_RETAIL_MESSAGE,
     findEscapePodOutfit,
     recoverPilotAfterEscapePod,
+    resolveArenaEscapePodTierDropShipId,
 } from './escape_pod';
 import {
     computeFleetCargoCapacitySync,
@@ -282,14 +283,14 @@ export const PLAYER_DEATH_MESSAGE_HOLD_MS = 2_700;
 export const PLAYER_DEATH_VISUAL_FALLBACK_GRACE_MS = 4_500;
 
 export const ARENA_ESCAPE_POD_INSURED_MESSAGE =
-    'Emergency stasis beacon locked. Sol Port Authority salvage tugs recovered '
-    + 'your insured vessel to your last docked port. (1 Escape Pod salvage contract expended.)';
+    'Emergency stasis beacon locked. Sol Port Authority salvage tugs issued '
+    + 'a one-tier-lower replacement vessel at your last docked port. (1 Escape Pod salvage contract expended.)';
 export const ARENA_ESCAPE_POD_UNINSURED_MESSAGE =
     'Emergency ejection beacon recovered by Sol Port Authority patrol craft. '
     + 'Your uninsured hull was lost; a charter Shuttle awaits at your last docked port.';
 export const CONQUEST_ESCAPE_POD_INSURED_MESSAGE =
-    'Emergency stasis beacon locked. Port Authority salvage tugs recovered '
-    + 'your insured vessel to your last docked port. (1 Escape Pod salvage contract expended.)';
+    'Emergency stasis beacon locked. Port Authority salvage tugs issued '
+    + 'a one-tier-lower replacement vessel at your last docked port. (1 Escape Pod salvage contract expended.)';
 export const CONQUEST_ESCAPE_POD_UNINSURED_MESSAGE =
     'Emergency ejection beacon recovered by Port Authority patrol craft. '
     + 'Your uninsured hull was lost; a charter Shuttle awaits at your last docked port.';
@@ -984,16 +985,25 @@ function resolvePlayerDeath(
                 ? escapePodOutfitId ? 'escaped' as const : 'killed' as const
                 : undefined;
         if (escapePodOutfitId || conquest) {
-            // Start fetching the replacement hull and its stock outfits during the
-            // explosion so the synchronous respawn step never stalls on an uncached outfit.
-            void gameData?.data.Ship.get(BASIC_ESCAPE_POD_SHIP_ID)
-                .then(basicShip => Promise.all(
-                    Object.keys(basicShip?.outfits ?? {}).map(outfitId =>
-                        gameData.data.Outfit.get(outfitId).catch(() => undefined),
-                    ),
-                ))
-                .catch(error => console.warn(
-                    'Could not load the escape-pod recovery hull', error));
+            // Start fetching the replacement hull (1-tier downgrade when insured in Arena,
+            // basic Shuttle otherwise) and its stock outfits during the explosion so the
+            // synchronous respawn step never stalls on an uncached outfit.
+            const recoveryHullIds = new Set<string>([BASIC_ESCAPE_POD_SHIP_ID]);
+            if (conquest && escapePodOutfitId) {
+                recoveryHullIds.add(
+                    resolveArenaEscapePodTierDropShipId(ship?.id ?? playerState?.shipId),
+                );
+            }
+            for (const hullId of recoveryHullIds) {
+                void gameData?.data.Ship.get(hullId)
+                    .then(recoveryHull => Promise.all(
+                        Object.keys(recoveryHull?.outfits ?? {}).map(outfitId =>
+                            gameData.data.Outfit.get(outfitId).catch(() => undefined),
+                        ),
+                    ))
+                    .catch(error => console.warn(
+                        'Could not load the escape-pod recovery hull', error));
+            }
         }
         const escapeMessage = outcome === 'escaped'
             ? (conquest
@@ -1108,155 +1118,137 @@ function resolvePlayerRespawn(
             const conquest = isArenaMode(playerState);
             const currentOutfits = entity.components.get(OutfitsStateComponent);
             const authority = entity.components.get(CombatAuthorityComponent);
-            if (conquest && death.escapePodOutfitId && (currentOutfits || (authority && !authority.retired))) {
-                // In Galactic Conquest, an installed Escape Pod acts as Hull
-                // Insurance: consume 1 Escape Pod and keep the current ship
-                // and outfits intact!
-                if (authority && !authority.retired) {
-                    const prevAuth = authority.installedOutfits.get(death.escapePodOutfitId) ?? 0;
-                    if (prevAuth > 1) {
-                        authority.installedOutfits.set(death.escapePodOutfitId, prevAuth - 1);
-                    } else {
-                        authority.installedOutfits.delete(death.escapePodOutfitId);
-                    }
-                    authority.state.installedOutfits = authority.installedOutfitsRecord();
-                    authority.commit();
-                    if (currentOutfits) {
-                        const nextOutfits = new Map(currentOutfits);
-                        const nextCount = authority.installedOutfits.get(death.escapePodOutfitId) ?? 0;
-                        if (nextCount > 0) {
-                            nextOutfits.set(death.escapePodOutfitId, { count: nextCount });
-                        } else {
-                            nextOutfits.delete(death.escapePodOutfitId);
-                        }
-                        entity.components.set(OutfitsStateComponent, nextOutfits);
-                    }
-                    authority.project(entity);
-                } else if (currentOutfits) {
-                    const nextOutfits = new Map(currentOutfits);
-                    const podEntry = nextOutfits.get(death.escapePodOutfitId);
-                    if (podEntry && podEntry.count > 1) {
-                        nextOutfits.set(death.escapePodOutfitId, { count: podEntry.count - 1 });
-                    } else {
-                        nextOutfits.delete(death.escapePodOutfitId);
-                    }
-                    entity.components.set(OutfitsStateComponent, nextOutfits);
+            const gameData = world.resources.get(GameDataResource);
+            // In Arena modes, an installed Escape Pod consumes 1 pod and drops
+            // the pilot 1 hull tier down their faction line (stock outfits,
+            // credits & permanent Vell-os licenses preserved) instead of wiping
+            // all the way back to a Tier 0 Shuttle.
+            const insuredTierDrop = Boolean(
+                conquest
+                && death.escapePodOutfitId
+                && (currentOutfits || (authority && !authority.retired)),
+            );
+            const targetHullId = insuredTierDrop
+                ? resolveArenaEscapePodTierDropShipId(shipType?.id ?? playerState?.shipId)
+                : BASIC_ESCAPE_POD_SHIP_ID;
+            let recoveryHull = gameData?.data.Ship.getCached(targetHullId);
+            if (!recoveryHull && targetHullId !== BASIC_ESCAPE_POD_SHIP_ID) {
+                if (time.time >= death.respawnAt + 1_500) {
+                    recoveryHull = gameData?.data.Ship.getCached(BASIC_ESCAPE_POD_SHIP_ID);
+                } else {
+                    void gameData?.data.Ship.get(targetHullId).catch(() => {});
                 }
-            } else {
-                const gameData = world.resources.get(GameDataResource);
-                const basicHull = gameData?.data.Ship.getCached(
-                    BASIC_ESCAPE_POD_SHIP_ID);
-                if (!gameData || !basicHull || !playerState || !shipType) {
-                    if (gameData && !basicHull) {
-                        void gameData.data.Ship.get(BASIC_ESCAPE_POD_SHIP_ID).catch(() => {});
-                    }
-                    movement.position = new Position(...death.wreckPosition);
-                    movement.velocity = new Vector(0, 0);
-                    return;
-                }
-                const missingOutfitIds: string[] = [];
-                const defaultOutfits = Object.entries(basicHull.outfits)
-                    .map(([id, count]) => {
-                        const outfit = gameData.data.Outfit.getCached(id);
-                        if (!outfit) {
-                            missingOutfitIds.push(id);
-                            return undefined;
-                        }
-                        return [outfit, count] as const;
-                    });
-                if (missingOutfitIds.length > 0) {
-                    for (const missingId of missingOutfitIds) {
-                        void gameData.data.Outfit.get(missingId).catch(() => {});
-                    }
-                    movement.position = new Position(...death.wreckPosition);
-                    movement.velocity = new Vector(0, 0);
-                    return;
-                }
-
-                const carriedLicenses: Array<[string, { count: number }]> = conquest
-                    ? (authority
-                        ? (authority.retired
-                            ? []
-                            : [...authority.installedOutfits.entries()]
-                                .filter(([id, count]) => id.startsWith('conquest:vellos_') && count > 0)
-                                .map(([id, count]) => [id, { count }] as [string, { count: number }]))
-                        : (currentOutfits
-                            ? [...currentOutfits.entries()]
-                                .filter(([id, val]) => id.startsWith('conquest:vellos_') && val.count > 0)
-                            : []))
-                    : [];
-                const recovery = recoverPilotAfterEscapePod(
-                    playerState, basicHull);
-                const fleetCap = computeFleetCargoCapacitySync(
-                    basicHull,
-                    Object.entries(basicHull.outfits),
-                    playerState.escorts,
-                    id => gameData.data.Outfit.getCached?.(id),
-                    id => {
-                        const cached = gameData.data.Ship.getCached?.(id);
-                        if (!cached) {
-                            void gameData.data.Ship.get(id).catch(() => {});
-                        }
-                        return cached;
-                    },
-                );
-                recovery.playerState.cargoCapacity = fleetCap.total;
-                for (const [id, val] of carriedLicenses) {
-                    recovery.outfits.set(id, { count: val.count });
-                }
-                playerState.shipId = recovery.playerState.shipId;
-                playerState.cargoCapacity =
-                    recovery.playerState.cargoCapacity;
-                playerState.holds = recovery.playerState.holds;
-                playerState.fuel = recovery.playerState.fuel;
-                playerState.activeMissions =
-                    recovery.playerState.activeMissions;
-                if (authority && !authority.retired) {
-                    authority.replaceHull(basicHull, recovery.playerState);
-                }
-                const owner = entity.components.get(MultiplayerData)?.owner;
-                if (owner && owner !== 'server') {
-                    noteServerHolds(
-                        owner,
-                        playerState.holds,
-                        world.resources.get(ServerReconciliationResource),
-                        authority,
-                    );
-                }
-
-                const physics = applyOutfitPhysics(
-                    basicHull.physics,
-                    defaultOutfits as Array<NonNullable<
-                        (typeof defaultOutfits)[number]
-                    >>,
-                );
-                markShipOutfitsHull(entity, recovery.playerState.shipId);
-                entity.components.set(ShipComponent, {
-                    id: recovery.playerState.shipId,
-                });
-                entity.components.set(ShipDataComponent, basicHull);
-                entity.components.set(
-                    OutfitsStateComponent, recovery.outfits);
-                entity.components.set(ShipPhysicsComponent, physics);
-                entity.components.set(ShieldComponent, new Stat({
-                    current: physics.shield,
-                    max: physics.shield,
-                    min: 0,
-                    recharge: physics.shieldRecharge,
-                }));
-                entity.components.set(ArmorComponent, new Stat({
-                    current: physics.armor,
-                    max: physics.armor,
-                    min: 0,
-                    recharge: physics.armorRecharge,
-                }));
-                entity.components.set(IonizationComponent, new Stat({
-                    current: 0,
-                    max: physics.ionization,
-                    min: 0,
-                    recharge: -physics.deionize,
-                }));
             }
+            if (!gameData || !recoveryHull || !playerState || !shipType) {
+                if (gameData && !recoveryHull) {
+                    void gameData.data.Ship.get(targetHullId).catch(() => {});
+                }
+                movement.position = new Position(...death.wreckPosition);
+                movement.velocity = new Vector(0, 0);
+                return;
+            }
+            const missingOutfitIds: string[] = [];
+            const defaultOutfits = Object.entries(recoveryHull.outfits)
+                .map(([id, count]) => {
+                    const outfit = gameData.data.Outfit.getCached(id);
+                    if (!outfit) {
+                        missingOutfitIds.push(id);
+                        return undefined;
+                    }
+                    return [outfit, count] as const;
+                });
+            if (missingOutfitIds.length > 0) {
+                for (const missingId of missingOutfitIds) {
+                    void gameData.data.Outfit.get(missingId).catch(() => {});
+                }
+                movement.position = new Position(...death.wreckPosition);
+                movement.velocity = new Vector(0, 0);
+                return;
+            }
+
+            const carriedLicenses: Array<[string, { count: number }]> = conquest
+                ? (authority
+                    ? (authority.retired
+                        ? []
+                        : [...authority.installedOutfits.entries()]
+                            .filter(([id, count]) => id.startsWith('conquest:vellos_') && count > 0)
+                            .map(([id, count]) => [id, { count }] as [string, { count: number }]))
+                    : (currentOutfits
+                        ? [...currentOutfits.entries()]
+                            .filter(([id, val]) => id.startsWith('conquest:vellos_') && val.count > 0)
+                        : []))
+                : [];
+            const recovery = recoverPilotAfterEscapePod(
+                playerState, recoveryHull);
+            const fleetCap = computeFleetCargoCapacitySync(
+                recoveryHull,
+                Object.entries(recoveryHull.outfits),
+                playerState.escorts,
+                id => gameData.data.Outfit.getCached?.(id),
+                id => {
+                    const cached = gameData.data.Ship.getCached?.(id);
+                    if (!cached) {
+                        void gameData.data.Ship.get(id).catch(() => {});
+                    }
+                    return cached;
+                },
+            );
+            recovery.playerState.cargoCapacity = fleetCap.total;
+            for (const [id, val] of carriedLicenses) {
+                recovery.outfits.set(id, { count: val.count });
+            }
+            playerState.shipId = recovery.playerState.shipId;
+            playerState.cargoCapacity =
+                recovery.playerState.cargoCapacity;
+            playerState.holds = recovery.playerState.holds;
+            playerState.fuel = recovery.playerState.fuel;
+            playerState.activeMissions =
+                recovery.playerState.activeMissions;
+            if (authority && !authority.retired) {
+                authority.replaceHull(recoveryHull, recovery.playerState);
+            }
+            const owner = entity.components.get(MultiplayerData)?.owner;
+            if (owner && owner !== 'server') {
+                noteServerHolds(
+                    owner,
+                    playerState.holds,
+                    world.resources.get(ServerReconciliationResource),
+                    authority,
+                );
+            }
+
+            const physics = applyOutfitPhysics(
+                recoveryHull.physics,
+                defaultOutfits as Array<NonNullable<
+                    (typeof defaultOutfits)[number]
+                >>,
+            );
+            markShipOutfitsHull(entity, recovery.playerState.shipId);
+            entity.components.set(ShipComponent, {
+                id: recovery.playerState.shipId,
+            });
+            entity.components.set(ShipDataComponent, recoveryHull);
+            entity.components.set(
+                OutfitsStateComponent, recovery.outfits);
+            entity.components.set(ShipPhysicsComponent, physics);
+            entity.components.set(ShieldComponent, new Stat({
+                current: physics.shield,
+                max: physics.shield,
+                min: 0,
+                recharge: physics.shieldRecharge,
+            }));
+            entity.components.set(ArmorComponent, new Stat({
+                current: physics.armor,
+                max: physics.armor,
+                min: 0,
+                recharge: physics.armorRecharge,
+            }));
+            entity.components.set(IonizationComponent, new Stat({
+                current: 0,
+                max: physics.ionization,
+                min: 0,
+                recharge: -physics.deionize,
+            }));
         }
         let position: [number, number] =
             playerState?.lastLandedPosition ?? [0, 0];

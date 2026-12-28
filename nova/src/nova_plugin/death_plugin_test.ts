@@ -1100,9 +1100,25 @@ describe('player death', () => {
                 freeCargo: 10,
             },
         };
+        const destroyerHull = {
+            ...getDefaultShipData(),
+            id: 'nova:141',
+            name: 'Fed Destroyer',
+            fuelCapacity: 400,
+            cargoCapacity: 20,
+            outfits: { 'nova:128': 2 },
+            physics: {
+                ...getDefaultShipData().physics,
+                shield: 150,
+                armor: 150,
+                freeMass: 30,
+                freeCargo: 20,
+            },
+        };
         const carrierHull = {
             ...getDefaultShipData(),
-            id: 'nova:200',
+            id: 'nova:143',
+            name: 'Fed Carrier',
             fuelCapacity: 500,
             cargoCapacity: 25,
             outfits: { 'nova:128': 1 },
@@ -1126,7 +1142,8 @@ describe('player death', () => {
         };
         const gameData = new MockGameData();
         gameData.data.Ship.map.set('nova:128', basicHull);
-        gameData.data.Ship.map.set('nova:200', carrierHull);
+        gameData.data.Ship.map.set('nova:141', destroyerHull);
+        gameData.data.Ship.map.set('nova:143', carrierHull);
         gameData.data.Outfit.map.set('nova:128', {
             ...getDefaultOutfitData(),
             id: 'nova:128',
@@ -1177,7 +1194,7 @@ describe('player death', () => {
         const spoofState = {
             ...createInitialPlayerState(),
             gameMode: 'ffa_mega' as const,
-            shipId: 'nova:200',
+            shipId: 'nova:143',
             currentSystem: 'nova:130',
             lastLandedSystem: 'nova:130',
             lastLandedPlanet: 'nova:128',
@@ -1194,7 +1211,7 @@ describe('player death', () => {
             .addComponent(PlayerShipSelector, undefined)
             .addComponent(PlayerStateComponent, spoofState)
             .addComponent(CombatAuthorityComponent, spoofAuthority)
-            .addComponent(ShipComponent, { id: 'nova:200' })
+            .addComponent(ShipComponent, { id: 'nova:143' })
             .addComponent(ShipDataComponent, carrierHull)
             .addComponent(OutfitsStateComponent, new Map([
                 ['nova:188', { count: 1 }],
@@ -1225,12 +1242,12 @@ describe('player death', () => {
         expect(spoofPlayer.components.get(ShipComponent)?.id).toBe('nova:128');
         expect(spoofAuthority.balance.shipId).toBe('nova:128');
 
-        // 2) Legitimately bought Escape Pod triggers Hull Insurance, keeps carrier hull,
-        // decrements authority.installedOutfits, bumps bayResetEpoch, and allows re-buying max:1 pod.
+        // 2) Legitimately bought Escape Pod triggers 1-tier hull drop (Fed Carrier -> Fed Destroyer),
+        // installs stock Destroyer outfits, removes nova:188, bumps bayResetEpoch, and allows re-buying max:1 pod.
         const legitState = {
             ...createInitialPlayerState(),
             gameMode: 'ffa_mega' as const,
-            shipId: 'nova:200',
+            shipId: 'nova:143',
             currentSystem: 'nova:130',
             lastLandedSystem: 'nova:130',
             lastLandedPlanet: 'nova:128',
@@ -1272,7 +1289,7 @@ describe('player death', () => {
             .addComponent(PlayerShipSelector, undefined)
             .addComponent(PlayerStateComponent, legitState)
             .addComponent(CombatAuthorityComponent, legitAuthority)
-            .addComponent(ShipComponent, { id: 'nova:200' })
+            .addComponent(ShipComponent, { id: 'nova:143' })
             .addComponent(ShipDataComponent, carrierHull)
             .addComponent(OutfitsStateComponent, new Map([
                 ['nova:188', { count: 1 }],
@@ -1301,12 +1318,15 @@ describe('player death', () => {
         time.time = legitDeath.respawnAt!;
         legitWorld.step();
 
-        expect(legitPlayer.components.get(ShipComponent)?.id).toBe('nova:200');
+        expect(legitPlayer.components.get(ShipComponent)?.id).toBe('nova:141');
+        expect(legitAuthority.balance.shipId).toBe('nova:141');
+        expect(legitState.shipId).toBe('nova:141');
+        expect(legitPlayer.components.get(OutfitsStateComponent)?.get('nova:128')?.count).toBe(2);
         expect(legitPlayer.components.get(OutfitsStateComponent)?.has('nova:188')).toBeFalse();
         expect(legitAuthority.installedOutfits.has('nova:188')).toBeFalse();
         expect(legitAuthority.bayResetEpoch).toBeGreaterThan(bayEpochBeforeDeath);
 
-        // Docking back on Earth must allow re-buying the max:1 Escape Pod without lockout.
+        // Docking back on Earth must allow re-buying the max:1 Escape Pod on the downgraded hull without lockout.
         const opened2 = await legitLedger.transact('legit-pod-pilot', {
             action: 'open',
             planet: 'nova:128',
@@ -1317,7 +1337,7 @@ describe('player death', () => {
             action: 'buy',
             planet: 'nova:128',
             item: 'nova:188',
-            outfits: [['nova:128', 1]],
+            outfits: [['nova:128', 2]],
             state: { ...legitAuthority.state, credits: opened2.credits, combatResources: opened2.balance },
             revision: legitAuthority.balance.revision,
         });

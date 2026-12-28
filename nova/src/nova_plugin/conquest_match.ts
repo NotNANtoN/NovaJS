@@ -14,6 +14,7 @@ import {
     CONQUEST_FRONTIER_SYSTEM,
     CONQUEST_ROSTER_SIZE_PER_FACTION,
     CONQUEST_SOL_SYSTEM,
+    CONQUEST_STARTING_SHIP_ID,
     CONQUEST_SYSTEM_LABELS,
     ConquestBotAiModel,
     ConquestBotAiModelCodec,
@@ -31,8 +32,11 @@ import {
     ConquestSectorOwnerCodec,
     FEDERATION_GOVT,
     FEDERATION_PILOT_NAMES,
+    estimateHullCombatTier,
+    hullTiersForBot,
     pickConquestPersonality,
 } from './conquest_config';
+import { resolveArenaEscapePodTierDropShipId } from './escape_pod';
 import { LANDED_REPAIR_RATE_PER_SEC } from './health_plugin';
 import {
     ConquestMarketLedger,
@@ -411,7 +415,7 @@ export interface ConquestRosterBot {
     transferElapsedMs?: number;
     /** True when the bot was alive before idle hibernation or server restart and should resume with its saved tier/outfits/credits. */
     pendingResume?: boolean;
-    /** True when an installed Escape Pod (`nova:188`) insured the bot's hull & outfits across its latest death. */
+    /** True when an installed Escape Pod (`nova:188`) granted a 1-tier-lower hull replacement across its latest death. */
     escapePodInsured?: boolean;
 }
 
@@ -1051,31 +1055,45 @@ export class ConquestMatchController {
         bot.docked = undefined;
         bot.carriedCargo = undefined;
         bot.currentSystem = bot.homeSystem;
-        // Arena Escape Pod Hull Insurance (`nova:188`): consume 1 Escape Pod to preserve hull, tier, credits & outfits!
-        const podCount = bot.ownedOutfits?.['nova:188'] ?? 0;
-        if (podCount > 0 && bot.ownedOutfits) {
-            const nextOutfits = { ...bot.ownedOutfits };
-            if (podCount > 1) {
-                nextOutfits['nova:188'] = podCount - 1;
-            } else {
-                delete nextOutfits['nova:188'];
+        // Preserve permanent Vell-os attunement licenses across death (matches human rule)
+        const vellosOnly: Record<string, number> = {};
+        let hasVellos = false;
+        if (bot.ownedOutfits) {
+            for (const [k, v] of Object.entries(bot.ownedOutfits)) {
+                if (k.startsWith('conquest:vellos_') && v > 0) {
+                    vellosOnly[k] = v;
+                    hasVellos = true;
+                }
             }
-            bot.ownedOutfits = Object.keys(nextOutfits).length > 0 ? nextOutfits : undefined;
+        }
+        // Arena Escape Pod Hull Insurance (`nova:188`): consume 1 Escape Pod to drop
+        // strictly 1 hull tier (stock outfits, keeping credits & Vell-os licenses)
+        // instead of wiping all the way back to a Tier 0 Shuttle with 0 credits.
+        const podCount = bot.ownedOutfits?.['nova:188'] ?? 0;
+        if (podCount > 0) {
+            const tiers = hullTiersForBot(bot.factionGovt, bot.archetype);
+            if (bot.shipId) {
+                const droppedShipId = resolveArenaEscapePodTierDropShipId(bot.shipId, {
+                    fallbackTiers: tiers,
+                    fallbackTier: bot.tier,
+                });
+                if (droppedShipId === CONQUEST_STARTING_SHIP_ID) {
+                    bot.shipId = undefined;
+                    bot.tier = 0;
+                } else {
+                    bot.shipId = droppedShipId;
+                    bot.tier = estimateHullCombatTier(droppedShipId);
+                }
+            } else {
+                bot.tier = Math.max(0, bot.tier - 1);
+            }
+            bot.ownedOutfits = hasVellos ? vellosOnly : undefined;
+            bot.soldStockOutfits = undefined;
+            bot.ammoOverrides = undefined;
             bot.escapePodInsured = true;
         } else {
             bot.escapePodInsured = false;
             bot.shipId = undefined;
-            // Preserve permanent Vell-os attunement licenses across uninsured death (matches human rule)
-            const vellosOnly: Record<string, number> = {};
-            let hasVellos = false;
-            if (bot.ownedOutfits) {
-                for (const [k, v] of Object.entries(bot.ownedOutfits)) {
-                    if (k.startsWith('conquest:vellos_') && v > 0) {
-                        vellosOnly[k] = v;
-                        hasVellos = true;
-                    }
-                }
-            }
             bot.ownedOutfits = hasVellos ? vellosOnly : undefined;
             bot.soldStockOutfits = undefined;
             bot.ammoOverrides = undefined;
