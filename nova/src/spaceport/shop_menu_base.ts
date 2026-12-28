@@ -178,6 +178,7 @@ export abstract class ShopMenuBase<
         itemId: string,
         outfits: ReadonlyMap<string, number | { count: number }> | undefined,
         rejectLabel: string,
+        quantity?: number,
     ): Promise<ShopTransactionResult> {
         try {
             const result = await combatShopTransaction(
@@ -186,6 +187,7 @@ export abstract class ShopMenuBase<
                 action,
                 itemId,
                 outfits,
+                quantity,
             );
             return { ok: true, result };
         } catch (error) {

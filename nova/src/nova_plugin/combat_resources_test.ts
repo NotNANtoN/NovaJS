@@ -13,7 +13,7 @@ import { getDefaultProjectileWeaponData } from 'novadatainterface/WeaponData';
 import { OutfitsStateComponent, OutfitPlugin } from './outfit_plugin';
 import { GameDataResource } from './game_data_resource';
 import { PersistentPlayerStateCodec, PlayerStateComponent, PlayerStateCodec, PlayerStatePlugin, PlayerStorePort, createInitialPlayerState } from './player_state';
-import { CombatAuthority, CombatAuthorityComponent, CombatLedger, applyCombatReceipt, bindCombatOwner, canPay, consumeShot,
+import { CombatAuthority, CombatAuthorityComponent, CombatLedger, MAX_SHOP_BATCH_QUANTITY, applyCombatReceipt, bindCombatOwner, canPay, consumeShot,
     copyCombatResources, mergeCombatPlayerState, mergeCombatOutfits, withCost, fetchCombatShop, combatShopTransaction,
     grantedShipChange, noteServerMissionBits, noteServerStellarChanges, requestShipGrant } from './combat_resources';
 import { getDefaultMissionData } from 'novadatainterface/MissionData';
@@ -2331,5 +2331,242 @@ describe('authoritative combat resources', () => {
         // Must be Starbridge (25t) + Cargo Drone (10t) = 35t, NOT +50t from stale Shuttle's Cargo Expansions!
         expect(mismatchAuth.state.cargoCapacity).toBe(35);
         expect(mismatchAuth.installedOutfits.has(cargoExp.id)).toBeFalse();
+    });
+
+    it('supports atomic bulk buy and sell quantities while enforcing max, mass, mount, credit, and discount invariants', async () => {
+        const gameData = new MockGameData();
+        const planet = {
+            ...getDefaultPlanetData(),
+            id: 'bulk-port',
+            name: 'Bulk Test Port',
+            canLand: true,
+            inhabited: true,
+            hasOutfitter: true,
+            techLevel: 10,
+        };
+        const hull = {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            name: 'Carrier',
+            fuelCapacity: 500,
+            maxGuns: 2,
+            maxTurrets: 1,
+            physics: { ...getDefaultShipData().physics, freeMass: 100 },
+            outfits: {},
+        };
+        const missileWeapon = {
+            ...getDefaultProjectileWeaponData(),
+            id: 'nova:134',
+            name: 'Missile',
+            ammoType: ['outfit', 'nova:135'] as ['outfit', string],
+        };
+        const missileAmmo = {
+            ...getDefaultOutfitData(),
+            id: 'nova:135',
+            name: 'Missiles',
+            price: 100,
+            max: 60,
+            flags: 0,
+            techLevel: 0,
+            displayWeight: 1,
+            availabilityNCB: '',
+            physics: { freeMass: 1 },
+        };
+        const heavyGun = {
+            ...getDefaultOutfitData(),
+            id: 'nova:129',
+            name: 'Heavy Gun',
+            price: 1_000,
+            max: 4,
+            flags: 1, // fixed gun mount
+            techLevel: 0,
+            displayWeight: 1,
+            availabilityNCB: '',
+            physics: { freeMass: 5 },
+        };
+        const oneTimePermit = {
+            ...getDefaultOutfitData(),
+            id: 'nova:180',
+            name: 'Permit',
+            price: 500,
+            max: 10,
+            flags: 0x0010, // remove-after-buy
+            techLevel: 0,
+            displayWeight: 1,
+            availabilityNCB: '',
+            physics: { freeMass: 0 },
+        };
+        const cloakOutfit = {
+            ...getDefaultOutfitData(),
+            id: 'nova:268',
+            name: 'Cloaking Device',
+            price: 10_000,
+            max: 5,
+            flags: 0,
+            techLevel: 0,
+            displayWeight: 1,
+            availabilityNCB: '',
+            physics: { freeMass: 0 },
+            cloak: true,
+        };
+        const system = { ...getDefaultSystemData(), id: 'nova:130', planets: [planet.id] };
+        gameData.data.Planet.map.set(planet.id, planet);
+        gameData.data.Ship.map.set(hull.id, hull);
+        gameData.data.Weapon.map.set(missileWeapon.id, missileWeapon);
+        gameData.data.Outfit.map.set(missileAmmo.id, missileAmmo);
+        gameData.data.Outfit.map.set(heavyGun.id, heavyGun);
+        gameData.data.Outfit.map.set(oneTimePermit.id, oneTimePermit);
+        gameData.data.Outfit.map.set(cloakOutfit.id, cloakOutfit);
+        gameData.data.System.map.set(system.id, system);
+        const baseIds = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(gameData), 'ids')!.get!;
+        Object.defineProperty(gameData, 'ids', {
+            get: async () => ({
+                ...await baseIds.call(gameData),
+                Planet: [planet.id],
+                Ship: [hull.id],
+                Weapon: [missileWeapon.id],
+                Outfit: [missileAmmo.id, heavyGun.id, oneTimePermit.id, cloakOutfit.id],
+                System: [system.id],
+            }),
+        });
+
+        const initial = {
+            ...createInitialPlayerState(),
+            gameMode: 'conquest' as const,
+            shipId: hull.id,
+            credits: 50_000,
+            fuel: 500,
+        };
+        const store = {
+            get: async () => structuredClone(initial),
+            saveCombatResources: () => 1,
+        } as unknown as PlayerStorePort;
+        const ledger = new CombatLedger(store, gameData);
+        const authority = await ledger.get('bulk-pilot', 'conquest');
+        authority.position = undefined;
+        authority.system = system.id;
+
+        const state = {
+            ...structuredClone(initial),
+            combatResources: copyCombatResources(authority.balance),
+        };
+        const openRes = await ledger.transact('bulk-pilot', {
+            action: 'open',
+            planet: planet.id,
+            state,
+            revision: authority.balance.revision,
+        });
+        applyCombatReceipt(state, openRes);
+
+        // 1) Atomic bulk buy of 50 missiles in 1 transaction (bumps revision once, charges 50 * 100 = 5,000)
+        const preBuyRev = state.combatResources!.revision;
+        const bulkBuy = await ledger.transact('bulk-pilot', {
+            action: 'buy',
+            planet: planet.id,
+            item: missileAmmo.id,
+            quantity: 50,
+            state,
+            revision: preBuyRev,
+        });
+        applyCombatReceipt(state, bulkBuy);
+        expect(state.combatResources!.ammo[missileAmmo.id]).toBe(50);
+        expect(state.credits).toBe(45_000);
+        expect(state.combatResources!.revision).toBe(preBuyRev + 1);
+
+        // 2) Rejects exceeding outfit.max (50 + 11 > 60)
+        await expectAsync(ledger.transact('bulk-pilot', {
+            action: 'buy',
+            planet: planet.id,
+            item: missileAmmo.id,
+            quantity: 11,
+            state,
+            revision: state.combatResources!.revision,
+        })).toBeRejectedWithError('Ammo unavailable');
+
+        // 3) Rejects invalid quantities (0, -1, non-integer, > MAX_SHOP_BATCH_QUANTITY)
+        for (const badQty of [0, -2, 1.5, MAX_SHOP_BATCH_QUANTITY + 1]) {
+            await expectAsync(ledger.transact('bulk-pilot', {
+                action: 'buy',
+                planet: planet.id,
+                item: missileAmmo.id,
+                quantity: badQty,
+                state,
+                revision: state.combatResources!.revision,
+            })).toBeRejectedWithError('Invalid quantity');
+        }
+
+        // 4) Rejects exceeding gun mount cap on bulk buy (maxGuns = 2, buying 3)
+        await expectAsync(ledger.transact('bulk-pilot', {
+            action: 'buy',
+            planet: planet.id,
+            item: heavyGun.id,
+            quantity: 3,
+            state,
+            revision: state.combatResources!.revision,
+        })).toBeRejectedWithError('No outfit capacity');
+
+        // 5) Rejects bulk buy of remove-after-buy permits and cloaks
+        await expectAsync(ledger.transact('bulk-pilot', {
+            action: 'buy',
+            planet: planet.id,
+            item: oneTimePermit.id,
+            quantity: 2,
+            state,
+            revision: state.combatResources!.revision,
+        })).toBeRejectedWithError('Cannot bulk purchase one-time outfit');
+        await expectAsync(ledger.transact('bulk-pilot', {
+            action: 'buy',
+            planet: planet.id,
+            item: cloakOutfit.id,
+            quantity: 2,
+            state,
+            revision: state.combatResources!.revision,
+        })).toBeRejectedWithError('Cannot bulk purchase cloaking device');
+
+        // 6) Rejects bulk buy exceeding freeMass (currently 50t used of 100t freeMass; 10x 5t guns fits, 11x wouldn't, test with zero-mount 10t ammo)
+        missileAmmo.max = 200;
+        await expectAsync(ledger.transact('bulk-pilot', {
+            action: 'buy',
+            planet: planet.id,
+            item: missileAmmo.id,
+            quantity: 51, // 50 + 51 = 101 > 100 freeMass
+            state,
+            revision: state.combatResources!.revision,
+        })).toBeRejectedWithError('No outfit capacity');
+
+        // 7) Rejects bulk buy exceeding credits
+        missileAmmo.price = 10_000;
+        await expectAsync(ledger.transact('bulk-pilot', {
+            action: 'buy',
+            planet: planet.id,
+            item: missileAmmo.id,
+            quantity: 5, // 50,000 > 45,000 credits
+            state,
+            revision: state.combatResources!.revision,
+        })).toBeRejectedWithError('Insufficient credits');
+        missileAmmo.price = 100;
+
+        // 8) Atomic bulk sell of 20 missiles refunds 20 * floor(100 * 0.25) = 500
+        const bulkSell = await ledger.transact('bulk-pilot', {
+            action: 'sell',
+            planet: planet.id,
+            item: missileAmmo.id,
+            quantity: 20,
+            state,
+            revision: state.combatResources!.revision,
+        });
+        applyCombatReceipt(state, bulkSell);
+        expect(state.combatResources!.ammo[missileAmmo.id]).toBe(30);
+        expect(state.credits).toBe(45_500);
+
+        // 9) Rejects bulk sell exceeding held quantity
+        await expectAsync(ledger.transact('bulk-pilot', {
+            action: 'sell',
+            planet: planet.id,
+            item: missileAmmo.id,
+            quantity: 31,
+            state,
+            revision: state.combatResources!.revision,
+        })).toBeRejectedWithError('Cannot sell ammo');
     });
 });

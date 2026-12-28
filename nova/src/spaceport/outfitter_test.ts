@@ -278,25 +278,26 @@ describe('Outfitter Conquest buy/sell workflow', () => {
         outfitter.setPlayerState(playerState);
         outfitter.setShipData(lightning);
 
-        const shopCalls: Array<{ action: string; itemId: string }> = [];
+        const shopCalls: Array<{ action: string; itemId: string; quantity?: number }> = [];
         spyOn(outfitter as any, 'executeCombatShopTransaction').and.callFake(
-            async (action: string, itemId: string) => {
-                shopCalls.push({ action, itemId });
+            async (action: string, itemId: string, _outfits: unknown, _label: string, quantity?: number) => {
+                shopCalls.push({ action, itemId, ...(quantity !== undefined ? { quantity } : {}) });
+                const qty = quantity ?? 1;
                 const tradedOutfit = await gameData.data.Outfit.get(itemId);
                 if (action === 'sell') {
-                    playerState.credits += Math.floor(tradedOutfit.price * 0.25);
+                    playerState.credits += Math.floor(tradedOutfit.price * 0.25) * qty;
                     if (playerState.combatResources?.ammo[itemId] !== undefined) {
                         playerState.combatResources.ammo[itemId] = Math.max(
                             0,
-                            playerState.combatResources.ammo[itemId] - 1,
+                            playerState.combatResources.ammo[itemId] - qty,
                         );
                     }
                 } else {
                     const effectivePrice = (outfitter as any).getActiveOutfitDiscount(tradedOutfit)?.discountedPrice
                         ?? tradedOutfit.price;
-                    playerState.credits -= effectivePrice;
+                    playerState.credits -= effectivePrice * qty;
                     if (playerState.combatResources?.ammo[itemId] !== undefined) {
-                        playerState.combatResources.ammo[itemId] += 1;
+                        playerState.combatResources.ammo[itemId] += qty;
                     }
                 }
                 return { ok: true };
@@ -311,11 +312,9 @@ describe('Outfitter Conquest buy/sell workflow', () => {
 
         await (outfitter as any).refillAmmo();
 
-        // Must refill ONLY IR Missiles (5 -> 8 = 3 purchases), NEVER Radar Missiles!
+        // Must refill ONLY IR Missiles (5 -> 8 = 1 batched purchase of 3), NEVER Radar Missiles!
         expect(shopCalls).toEqual([
-            { action: 'buy', itemId: 'nova:135' },
-            { action: 'buy', itemId: 'nova:135' },
-            { action: 'buy', itemId: 'nova:135' },
+            { action: 'buy', itemId: 'nova:135', quantity: 3 },
         ]);
         expect(playerState.combatResources!.ammo['nova:135']).toBe(8);
         expect(playerState.combatResources!.ammo['nova:137']).toBe(0);
@@ -497,5 +496,158 @@ describe('Outfitter Conquest buy/sell workflow', () => {
 
         (vellosOutfitter as any).done();
         await p2;
+    });
+
+    it('batches large multi-launcher missile refills and Shift/Alt bulk buy/sell into single shop calls per item', async () => {
+        const heavyShip: ShipData = {
+            ...lightning,
+            id: 'nova:900',
+            name: 'Heavy Carrier',
+            physics: { ...lightning.physics, freeMass: 1000 },
+        };
+        const radarLauncher: OutfitData = {
+            ...getDefaultOutfitData(),
+            id: 'nova:136',
+            name: 'Radar Missile Launcher',
+            price: 15_000,
+            max: 2,
+            weapons: { 'nova:136': 1 },
+            physics: { freeMass: 10 },
+        };
+        const bigIrMissile: OutfitData = {
+            ...irMissile,
+            max: 200,
+            price: 100,
+            physics: { freeMass: 1 },
+        };
+        const bigRadarMissile: OutfitData = {
+            ...getDefaultOutfitData(),
+            id: 'nova:137',
+            name: 'Radar Missile',
+            max: 150,
+            price: 200,
+            physics: { freeMass: 1 },
+        };
+        const irWeapon = {
+            ...getDefaultProjectileWeaponData(),
+            id: 'nova:134',
+            name: 'IR Missile',
+            fireGroup: 'secondary' as const,
+            ammoType: ['outfit', 'nova:135'] as ['outfit', string],
+        };
+        const radarWeapon = {
+            ...getDefaultProjectileWeaponData(),
+            id: 'nova:136',
+            name: 'Radar Missile',
+            fireGroup: 'secondary' as const,
+            ammoType: ['outfit', 'nova:137'] as ['outfit', string],
+        };
+        gameData.data.Ship.map.set(heavyShip.id, heavyShip);
+        gameData.data.Weapon.map.set(irWeapon.id, irWeapon);
+        gameData.data.Weapon.map.set(radarWeapon.id, radarWeapon);
+        gameData.data.Outfit.map.set(radarLauncher.id, radarLauncher);
+        gameData.data.Outfit.map.set(bigIrMissile.id, bigIrMissile);
+        gameData.data.Outfit.map.set(bigRadarMissile.id, bigRadarMissile);
+
+        const baseIds = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(gameData), 'ids')!.get!;
+        Object.defineProperty(gameData, 'ids', {
+            configurable: true,
+            get: async () => ({
+                ...await baseIds.call(gameData),
+                Ship: [heavyShip.id],
+                Outfit: [irLauncher.id, bigIrMissile.id, radarLauncher.id, bigRadarMissile.id],
+            }),
+        });
+
+        const planet = {
+            ...getDefaultPlanetData(),
+            id: 'nova:128',
+            name: 'Earth',
+            hasOutfitter: true,
+            inhabited: true,
+        };
+        const playerState: PlayerState = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa_mega',
+            shipId: heavyShip.id,
+            credits: 500_000,
+            combatResources: {
+                shipId: heavyShip.id,
+                fuel: 500,
+                ammo: { 'nova:135': 10, 'nova:137': 25 },
+                revision: 1,
+            },
+        };
+
+        const outfitter = new Outfitter(gameData as any, controlEvents);
+        outfitter.setPlanetData(planet);
+        outfitter.setPlayerState(playerState);
+        outfitter.setShipData(heavyShip);
+
+        const shopCalls: Array<{ action: string; itemId: string; quantity?: number }> = [];
+        spyOn(outfitter as any, 'executeCombatShopTransaction').and.callFake(
+            async (action: string, itemId: string, _outfits: unknown, _label: string, quantity?: number) => {
+                shopCalls.push({ action, itemId, ...(quantity !== undefined ? { quantity } : {}) });
+                const qty = quantity ?? 1;
+                const tradedOutfit = await gameData.data.Outfit.get(itemId);
+                if (action === 'sell') {
+                    playerState.credits += Math.floor(tradedOutfit.price * 0.25) * qty;
+                    playerState.combatResources = {
+                        ...playerState.combatResources!,
+                        revision: playerState.combatResources!.revision + 1,
+                        ammo: {
+                            ...playerState.combatResources!.ammo,
+                            [itemId]: Math.max(0, (playerState.combatResources!.ammo[itemId] ?? 0) - qty),
+                        },
+                    };
+                } else {
+                    playerState.credits -= tradedOutfit.price * qty;
+                    playerState.combatResources = {
+                        ...playerState.combatResources!,
+                        revision: playerState.combatResources!.revision + 1,
+                        ammo: {
+                            ...playerState.combatResources!.ammo,
+                            [itemId]: (playerState.combatResources!.ammo[itemId] ?? 0) + qty,
+                        },
+                    };
+                }
+                return { ok: true };
+            },
+        );
+
+        const resultPromise = outfitter.show(new Map([
+            ['nova:134', { count: 1 }],
+            ['nova:136', { count: 1 }],
+            ['nova:135', { count: 10 }],
+            ['nova:137', { count: 25 }],
+        ]));
+        await new Promise(resolve => setTimeout(resolve, 20));
+
+        // 190 IR missiles + 125 Radar missiles = 315 total missiles in just 2 batched calls!
+        await (outfitter as any).refillAmmo();
+        expect(shopCalls).toEqual([
+            { action: 'buy', itemId: 'nova:135', quantity: 190 },
+            { action: 'buy', itemId: 'nova:137', quantity: 125 },
+        ]);
+        expect(playerState.combatResources!.ammo['nova:135']).toBe(200);
+        expect(playerState.combatResources!.ammo['nova:137']).toBe(150);
+
+        // Bulk sell 50 IR missiles -> 1 single shop call
+        shopCalls.length = 0;
+        expect((outfitter as any).itemGrid.selectId('nova:135')).toBe(true);
+        await (outfitter as any).sellOutfit(50);
+        expect(shopCalls).toEqual([{ action: 'sell', itemId: 'nova:135', quantity: 50 }]);
+        expect(playerState.combatResources!.ammo['nova:135']).toBe(150);
+
+        // Bulk buy 40 IR missiles -> 1 single shop call
+        shopCalls.length = 0;
+        await (outfitter as any).buyOutfit(40);
+        expect(shopCalls).toEqual([{ action: 'buy', itemId: 'nova:135', quantity: 40 }]);
+        expect(playerState.combatResources!.ammo['nova:135']).toBe(190);
+
+        (outfitter as any).done();
+        const finalOutfits = await resultPromise;
+        expect(finalOutfits.get('nova:135')?.count).toBe(190);
+        expect(finalOutfits.get('nova:137')?.count).toBe(150);
     });
 });

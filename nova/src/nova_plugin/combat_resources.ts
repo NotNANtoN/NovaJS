@@ -1198,6 +1198,8 @@ export function withCost<T>(entity: Entity, ammoType: AmmoType, fire: () => T | 
 /** The resource whose control-bit set expression granted a hull. */
 export type ShipGrantSource = { kind: 'mission' | 'outfit'; id: string };
 
+export const MAX_SHOP_BATCH_QUANTITY = 10_000;
+
 export type CombatShopAction =
     | 'open' | 'close' | 'refuel' | 'buy' | 'sell' | 'ship' | 'recover' | 'sync' | 'grant' | 'sell_hangar' | 'hire_escort';
 
@@ -1207,7 +1209,8 @@ type FenceShopRequest =
     | (CombatShopRequestBase & { action: 'sync'; item?: string; resolveAction?: CombatShopAction });
 type TransactShopRequest =
     | (CombatShopRequestBase & { action: 'open' | 'close' | 'refuel'; outfits?: Array<[string, number]> })
-    | (CombatShopRequestBase & { action: 'buy' | 'sell' | 'ship' | 'hire_escort'; item: string; outfits?: Array<[string, number]> })
+    | (CombatShopRequestBase & { action: 'buy' | 'sell'; item: string; quantity?: number; outfits?: Array<[string, number]> })
+    | (CombatShopRequestBase & { action: 'ship' | 'hire_escort'; item: string; outfits?: Array<[string, number]> })
     | (CombatShopRequestBase & { action: 'sell_hangar'; item: string; quantity?: number })
     | (CombatShopRequestBase & { action: 'grant'; item: string; source: ShipGrantSource; outfits?: Array<[string, number]> });
 
@@ -2273,6 +2276,11 @@ export class CombatLedger {
             case 'buy':
             case 'sell': {
                 requireLanded();
+                const qty = request.quantity ?? 1;
+                assert(
+                    Number.isSafeInteger(qty) && qty >= 1 && qty <= MAX_SHOP_BATCH_QUANTITY,
+                    'Invalid quantity',
+                );
                 const isAmmoOutfit = Boolean(outfit && ammoIds.has(outfit.id));
                 const outfitDiscount = (request.action === 'buy' && conquest && outfit)
                     ? computeOutfitHangarDiscount(outfit, authoritativeHangar, planet.id, { isAmmo: isAmmoOutfit })
@@ -2297,6 +2305,19 @@ export class CombatLedger {
                         !(conquest && isVellosHullId(hull.id) && !outfit.id.startsWith('conquest:vellos_')),
                         'Vell-os psychic projections cannot mount physical ship hardware',
                     );
+                    const flags = outfit.flags ?? 0;
+                    assert(
+                        qty === 1 || (flags & 0x0010) === 0,
+                        'Cannot bulk purchase one-time outfit',
+                    );
+                    assert(
+                        qty === 1 || !isCloakOutfitData(outfit),
+                        'Cannot bulk purchase cloaking device',
+                    );
+                    assert(
+                        qty === 1 || !outfitDiscount,
+                        'Cannot bulk purchase discounted outfit',
+                    );
                     assert(
                         isPurchaseAvailable(
                             outfit,
@@ -2305,7 +2326,7 @@ export class CombatLedger {
                             conquest ? authority.installedOutfits : inventory,
                             contribute,
                         )
-                        && !(outfit.max > 0 && held >= outfit.max),
+                        && !(outfit.max > 0 && held + qty > outfit.max),
                         isAmmoOutfit ? 'Ammo unavailable' : 'Outfit unavailable',
                     );
                     assert(
@@ -2314,17 +2335,21 @@ export class CombatLedger {
                         'A cloaking device is already installed',
                     );
                     const usedMass = installed.reduce((sum, [data, count]) => sum + (data.physics.freeMass ?? 0) * count, 0);
-                    const flags = outfit.flags ?? 0;
+                    const unitMass = outfit.physics.freeMass ?? 0;
                     const mounts = (mask: number) => installed.reduce((sum, [data, count]) => sum + (((data.flags ?? 0) & mask) !== 0 ? count : 0), 0);
-                    assert((outfit.physics.freeMass ?? 0) <= Math.max(0, hull.physics.freeMass - usedMass)
-                        && !((flags & 1) !== 0 && mounts(1) >= hull.maxGuns)
-                        && !((flags & 2) !== 0 && mounts(2) >= hull.maxTurrets), 'No outfit capacity');
+                    assert(
+                        (unitMass <= 0 || unitMass * qty <= Math.max(0, hull.physics.freeMass - usedMass))
+                        && !((flags & 1) !== 0 && mounts(1) + qty > hull.maxGuns)
+                        && !((flags & 2) !== 0 && mounts(2) + qty > hull.maxTurrets),
+                        'No outfit capacity',
+                    );
                     const effectivePrice = effectiveArenaOutfitPrice(outfit, conquest);
-                    const price = outfitDiscount
+                    const unitPrice = outfitDiscount
                         ? outfitDiscount.discountedPrice
                         : effectivePrice;
-                    assert(credits >= price, 'Insufficient credits');
-                    credits -= price;
+                    const totalPrice = unitPrice * qty;
+                    assert(Number.isSafeInteger(totalPrice) && credits >= totalPrice, 'Insufficient credits');
+                    credits -= totalPrice;
                     if (outfitDiscount) {
                         const consumed = removePlanetHangarTons(
                             authoritativeHangar,
@@ -2337,26 +2362,28 @@ export class CombatLedger {
                         hangarChanged = true;
                     }
                     if (isAmmoOutfit) {
-                        authority.balance.ammo[outfit.id] = (flags & 0x0010) === 0 ? held + 1 : held;
+                        authority.balance.ammo[outfit.id] = (flags & 0x0010) === 0 ? held + qty : held;
                     } else if ((flags & 0x0010) === 0) {
                         authority.installedOutfits.set(
                             outfit.id,
-                            (authority.installedOutfits.get(outfit.id) ?? 0) + 1,
+                            (authority.installedOutfits.get(outfit.id) ?? 0) + qty,
                         );
                     }
                 } else {
+                    const totalRefund = effectiveArenaOutfitSellRefund(outfit, conquest) * qty;
+                    assert(Number.isSafeInteger(totalRefund), 'Invalid refund');
                     if (isAmmoOutfit) {
-                        assert(held >= 1 && ((outfit.flags ?? 0) & 0x0008) === 0, 'Cannot sell ammo');
-                        authority.balance.ammo[outfit.id] = held - 1;
+                        assert(held >= qty && ((outfit.flags ?? 0) & 0x0008) === 0, 'Cannot sell ammo');
+                        authority.balance.ammo[outfit.id] = held - qty;
                     } else {
-                        assert(conquest && held >= 1 && ((outfit.flags ?? 0) & 0x0008) === 0, 'Cannot sell outfit');
-                        if (held <= 1) {
+                        assert(conquest && held >= qty && ((outfit.flags ?? 0) & 0x0008) === 0, 'Cannot sell outfit');
+                        if (held - qty <= 0) {
                             authority.installedOutfits.delete(outfit.id);
                         } else {
-                            authority.installedOutfits.set(outfit.id, held - 1);
+                            authority.installedOutfits.set(outfit.id, held - qty);
                         }
                     }
-                    credits += effectiveArenaOutfitSellRefund(outfit, conquest);
+                    credits += totalRefund;
                 }
                 break;
             }

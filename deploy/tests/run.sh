@@ -367,6 +367,7 @@ exit 0
 EOF
     cat >"${fake_bin}/jq" <<'EOF'
 #!/usr/bin/env bash
+cat >/dev/null
 printf 'fake-token\n'
 EOF
     cat >"${fake_bin}/curl" <<'EOF'
@@ -473,10 +474,183 @@ EOF
     assert_contains "${deploy_dir}/docker-compose.yml" 'OLD-COMPOSE'
     assert_contains "$docker_log" "tag ghcr.io/notnanton/novajs@${old_digest} ghcr.io/notnanton/novajs:latest"
     assert_contains "$docker_log" "NOVA_IMAGE=ghcr.io/notnanton/novajs@${old_digest}"
+    # 3. Failed deploy must NOT prune unused images (rollback image must remain cached)!
+    assert_not_contains "$docker_log" 'image prune'
 
     bash -n "$repo_root/deploy/novajs-updater.sh"
     bash -n "$repo_root/deploy/backup_player_data.sh"
     bash -n "$repo_root/scripts/fetch_nova_data.sh"
+    ((tests_run += 1))
+}
+
+test_updater_prunes_old_images_after_healthy_deploy() {
+    local fake_bin="${work_dir}/prune-bin"
+    local deploy_dir="${work_dir}/prune-deploy"
+    local systemd_dir="${work_dir}/prune-systemd"
+    local data_dir="${work_dir}/prune-data"
+    local lock_file="${work_dir}/prune.lock"
+    local docker_log="${work_dir}/prune-docker.log"
+    local old_digest='sha256:1111111111111111111111111111111111111111111111111111111111111111'
+    local new_digest='sha256:3333333333333333333333333333333333333333333333333333333333333333'
+
+    mkdir -p "$fake_bin" "${deploy_dir}/scripts" "$systemd_dir" "$data_dir"
+    cat >"${deploy_dir}/.env" <<EOF
+NOVA_IMAGE=ghcr.io/notnanton/novajs:latest
+CADDY_HOSTNAME=example.invalid
+NOVA_DATA_DIR=${data_dir}
+NOVA_IMAGE_PRUNE_UNTIL=48h
+EOF
+    printf '%s\n' "$old_digest" >"${deploy_dir}/.deployed-image-digest"
+
+    cat >"${fake_bin}/flock" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    cat >"${fake_bin}/systemctl" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    cat >"${fake_bin}/jq" <<'EOF'
+#!/usr/bin/env bash
+cat >/dev/null
+printf 'fake-token\n'
+EOF
+    cat >"${fake_bin}/curl" <<'EOF'
+#!/usr/bin/env bash
+for arg in "$@"; do
+    case "$arg" in
+        *ghcr.io/token*)
+            printf '{"token":"fake-token"}\n'
+            exit 0
+            ;;
+        *ghcr.io/v2/*)
+            out=''
+            prev=''
+            for a in "$@"; do
+                if [[ "$prev" == '-D' ]]; then
+                    out="$a"
+                    break
+                fi
+                prev="$a"
+            done
+            if [[ -n "$out" ]]; then
+                printf 'HTTP/1.1 200 OK\r\ndocker-content-digest: %s\r\n\r\n' "$NEW_DIGEST" >"$out"
+            fi
+            exit 0
+            ;;
+        *127.0.0.1*)
+            exit 0
+            ;;
+    esac
+done
+exit 0
+EOF
+    cat >"${fake_bin}/docker" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$DOCKER_LOG"
+case "$1" in
+    pull|rm|tag|run)
+        exit 0
+        ;;
+    image)
+        if [[ "${FAIL_PRUNE:-0}" == '1' ]]; then
+            exit 1
+        fi
+        exit 0
+        ;;
+    create)
+        printf 'fake-extract-container\n'
+        exit 0
+        ;;
+    cp)
+        dest="${3}"
+        mkdir -p "${dest}/scripts" "${dest}/systemd"
+        printf 'NEW-COMPOSE\n' >"${dest}/docker-compose.yml"
+        printf 'NEW-CADDY\n' >"${dest}/Caddyfile"
+        printf '#!/usr/bin/env bash\nexit 0\n' >"${dest}/scripts/fetch_nova_data.sh"
+        printf '#!/usr/bin/env bash\nexit 0\n' >"${dest}/scripts/render_caddyfile.sh"
+        printf '#!/usr/bin/env bash\nexit 0\n' >"${dest}/scripts/backup_player_data.sh"
+        printf '#!/usr/bin/env bash\nexit 0\n' >"${dest}/scripts/novajs-updater.sh"
+        printf '[Unit]\n' >"${dest}/systemd/novajs-updater.service"
+        printf '[Timer]\n' >"${dest}/systemd/novajs-updater.timer"
+        printf '[Unit]\n' >"${dest}/systemd/novajs-player-backup.service"
+        printf '[Timer]\n' >"${dest}/systemd/novajs-player-backup.timer"
+        chmod +x "${dest}/scripts/"*.sh
+        exit 0
+        ;;
+    compose)
+        for arg in "$@"; do
+            if [[ "$arg" == '--images' ]]; then
+                printf 'caddy:2-alpine\n'
+            elif [[ "$arg" == '-q' ]]; then
+                printf 'fake-container-id\n'
+            fi
+        done
+        exit 0
+        ;;
+    inspect)
+        if [[ "$*" == *'Health'* ]]; then
+            printf 'healthy\n'
+        else
+            printf 'running\n'
+        fi
+        exit 0
+        ;;
+esac
+exit 0
+EOF
+    chmod +x "${fake_bin}/flock" "${fake_bin}/systemctl" "${fake_bin}/jq" "${fake_bin}/curl" "${fake_bin}/docker"
+
+    # 1. Healthy deploy runs docker image prune honoring NOVA_IMAGE_PRUNE_UNTIL from .env
+    env -u NOVA_IMAGE_PRUNE_UNTIL \
+        PATH="${fake_bin}:${PATH}" \
+        NOVA_DEPLOY_DIR="$deploy_dir" \
+        NOVA_ENV_FILE="${deploy_dir}/.env" \
+        NOVA_UPDATER_LOCK_FILE="$lock_file" \
+        NOVA_SYSTEMD_DIR="$systemd_dir" \
+        NOVA_HEALTH_ATTEMPTS=1 \
+        NOVA_HEALTH_SLEEP_SECONDS=0 \
+        NEW_DIGEST="$new_digest" \
+        DOCKER_LOG="$docker_log" \
+        bash "$repo_root/deploy/novajs-updater.sh" >/dev/null
+    assert_contains "$docker_log" 'image prune --all --force --filter until=48h'
+    assert_contains "${deploy_dir}/.deployed-image-digest" "$new_digest"
+
+    # 2. A warning/failure from docker image prune must NOT fail or roll back a healthy deploy
+    : >"$docker_log"
+    env -u NOVA_IMAGE_PRUNE_UNTIL \
+        PATH="${fake_bin}:${PATH}" \
+        NOVA_DEPLOY_DIR="$deploy_dir" \
+        NOVA_ENV_FILE="${deploy_dir}/.env" \
+        NOVA_UPDATER_LOCK_FILE="$lock_file" \
+        NOVA_SYSTEMD_DIR="$systemd_dir" \
+        NOVA_HEALTH_ATTEMPTS=1 \
+        NOVA_HEALTH_SLEEP_SECONDS=0 \
+        NEW_DIGEST="$new_digest" \
+        DOCKER_LOG="$docker_log" \
+        FAIL_PRUNE=1 \
+        bash "$repo_root/deploy/novajs-updater.sh" >/dev/null 2>&1
+    assert_contains "$docker_log" 'image prune --all --force --filter until=48h'
+    assert_contains "${deploy_dir}/.deployed-image-digest" "$new_digest"
+
+    # 3. NOVA_IMAGE_PRUNE_UNTIL=off skips pruning cleanly
+    : >"$docker_log"
+    sed 's/NOVA_IMAGE_PRUNE_UNTIL=48h/NOVA_IMAGE_PRUNE_UNTIL=off/' \
+        "${deploy_dir}/.env" >"${deploy_dir}/.env.tmp"
+    mv "${deploy_dir}/.env.tmp" "${deploy_dir}/.env"
+    env -u NOVA_IMAGE_PRUNE_UNTIL \
+        PATH="${fake_bin}:${PATH}" \
+        NOVA_DEPLOY_DIR="$deploy_dir" \
+        NOVA_ENV_FILE="${deploy_dir}/.env" \
+        NOVA_UPDATER_LOCK_FILE="$lock_file" \
+        NOVA_SYSTEMD_DIR="$systemd_dir" \
+        NOVA_HEALTH_ATTEMPTS=1 \
+        NOVA_HEALTH_SLEEP_SECONDS=0 \
+        NEW_DIGEST="$new_digest" \
+        DOCKER_LOG="$docker_log" \
+        bash "$repo_root/deploy/novajs-updater.sh" >/dev/null
+    assert_not_contains "$docker_log" 'image prune'
+
     ((tests_run += 1))
 }
 
@@ -487,4 +661,5 @@ test_backup_retention
 test_backup_env_overrides
 test_fetch_nova_data_preserves_existing_on_failure
 test_updater_skips_self_overwrite_and_rolls_back
+test_updater_prunes_old_images_after_healthy_deploy
 printf 'Ran %s deployment test groups; 0 failed.\n' "$tests_run"

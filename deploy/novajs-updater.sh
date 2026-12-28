@@ -244,6 +244,8 @@ set -a
 . "$env_file"
 set +a
 
+image_prune_until="${NOVA_IMAGE_PRUNE_UNTIL:-24h}"
+
 if [[ -z "${NOVA_IMAGE:-}" ]]; then
     printf 'NOVA_IMAGE is required in %s.\n' "$env_file" >&2
     exit 1
@@ -489,6 +491,17 @@ systemctl enable --now novajs-player-backup.timer
 printf '%s\n' "$remote_digest" >"$state_file"
 chmod 0644 "$state_file"
 deployment_succeeded=1
+
+# Reclaim unused images older than NOVA_IMAGE_PRUNE_UNTIL only after the active
+# deployment is proven healthy, preserving both running images and recent
+# rollback candidates. Never fail a healthy deploy if pruning hits a warning.
+if [[ -n "$image_prune_until" && "$image_prune_until" != 'off' ]]; then
+    if ! docker image prune --all --force \
+        --filter "until=${image_prune_until}" >/dev/null; then
+        printf '%s\n' 'Warning: failed to prune unused Docker images.' >&2
+    fi
+fi
+
 if [[ "$needs_deploy" -eq 1 ]]; then
     printf 'NovaJS deployment is healthy at %s.\n' "$remote_digest"
 else
