@@ -6,7 +6,7 @@ import * as PIXI from 'pixi.js';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
 import { formatCredits } from '../display/status_bar_content';
-import { isCombatAmmoId, MAX_SHOP_BATCH_QUANTITY } from '../nova_plugin/combat_resources';
+import { CombatShopResult, isCombatAmmoId, MAX_SHOP_BATCH_QUANTITY } from '../nova_plugin/combat_resources';
 import {
     computeOutfitHangarDiscount,
     effectiveArenaOutfitPrice,
@@ -542,6 +542,46 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         }
     }
 
+    private authoritativeOutfitCount(
+        outfitId: string,
+        fallback: number,
+        result?: CombatShopResult,
+    ): number {
+        const ammoCount = result?.balance?.ammo[outfitId]
+            ?? this.playerState?.combatResources?.ammo[outfitId];
+        if (ammoCount !== undefined) {
+            return ammoCount;
+        }
+        const installed = result?.installedOutfits ?? this.playerState?.installedOutfits;
+        if (this.playerState && isArenaMode(this.playerState) && installed !== undefined) {
+            return installed[outfitId] ?? 0;
+        }
+        return fallback;
+    }
+
+    private async ensureOutfitDataLoaded(ids: Iterable<string>): Promise<void> {
+        const missing: string[] = [];
+        for (const id of ids) {
+            if (!this.outfitDataMap.has(id)) {
+                missing.push(id);
+            }
+        }
+        if (missing.length === 0) return;
+        const loaded = await Promise.all(
+            missing.map(async id => [id, await this.gameData.data.Outfit.get(id).catch(() => undefined)] as const),
+        );
+        let added = false;
+        for (const [id, data] of loaded) {
+            if (data) {
+                this.outfitDataMap.set(id, data);
+                added = true;
+            }
+        }
+        if (added && !this.container.destroyed) {
+            this.setFreeMassText();
+        }
+    }
+
     private computeMaxBuyQuantity(
         outfit: OutfitData,
         currentCount: number,
@@ -593,9 +633,19 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
             const discount = this.getActiveOutfitDiscount(outfit);
             const removeAfterBuy = Boolean(outfit.flags && (outfit.flags & OUTFIT_FLAG_REMOVE_AFTER_BUY) !== 0);
             const hasOnPurchase = Boolean(outfit.onPurchase?.trim());
-            const canBatch = quantity > 1 && !discount && !removeAfterBuy && !hasOnPurchase && !isCloakOutfitData(outfit);
+            const storySelfOwnedNcb = initialCount === 0
+                && Boolean(outfit.availabilityNCB?.trim())
+                && !isArenaMode(player);
+            let useSingleLoop = !(
+                quantity > 1
+                && !discount
+                && !removeAfterBuy
+                && !hasOnPurchase
+                && !isCloakOutfitData(outfit)
+                && !storySelfOwnedNcb
+            );
 
-            if (canBatch) {
+            if (!useSingleLoop) {
                 const unitPrice = effectiveArenaOutfitPrice(outfit, isArenaMode(player));
                 const batchQty = this.computeMaxBuyQuantity(outfit, initialCount, quantity, unitPrice);
                 if (batchQty > 0) {
@@ -608,15 +658,46 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                             'Outfit purchase rejected',
                             batchQty > 1 ? batchQty : undefined,
                         );
-                        if (!tx.ok) {
-                            this.syncCombatAmmo();
-                            this.setFeedback('Purchase rejected.');
-                        } else {
+                        if (tx.ok) {
                             this.setOutfitCount(
                                 outfit.id,
-                                player.combatResources?.ammo[outfit.id] ?? initialCount + batchQty,
+                                this.authoritativeOutfitCount(outfit.id, initialCount + batchQty, tx.result),
                             );
                             boughtCount = batchQty;
+                        } else {
+                            this.syncCombatAmmo();
+                            await this.ensureOutfitDataLoaded(this.outfits.keys());
+                            if (this.getActiveOutfitDiscount(outfit)) {
+                                // A newly synced hangar discount applies per unit; fall back to 1-by-1 loop.
+                                useSingleLoop = true;
+                            } else if (batchQty > 1) {
+                                const refreshedCount = this.getOutfitCount(outfit.id);
+                                const recomputed = this.computeMaxBuyQuantity(outfit, refreshedCount, quantity, unitPrice);
+                                const retryQty = recomputed < batchQty ? recomputed : Math.floor(batchQty / 2);
+                                if (retryQty > 0) {
+                                    const retryTx = await this.executeCombatShopTransaction(
+                                        'buy',
+                                        outfit.id,
+                                        this.outfits,
+                                        'Outfit purchase rejected',
+                                        retryQty > 1 ? retryQty : undefined,
+                                    );
+                                    if (retryTx.ok) {
+                                        this.setOutfitCount(
+                                            outfit.id,
+                                            this.authoritativeOutfitCount(outfit.id, refreshedCount + retryQty, retryTx.result),
+                                        );
+                                        boughtCount = retryQty;
+                                    } else {
+                                        this.syncCombatAmmo();
+                                        this.setFeedback('Purchase rejected.');
+                                    }
+                                } else {
+                                    this.setFeedback('Purchase rejected.');
+                                }
+                            } else {
+                                this.setFeedback('Purchase rejected.');
+                            }
                         }
                     } else {
                         player.credits -= unitPrice * batchQty;
@@ -624,7 +705,9 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                         boughtCount = batchQty;
                     }
                 }
-            } else {
+            }
+
+            if (useSingleLoop) {
                 for (let q = 0; q < quantity; q++) {
                     const currentCount = this.getOutfitCount(outfit.id);
                     if (q > 0) {
@@ -634,6 +717,7 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                     const currentPlayer = this.playerState!;
                     const currentDiscount = this.getActiveOutfitDiscount(outfit);
                     const isCombatTrackedAmmo = currentPlayer.combatResources?.ammo[outfit.id] !== undefined;
+                    let txResult: CombatShopResult | undefined;
                     if (currentPlayer.combatResources && (isCombatTrackedAmmo || isArenaMode(currentPlayer) || Boolean(currentDiscount))) {
                         const tx = await this.executeCombatShopTransaction(
                             'buy', outfit.id, this.outfits, 'Outfit purchase rejected');
@@ -642,6 +726,7 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                             this.setFeedback('Purchase rejected.');
                             break;
                         }
+                        txResult = tx.result;
                     } else {
                         const basePrice = effectiveArenaOutfitPrice(outfit, isArenaMode(currentPlayer));
                         const price = currentDiscount ? currentDiscount.discountedPrice : basePrice;
@@ -658,7 +743,7 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                     if (!removeAfterBuy) {
                         this.setOutfitCount(
                             outfit.id,
-                            currentPlayer.combatResources?.ammo[outfit.id] ?? currentCount + 1,
+                            this.authoritativeOutfitCount(outfit.id, currentCount + 1, txResult),
                         );
                     }
                     await this.runOutfitSetExpression(outfit.onPurchase, outfit);
@@ -725,15 +810,37 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                         isTrackedAmmo ? 'Ammo sale rejected' : 'Outfit sale rejected',
                         batchQty > 1 ? batchQty : undefined,
                     );
-                    if (!tx.ok) {
-                        this.syncCombatAmmo();
-                        this.setFeedback(isTrackedAmmo ? 'Ammo sale rejected.' : 'Outfit sale rejected.');
-                    } else {
+                    if (tx.ok) {
                         this.setOutfitCount(
                             id,
-                            this.playerState.combatResources?.ammo[id] ?? initialCount - batchQty,
+                            this.authoritativeOutfitCount(id, initialCount - batchQty, tx.result),
                         );
                         soldCount = batchQty;
+                    } else {
+                        this.syncCombatAmmo();
+                        const refreshedCount = this.getOutfitCount(id);
+                        const retryQty = Math.min(quantity, refreshedCount, MAX_SHOP_BATCH_QUANTITY);
+                        if (batchQty > 1 && retryQty > 0 && retryQty < batchQty) {
+                            const retryTx = await this.executeCombatShopTransaction(
+                                'sell',
+                                id,
+                                this.outfits,
+                                isTrackedAmmo ? 'Ammo sale rejected' : 'Outfit sale rejected',
+                                retryQty > 1 ? retryQty : undefined,
+                            );
+                            if (retryTx.ok) {
+                                this.setOutfitCount(
+                                    id,
+                                    this.authoritativeOutfitCount(id, refreshedCount - retryQty, retryTx.result),
+                                );
+                                soldCount = retryQty;
+                            } else {
+                                this.syncCombatAmmo();
+                                this.setFeedback(isTrackedAmmo ? 'Ammo sale rejected.' : 'Outfit sale rejected.');
+                            }
+                        } else {
+                            this.setFeedback(isTrackedAmmo ? 'Ammo sale rejected.' : 'Outfit sale rejected.');
+                        }
                     }
                 } else {
                     this.playerState.credits += effectiveArenaOutfitSellRefund(outfit, isArenaMode(this.playerState)) * batchQty;
@@ -746,6 +853,7 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                     if (currentCount <= 0) break;
                     if (!this.playerState) break;
                     const isTrackedAmmo = this.playerState.combatResources?.ammo[id] !== undefined;
+                    let txResult: CombatShopResult | undefined;
                     if (this.playerState.combatResources && (isTrackedAmmo || isArenaMode(this.playerState))) {
                         const tx = await this.executeCombatShopTransaction(
                             'sell', id, this.outfits, isTrackedAmmo ? 'Ammo sale rejected' : 'Outfit sale rejected');
@@ -754,10 +862,14 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                             this.setFeedback(isTrackedAmmo ? 'Ammo sale rejected.' : 'Outfit sale rejected.');
                             break;
                         }
+                        txResult = tx.result;
                     } else {
                         this.playerState.credits += effectiveArenaOutfitSellRefund(outfit, isArenaMode(this.playerState));
                     }
-                    this.setOutfitCount(id, this.playerState.combatResources?.ammo[id] ?? currentCount - 1);
+                    this.setOutfitCount(
+                        id,
+                        this.authoritativeOutfitCount(id, currentCount - 1, txResult),
+                    );
                     await this.runOutfitSetExpression(outfit.onSell, outfit);
                     soldCount++;
                 }
@@ -868,8 +980,10 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
 
                 const unitPrice = effectiveArenaOutfitPrice(outfit, arenaMode);
                 let remaining = max - currentCount;
+                let retryCap: number | undefined;
                 while (remaining > 0) {
-                    const buyQty = this.computeMaxBuyQuantity(outfit, currentCount, remaining, unitPrice);
+                    const computedQty = this.computeMaxBuyQuantity(outfit, currentCount, remaining, unitPrice);
+                    const buyQty = retryCap !== undefined ? Math.min(computedQty, retryCap) : computedQty;
                     if (buyQty <= 0) {
                         break;
                     }
@@ -882,9 +996,21 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                     );
                     if (!tx.ok) {
                         this.syncCombatAmmo();
-                        break;
+                        await this.ensureOutfitDataLoaded(this.outfits.keys());
+                        currentCount = this.playerState!.combatResources?.ammo[ammoId] ?? this.getOutfitCount(ammoId);
+                        remaining = max - currentCount;
+                        if (buyQty <= 1 || remaining <= 0) {
+                            break;
+                        }
+                        const recomputed = this.computeMaxBuyQuantity(outfit, currentCount, remaining, unitPrice);
+                        retryCap = recomputed < buyQty ? recomputed : Math.floor(buyQty / 2);
+                        if (retryCap <= 0) {
+                            break;
+                        }
+                        continue;
                     }
-                    const nextCount = this.playerState!.combatResources?.ammo[ammoId] ?? (currentCount + buyQty);
+                    retryCap = undefined;
+                    const nextCount = this.authoritativeOutfitCount(ammoId, currentCount + buyQty, tx.result);
                     this.setOutfitCount(ammoId, nextCount);
                     boughtAny = true;
                     if (nextCount <= currentCount) {
@@ -911,6 +1037,12 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
     }
 
     private syncCombatAmmo(): void {
+        if (this.playerState && isArenaMode(this.playerState) && this.playerState.installedOutfits !== undefined) {
+            this.outfits.clear();
+            for (const [id, count] of Object.entries(this.playerState.installedOutfits)) {
+                if (count > 0) this.outfits.set(id, count);
+            }
+        }
         for (const [id, count] of Object.entries(this.playerState?.combatResources?.ammo ?? {})) {
             this.setOutfitCount(id, count);
         }

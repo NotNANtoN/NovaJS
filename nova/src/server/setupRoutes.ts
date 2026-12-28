@@ -13,6 +13,7 @@ import {
     copyCombatResources,
     isShipGrantSource,
     makePlayerDataWithCombatResources as makePlayerData,
+    MAX_SHOP_BATCH_QUANTITY,
 } from '../nova_plugin/combat_resources';
 import { isArenaMode } from '../nova_plugin/conquest_config';
 import { cloneEscorts } from '../nova_plugin/escort_terms';
@@ -626,6 +627,9 @@ class GameDataServer {
                     || !['open', 'close', 'buy', 'sell', 'ship', 'refuel', 'recover', 'sync', 'grant', 'sell_hangar', 'hire_escort'].includes(body?.action)
                     || body?.item !== undefined && typeof body.item !== 'string'
                     || body?.quantity !== undefined && (!Number.isSafeInteger(body.quantity) || body.quantity <= 0)
+                    || (body?.action === 'buy' || body?.action === 'sell')
+                        && body?.quantity !== undefined
+                        && body.quantity > MAX_SHOP_BATCH_QUANTITY
                     || (body?.action === 'sell_hangar' || body?.action === 'hire_escort') && typeof body?.item !== 'string'
                     || body?.action === 'grant' && (typeof body?.item !== 'string' || !isShipGrantSource(body?.source))
                     || body?.source !== undefined && !isShipGrantSource(body?.source)

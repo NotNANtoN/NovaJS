@@ -1205,8 +1205,8 @@ export type CombatShopAction =
 
 type CombatShopRequestBase = { planet: string; revision: number; state: PlayerState };
 type FenceShopRequest =
-    | (CombatShopRequestBase & { action: 'recover'; item?: string; resolveAction?: CombatShopAction })
-    | (CombatShopRequestBase & { action: 'sync'; item?: string; resolveAction?: CombatShopAction });
+    | (CombatShopRequestBase & { action: 'recover'; item?: string; quantity?: number; resolveAction?: CombatShopAction })
+    | (CombatShopRequestBase & { action: 'sync'; item?: string; quantity?: number; resolveAction?: CombatShopAction });
 type TransactShopRequest =
     | (CombatShopRequestBase & { action: 'open' | 'close' | 'refuel'; outfits?: Array<[string, number]> })
     | (CombatShopRequestBase & { action: 'buy' | 'sell'; item: string; quantity?: number; outfits?: Array<[string, number]> })
@@ -1215,6 +1215,28 @@ type TransactShopRequest =
     | (CombatShopRequestBase & { action: 'grant'; item: string; source: ShipGrantSource; outfits?: Array<[string, number]> });
 
 export type CombatShopRequest = FenceShopRequest | TransactShopRequest;
+
+function normalizeReceiptQuantity(
+    action: CombatShopAction | undefined,
+    quantity: number | undefined,
+): number | undefined {
+    if (quantity === undefined) return undefined;
+    if ((action === 'buy' || action === 'sell') && quantity === 1) return undefined;
+    return quantity;
+}
+
+function makeReceiptKey(
+    revision: number,
+    action: CombatShopAction,
+    planet: string,
+    item: string | undefined,
+    quantity: number | undefined,
+): string {
+    const normalizedQty = normalizeReceiptQuantity(action, quantity);
+    return normalizedQty === undefined
+        ? JSON.stringify([revision, action, planet, item])
+        : JSON.stringify([revision, action, planet, item, normalizedQty]);
+}
 
 export function isShipGrantSource(value: unknown): value is ShipGrantSource {
     const source = value as ShipGrantSource | undefined;
@@ -1580,7 +1602,10 @@ export class CombatLedger {
         // Recovery/sync is a synchronous fence: once acknowledged, no older open
         // or purchase can resume after an await and change the landing state.
         if (request.action === 'recover' || request.action === 'sync') {
-            const fenceKey = JSON.stringify([request.revision, request.action, request.planet, request.item, request.resolveAction]);
+            const fenceQty = normalizeReceiptQuantity(request.resolveAction, request.quantity);
+            const fenceKey = fenceQty === undefined
+                ? JSON.stringify([request.revision, request.action, request.planet, request.item, request.resolveAction])
+                : JSON.stringify([request.revision, request.action, request.planet, request.item, request.resolveAction, fenceQty]);
             const receipt = authority.receipts.get(fenceKey);
             if (receipt) {
                 return {
@@ -1593,7 +1618,7 @@ export class CombatLedger {
             assert(!authority.landed || authority.landed === request.planet, 'Landed elsewhere');
             if (request.action === 'recover') authority.clearLandingState();
             const resolved = request.resolveAction !== undefined && authority.receipts.has(
-                JSON.stringify([request.revision, request.resolveAction, request.planet, request.item]));
+                makeReceiptKey(request.revision, request.resolveAction, request.planet, request.item, request.quantity));
             const wasRoundReset = authority.roundResetRevision !== undefined
                 && request.revision < authority.roundResetRevision;
             authority.commit();
@@ -1638,7 +1663,8 @@ export class CombatLedger {
         const sanitizedOutfits = 'outfits' in request
             ? request.outfits?.map(([id, count]): [string, number] => [id, count]) : undefined;
         const requestItem = 'item' in request ? request.item : undefined;
-        const key = JSON.stringify([request.revision, request.action, request.planet, requestItem]);
+        const requestQuantity = 'quantity' in request ? request.quantity : undefined;
+        const key = makeReceiptKey(request.revision, request.action, request.planet, requestItem, requestQuantity);
         const previous = authority.receipts.get(key);
         if (previous) {
             return {
@@ -1696,10 +1722,14 @@ export class CombatLedger {
             assert(Array.isArray(sanitizedOutfits) && sanitizedOutfits.length <= 1024, 'Invalid shop inventory');
             for (const entry of sanitizedOutfits) {
                 assert(Array.isArray(entry) && typeof entry[0] === 'string' && Count.is(entry[1]), 'Invalid shop inventory');
-                inventory.set(entry[0], entry[1]);
+                if (entry[1] > 0) inventory.set(entry[0], entry[1]);
+                else inventory.delete(entry[0]);
             }
         }
-        for (const [id, count] of Object.entries(authority.balance.ammo)) inventory.set(id, count);
+        for (const [id, count] of Object.entries(authority.balance.ammo)) {
+            if (count > 0) inventory.set(id, count);
+            else inventory.delete(id);
+        }
         // In Arena modes, freeMass / maxGuns / maxTurrets / contribute MUST use
         // authoritative installed outfits + ammo, never untrusted client request.outfits.
         const effectiveShopInventory: ReadonlyArray<readonly [string, number]> = conquest
@@ -2329,6 +2359,16 @@ export class CombatLedger {
                         && !(outfit.max > 0 && held + qty > outfit.max),
                         isAmmoOutfit ? 'Ammo unavailable' : 'Outfit unavailable',
                     );
+                    if (!conquest && qty > 1 && held === 0 && outfit.availabilityNCB?.trim()) {
+                        // Story Co-op !O<self> NCBs permit owning 1 unit when held === 0
+                        // but block purchasing a second unit once owned.
+                        const afterFirst = new Map(inventory);
+                        afterFirst.set(outfit.id, 1);
+                        assert(
+                            isPurchaseAvailable(outfit, planet, sanitizedState, afterFirst, contribute),
+                            isAmmoOutfit ? 'Ammo unavailable' : 'Outfit unavailable',
+                        );
+                    }
                     assert(
                         !(isCloakOutfitData(outfit)
                             && installed.some(([data, count]) => count > 0 && isCloakOutfitData(data))),

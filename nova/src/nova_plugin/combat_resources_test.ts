@@ -2568,5 +2568,241 @@ describe('authoritative combat resources', () => {
             state,
             revision: state.combatResources!.revision,
         })).toBeRejectedWithError('Cannot sell ammo');
+
+        // 10) Idempotency retry & sync resolution include quantity, and mismatched quantity at committed revision is stale
+        const idempRev = state.combatResources!.revision;
+        const firstBulk = await ledger.transact('bulk-pilot', {
+            action: 'buy',
+            planet: planet.id,
+            item: missileAmmo.id,
+            quantity: 10,
+            state,
+            revision: idempRev,
+        });
+        const replayBulk = await ledger.transact('bulk-pilot', {
+            action: 'buy',
+            planet: planet.id,
+            item: missileAmmo.id,
+            quantity: 10,
+            state,
+            revision: idempRev,
+        });
+        expect(replayBulk.balance.ammo[missileAmmo.id]).toBe(40);
+        expect(replayBulk.credits).toBe(firstBulk.credits);
+
+        const syncMatched = await ledger.transact('bulk-pilot', {
+            action: 'sync',
+            resolveAction: 'buy',
+            planet: planet.id,
+            item: missileAmmo.id,
+            quantity: 10,
+            state,
+            revision: idempRev,
+        });
+        expect(syncMatched.resolved).toBeTrue();
+
+        const syncMismatched = await ledger.transact('bulk-pilot', {
+            action: 'sync',
+            resolveAction: 'buy',
+            planet: planet.id,
+            item: missileAmmo.id,
+            quantity: 25,
+            state,
+            revision: idempRev,
+        });
+        expect(syncMismatched.resolved).toBeFalse();
+
+        // Stale request with DIFFERENT quantity at already-committed revision must be rejected, not replayed!
+        await expectAsync(ledger.transact('bulk-pilot', {
+            action: 'buy',
+            planet: planet.id,
+            item: missileAmmo.id,
+            quantity: 25,
+            state,
+            revision: idempRev,
+        })).toBeRejectedWithError('Stale combat transaction');
+        applyCombatReceipt(state, syncMismatched);
+
+        // 11) Non-ammo Arena bulk buy (maxGuns=2) -> installedOutfits=2, then full bulk sell deletes key from installedOutfits
+        const gunBuy = await ledger.transact('bulk-pilot', {
+            action: 'buy',
+            planet: planet.id,
+            item: heavyGun.id,
+            quantity: 2,
+            state,
+            revision: state.combatResources!.revision,
+        });
+        applyCombatReceipt(state, gunBuy);
+        expect(authority.installedOutfits.get(heavyGun.id)).toBe(2);
+        expect(gunBuy.installedOutfits?.[heavyGun.id]).toBe(2);
+
+        const gunSell = await ledger.transact('bulk-pilot', {
+            action: 'sell',
+            planet: planet.id,
+            item: heavyGun.id,
+            quantity: 2,
+            state,
+            revision: state.combatResources!.revision,
+        });
+        applyCombatReceipt(state, gunSell);
+        expect(authority.installedOutfits.has(heavyGun.id)).toBeFalse();
+        expect(gunSell.installedOutfits?.[heavyGun.id]).toBeUndefined();
+
+        // 12) Rejects bulk buy exceeding maxTurrets (maxTurrets=1)
+        const turretOutfit = {
+            ...getDefaultOutfitData(),
+            id: 'nova:130',
+            name: 'Heavy Turret',
+            price: 1_000,
+            max: 4,
+            flags: 2, // turret mount
+            techLevel: 0,
+            displayWeight: 1,
+            availabilityNCB: '',
+            physics: { freeMass: 5 },
+        };
+        gameData.data.Outfit.map.set(turretOutfit.id, turretOutfit);
+        await expectAsync(ledger.transact('bulk-pilot', {
+            action: 'buy',
+            planet: planet.id,
+            item: turretOutfit.id,
+            quantity: 2,
+            state,
+            revision: state.combatResources!.revision,
+        })).toBeRejectedWithError('No outfit capacity');
+
+        // 13) Rejects bulk sell of unsellable (0x0008) outfit
+        const unsellableOutfit = {
+            ...getDefaultOutfitData(),
+            id: 'nova:132',
+            name: 'Bound Armor',
+            price: 500,
+            max: 5,
+            flags: 0x0008,
+            techLevel: 0,
+            displayWeight: 1,
+            availabilityNCB: '',
+            physics: { freeMass: 1 },
+        };
+        gameData.data.Outfit.map.set(unsellableOutfit.id, unsellableOutfit);
+        const boundBuy = await ledger.transact('bulk-pilot', {
+            action: 'buy',
+            planet: planet.id,
+            item: unsellableOutfit.id,
+            quantity: 2,
+            state,
+            revision: state.combatResources!.revision,
+        });
+        applyCombatReceipt(state, boundBuy);
+        await expectAsync(ledger.transact('bulk-pilot', {
+            action: 'sell',
+            planet: planet.id,
+            item: unsellableOutfit.id,
+            quantity: 2,
+            state,
+            revision: state.combatResources!.revision,
+        })).toBeRejectedWithError('Cannot sell outfit');
+
+        // 14) Rejects bulk buy of hangar-discounted outfit (discount only applies to single-unit buys)
+        const discountedWeapon = {
+            ...getDefaultOutfitData(),
+            id: 'nova:131',
+            name: 'Heavy Railgun',
+            price: 100_000,
+            max: 4,
+            flags: 0,
+            techLevel: 0,
+            displayWeight: 1,
+            availabilityNCB: '',
+            weapons: { 'nova:134': 1 },
+            physics: { freeMass: 2 },
+        };
+        gameData.data.Outfit.map.set(discountedWeapon.id, discountedWeapon);
+        authority.state.credits = 500_000;
+        authority.state.planetHangar = { [planet.id]: { 'Salvage Core': 10 } };
+        state.credits = 500_000;
+        await expectAsync(ledger.transact('bulk-pilot', {
+            action: 'buy',
+            planet: planet.id,
+            item: discountedWeapon.id,
+            quantity: 2,
+            state,
+            revision: state.combatResources!.revision,
+        })).toBeRejectedWithError('Cannot bulk purchase discounted outfit');
+
+        // 15) Rejects Story Co-op bulk buy of !O<self> availabilityNCB ammo when held === 0
+        const storySelfAmmo = {
+            ...getDefaultOutfitData(),
+            id: 'nova:135',
+            name: 'Unique Missile',
+            price: 100,
+            max: 10,
+            flags: 0,
+            techLevel: 0,
+            displayWeight: 1,
+            availabilityNCB: '!O135',
+            physics: { freeMass: 1 },
+        };
+        const storyGameData = new MockGameData();
+        storyGameData.data.Planet.map.set(planet.id, planet);
+        storyGameData.data.Ship.map.set(hull.id, hull);
+        storyGameData.data.Weapon.map.set(missileWeapon.id, missileWeapon);
+        storyGameData.data.Outfit.map.set(storySelfAmmo.id, storySelfAmmo);
+        storyGameData.data.System.map.set(system.id, system);
+        const storyBaseIds = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(storyGameData), 'ids')!.get!;
+        Object.defineProperty(storyGameData, 'ids', {
+            get: async () => ({
+                ...await storyBaseIds.call(storyGameData),
+                Planet: [planet.id],
+                Ship: [hull.id],
+                Weapon: [missileWeapon.id],
+                Outfit: [storySelfAmmo.id],
+                System: [system.id],
+            }),
+        });
+        const storyInitial = {
+            ...createInitialPlayerState(),
+            gameMode: 'story' as const,
+            shipId: hull.id,
+            credits: 10_000,
+            fuel: 500,
+        };
+        const storyStore = {
+            get: async () => structuredClone(storyInitial),
+            saveCombatResources: () => 1,
+        } as unknown as PlayerStorePort;
+        const storyLedger = new CombatLedger(storyStore, storyGameData);
+        const storyAuth = await storyLedger.get('story-bulk', 'story');
+        storyAuth.position = undefined;
+        storyAuth.system = system.id;
+        const storyState = {
+            ...structuredClone(storyInitial),
+            combatResources: copyCombatResources(storyAuth.balance),
+        };
+        const storyOpen = await storyLedger.transact('story-bulk', {
+            action: 'open',
+            planet: planet.id,
+            state: storyState,
+            revision: storyAuth.balance.revision,
+        });
+        applyCombatReceipt(storyState, storyOpen);
+        await expectAsync(storyLedger.transact('story-bulk', {
+            action: 'buy',
+            planet: planet.id,
+            item: storySelfAmmo.id,
+            quantity: 3,
+            state: storyState,
+            revision: storyState.combatResources!.revision,
+        })).toBeRejectedWithError('Ammo unavailable');
+        // Buying 1 still succeeds
+        const storyOne = await storyLedger.transact('story-bulk', {
+            action: 'buy',
+            planet: planet.id,
+            item: storySelfAmmo.id,
+            quantity: 1,
+            state: storyState,
+            revision: storyState.combatResources!.revision,
+        });
+        expect(storyOne.balance.ammo[storySelfAmmo.id]).toBe(1);
     });
 });

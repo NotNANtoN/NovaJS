@@ -256,6 +256,7 @@ describe('Outfitter Conquest buy/sell workflow', () => {
             name: 'Earth',
             hasOutfitter: true,
             inhabited: true,
+            techLevel: 10,
         };
         const playerState: PlayerState = {
             ...createInitialPlayerState(),
@@ -398,6 +399,7 @@ describe('Outfitter Conquest buy/sell workflow', () => {
             name: 'Earth',
             hasOutfitter: true,
             inhabited: true,
+            techLevel: 10,
         };
         const playerState: PlayerState = {
             ...createInitialPlayerState(),
@@ -565,6 +567,7 @@ describe('Outfitter Conquest buy/sell workflow', () => {
             name: 'Earth',
             hasOutfitter: true,
             inhabited: true,
+            techLevel: 10,
         };
         const playerState: PlayerState = {
             ...createInitialPlayerState(),
@@ -649,5 +652,162 @@ describe('Outfitter Conquest buy/sell workflow', () => {
         const finalOutfits = await resultPromise;
         expect(finalOutfits.get('nova:135')?.count).toBe(190);
         expect(finalOutfits.get('nova:137')?.count).toBe(150);
+    });
+
+    it('handles partial credits/mass, recovers from rejected batches on server drift, and falls back to 1-by-1 for NCB/discount trades', async () => {
+        const heavyShip: ShipData = {
+            ...lightning,
+            id: 'nova:901',
+            name: 'Drift Test Ship',
+            physics: { ...lightning.physics, freeMass: 30 },
+        };
+        const bigIrMissile: OutfitData = {
+            ...irMissile,
+            max: 50,
+            price: 100,
+            physics: { freeMass: 1 },
+        };
+        const hiddenServerArmor: OutfitData = {
+            ...getDefaultOutfitData(),
+            id: 'nova:180',
+            name: 'Server Armor Plate',
+            price: 1_000,
+            max: 5,
+            physics: { freeMass: 15 },
+        };
+        const irWeapon = {
+            ...getDefaultProjectileWeaponData(),
+            id: 'nova:134',
+            name: 'IR Missile',
+            fireGroup: 'secondary' as const,
+            ammoType: ['outfit', 'nova:135'] as ['outfit', string],
+        };
+        gameData.data.Ship.map.set(heavyShip.id, heavyShip);
+        gameData.data.Weapon.map.set(irWeapon.id, irWeapon);
+        gameData.data.Outfit.map.set(bigIrMissile.id, bigIrMissile);
+        gameData.data.Outfit.map.set(hiddenServerArmor.id, hiddenServerArmor);
+
+        const baseIds = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(gameData), 'ids')!.get!;
+        Object.defineProperty(gameData, 'ids', {
+            configurable: true,
+            get: async () => ({
+                ...await baseIds.call(gameData),
+                Ship: [heavyShip.id],
+                Outfit: [irLauncher.id, bigIrMissile.id],
+            }),
+        });
+
+        const planet = {
+            ...getDefaultPlanetData(),
+            id: 'nova:128',
+            name: 'Earth',
+            hasOutfitter: true,
+            inhabited: true,
+            techLevel: 10,
+        };
+        const playerState: PlayerState = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa_mega',
+            shipId: heavyShip.id,
+            credits: 50_000,
+            combatResources: {
+                shipId: heavyShip.id,
+                fuel: 500,
+                ammo: { 'nova:135': 0 },
+                revision: 1,
+            },
+        };
+
+        const outfitter = new Outfitter(gameData as any, controlEvents);
+        outfitter.setPlanetData(planet);
+        outfitter.setPlayerState(playerState);
+        outfitter.setShipData(heavyShip);
+
+        // Simulate Arena inventory drift: server actually has 1x hiddenServerArmor (15t) + 1x irLauncher (5t) -> only 10t left!
+        // Client initially thinks 25t is free, sends buy(quantity=25), server rejects and syncs installedOutfits;
+        // Outfitter must reconcile installedOutfits, load hiddenServerArmor mass, and retry with quantity=10!
+        const calls: Array<{ action: string; itemId: string; quantity?: number }> = [];
+        let firstCall = true;
+        spyOn(outfitter as any, 'executeCombatShopTransaction').and.callFake(
+            async (action: string, itemId: string, _outfits: unknown, _label: string, quantity?: number) => {
+                calls.push({ action, itemId, ...(quantity !== undefined ? { quantity } : {}) });
+                const qty = quantity ?? 1;
+                if (firstCall && qty > 10) {
+                    firstCall = false;
+                    // Simulates combatShopTransaction's sync receipt reconciling installedOutfits
+                    playerState.installedOutfits = { 'nova:134': 1, 'nova:180': 1 };
+                    return { ok: false, error: new Error('No outfit capacity') };
+                }
+                playerState.credits -= 100 * qty;
+                playerState.combatResources = {
+                    ...playerState.combatResources!,
+                    ammo: { ...playerState.combatResources!.ammo, [itemId]: (playerState.combatResources!.ammo[itemId] ?? 0) + qty },
+                };
+                return { ok: true, result: { balance: playerState.combatResources, credits: playerState.credits } };
+            },
+        );
+
+        const resultPromise = outfitter.show(new Map([['nova:134', { count: 1 }]]));
+        await new Promise(resolve => setTimeout(resolve, 20));
+
+        await (outfitter as any).refillAmmo();
+        expect(calls).toEqual([
+            { action: 'buy', itemId: 'nova:135', quantity: 25 },
+            { action: 'buy', itemId: 'nova:135', quantity: 10 },
+        ]);
+        expect(playerState.combatResources!.ammo['nova:135']).toBe(10);
+
+        // Partial credits cap: only 250 cr left -> buys exact 2 missiles in 1 batch
+        calls.length = 0;
+        heavyShip.physics.freeMass = 100;
+        playerState.credits = 250;
+        await (outfitter as any).refillAmmo();
+        expect(calls).toEqual([{ action: 'buy', itemId: 'nova:135', quantity: 2 }]);
+        expect(playerState.combatResources!.ammo['nova:135']).toBe(12);
+
+        // Story Co-op !O<self> availabilityNCB on buyOutfit(5) must NOT bulk-bypass and only buys 1!
+        const uniqueOutfit: OutfitData = {
+            ...getDefaultOutfitData(),
+            id: 'nova:185',
+            name: 'Unique Token',
+            price: 100,
+            max: 10,
+            displayWeight: 10,
+            techLevel: 0,
+            availabilityNCB: '!O185',
+            physics: { freeMass: 0 },
+        };
+        gameData.data.Outfit.map.set(uniqueOutfit.id, uniqueOutfit);
+        Object.defineProperty(gameData, 'ids', {
+            configurable: true,
+            get: async () => ({
+                ...await baseIds.call(gameData),
+                Ship: [heavyShip.id],
+                Outfit: [irLauncher.id, bigIrMissile.id, uniqueOutfit.id],
+            }),
+        });
+        const storyState: PlayerState = {
+            ...createInitialPlayerState(),
+            gameMode: 'story',
+            shipId: heavyShip.id,
+            credits: 10_000,
+        };
+        const storyOutfitter = new Outfitter(gameData as any, controlEvents);
+        storyOutfitter.setPlanetData(planet);
+        storyOutfitter.setPlayerState(storyState);
+        storyOutfitter.setShipData(heavyShip);
+        const storyPromise = storyOutfitter.show(new Map());
+        await new Promise(resolve => setTimeout(resolve, 20));
+
+        expect((storyOutfitter as any).itemGrid.selectId('nova:185')).toBe(true);
+        await (storyOutfitter as any).buyOutfit(5);
+        expect(storyState.credits).toBe(9_900); // Only 1 unit bought!
+
+        (storyOutfitter as any).done();
+        const storyFinal = await storyPromise;
+        expect(storyFinal.get('nova:185')?.count).toBe(1);
+
+        (outfitter as any).done();
+        await resultPromise;
     });
 });

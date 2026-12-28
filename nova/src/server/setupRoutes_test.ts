@@ -7,7 +7,9 @@ import { getDefaultShipData } from 'novadatainterface/ShipData';
 import { getDefaultPlanetData } from 'novadatainterface/PlanetData';
 import { getDefaultSystemData } from 'novadatainterface/SystemData';
 import { getDefaultMissionData } from 'novadatainterface/MissionData';
-import { combatLedger } from '../nova_plugin/combat_resources';
+import { getDefaultOutfitData } from 'novadatainterface/OutfitData';
+import { getDefaultProjectileWeaponData } from 'novadatainterface/WeaponData';
+import { combatLedger, MAX_SHOP_BATCH_QUANTITY } from '../nova_plugin/combat_resources';
 import { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
 import { createInitialPlayerState } from '../nova_plugin/player_state';
 import { BunServer } from './bun_runtime';
@@ -271,6 +273,111 @@ describe('/player/state', () => {
         });
         expect(response.status).toBe(409);
         expect(await playerStore.get('pilot')).toBeUndefined();
+    });
+
+    it('routes bulk buy and sell quantities over /player/combat/shop and rejects excessive quantities with 400', async () => {
+        const missileWeapon = {
+            ...getDefaultProjectileWeaponData(),
+            id: 'nova:134',
+            name: 'IR Missile',
+            ammoType: ['outfit', 'nova:135'] as ['outfit', string],
+        };
+        const missileAmmo = {
+            ...getDefaultOutfitData(),
+            id: 'nova:135',
+            name: 'IR Missiles',
+            price: 100,
+            max: 50,
+            flags: 0,
+            techLevel: 0,
+            displayWeight: 1,
+            availabilityNCB: '',
+            physics: { freeMass: 1 },
+        };
+        gameData.data.Ship.map.set('nova:128', {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            fuelCapacity: 300,
+            physics: { ...getDefaultShipData().physics, freeMass: 100 },
+            outfits: {},
+        });
+        gameData.data.Planet.map.set('port', {
+            ...getDefaultPlanetData(),
+            id: 'port',
+            canLand: true,
+            inhabited: true,
+            hasOutfitter: true,
+            techLevel: 10,
+            position: [0, 0],
+        });
+        gameData.data.System.map.set('nova:130', { ...getDefaultSystemData(), id: 'nova:130', planets: ['port'] });
+        gameData.data.Weapon.map.set(missileWeapon.id, missileWeapon);
+        gameData.data.Outfit.map.set(missileAmmo.id, missileAmmo);
+        const baseIds = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(gameData), 'ids')!.get!;
+        Object.defineProperty(gameData, 'ids', {
+            get: async () => ({
+                ...await baseIds.call(gameData),
+                Weapon: [missileWeapon.id],
+                Outfit: [missileAmmo.id],
+                Planet: ['port'],
+                System: ['nova:130'],
+                Ship: ['nova:128'],
+            }),
+        });
+
+        const authority = await combatLedger(playerStore, gameData).get('pilot');
+        authority.position = [0, 0];
+        authority.system = 'nova:130';
+        const state = {
+            ...createInitialPlayerState(),
+            credits: 10_000,
+            combatResources: { ...authority.balance, ammo: { ...authority.balance.ammo } },
+        };
+        const post = (body: unknown) => fetch(`${baseUrl}/player/combat/shop`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        });
+
+        // Open spaceport
+        const openResp = await post({
+            token: 'pilot', action: 'open', planet: 'port',
+            revision: state.combatResources.revision, state,
+        });
+        expect(openResp.status).toBe(200);
+        const openReceipt = await openResp.json() as { balance: typeof state.combatResources; credits: number };
+        state.combatResources = openReceipt.balance;
+        state.credits = openReceipt.credits;
+
+        // Quantity above MAX_SHOP_BATCH_QUANTITY rejected immediately with 400
+        const tooBig = await post({
+            token: 'pilot', action: 'buy', planet: 'port', item: missileAmmo.id,
+            quantity: MAX_SHOP_BATCH_QUANTITY + 1,
+            revision: state.combatResources.revision, state,
+        });
+        expect(tooBig.status).toBe(400);
+
+        // Bulk buy 15 missiles over HTTP
+        const buyResp = await post({
+            token: 'pilot', action: 'buy', planet: 'port', item: missileAmmo.id,
+            quantity: 15,
+            revision: state.combatResources.revision, state,
+        });
+        expect(buyResp.status).toBe(200);
+        const buyReceipt = await buyResp.json() as { balance: typeof state.combatResources; credits: number };
+        expect(buyReceipt.balance.ammo[missileAmmo.id]).toBe(15);
+        expect(buyReceipt.credits).toBe(8_500);
+        state.combatResources = buyReceipt.balance;
+        state.credits = buyReceipt.credits;
+
+        // Bulk sell 6 missiles over HTTP
+        const sellResp = await post({
+            token: 'pilot', action: 'sell', planet: 'port', item: missileAmmo.id,
+            quantity: 6,
+            revision: state.combatResources.revision, state,
+        });
+        expect(sellResp.status).toBe(200);
+        const sellReceipt = await sellResp.json() as { balance: typeof state.combatResources; credits: number };
+        expect(sellReceipt.balance.ammo[missileAmmo.id]).toBe(9);
+        expect(sellReceipt.credits).toBe(8_650);
     });
 
     it('does not let HTTP snapshots seed or refill combat balances', async () => {

@@ -651,6 +651,23 @@ EOF
         bash "$repo_root/deploy/novajs-updater.sh" >/dev/null
     assert_not_contains "$docker_log" 'image prune'
 
+    # 4. Omitting NOVA_IMAGE_PRUNE_UNTIL falls back to default 24h prune window
+    : >"$docker_log"
+    grep -v '^NOVA_IMAGE_PRUNE_UNTIL=' "${deploy_dir}/.env" >"${deploy_dir}/.env.tmp"
+    mv "${deploy_dir}/.env.tmp" "${deploy_dir}/.env"
+    env -u NOVA_IMAGE_PRUNE_UNTIL \
+        PATH="${fake_bin}:${PATH}" \
+        NOVA_DEPLOY_DIR="$deploy_dir" \
+        NOVA_ENV_FILE="${deploy_dir}/.env" \
+        NOVA_UPDATER_LOCK_FILE="$lock_file" \
+        NOVA_SYSTEMD_DIR="$systemd_dir" \
+        NOVA_HEALTH_ATTEMPTS=1 \
+        NOVA_HEALTH_SLEEP_SECONDS=0 \
+        NEW_DIGEST="$new_digest" \
+        DOCKER_LOG="$docker_log" \
+        bash "$repo_root/deploy/novajs-updater.sh" >/dev/null
+    assert_contains "$docker_log" 'image prune --all --force --filter until=24h'
+
     ((tests_run += 1))
 }
 
