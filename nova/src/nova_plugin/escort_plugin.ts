@@ -1032,17 +1032,19 @@ export const FollowEscortOwner = new System({
             retreat = entity.components.get(EscortRetreatComponent);
         }
         if (retreat) {
-            // Break off combat completely and burn straight for the nearest safe hub!
-            if (combatTarget) {
-                combatTarget.target = undefined;
-            }
-            const weapons = entity.components.get(WeaponsStateComponent);
-            if (weapons) {
-                for (const st of weapons.values()) {
-                    st.firing = false;
+            const rlDrivingRetreat = entity.components.has(EscortRlControlledComponent);
+            if (!rlDrivingRetreat) {
+                // Coast is clear (or RL disabled): break off combat and burn straight for the nearest safe hub!
+                if (combatTarget) {
+                    combatTarget.target = undefined;
+                }
+                const weapons = entity.components.get(WeaponsStateComponent);
+                if (weapons) {
+                    for (const st of weapons.values()) {
+                        st.firing = false;
+                    }
                 }
             }
-            entity.components.delete(EscortRlControlledComponent);
             if (hold) {
                 entity.components.delete(HoldPositionComponent);
             }
@@ -1053,6 +1055,7 @@ export const FollowEscortOwner = new System({
             const nowSim = time?.time ?? Date.now();
             const timedOut = nowSim - retreat.startedAt >= ESCORT_RETREAT_MAX_DURATION_MS;
             if (distToHub <= ESCORT_RETREAT_DOCK_RADIUS || timedOut) {
+                entity.components.delete(EscortRlControlledComponent);
                 // Surviving escort reached the safe hub! Persist its exact surviving HP & outfits
                 // and mark it docked at that hub's Fleet Hangar.
                 const dockWallMs = Date.now();
@@ -1099,12 +1102,14 @@ export const FollowEscortOwner = new System({
                 entities.delete(escortUuid);
                 return;
             }
-            steerTowardPoint(
-                movement,
-                new Position(retreat.targetX, retreat.targetY),
-                physics,
-                { tolerance: 25, stopTurnWhenIdle: false },
-            );
+            if (!rlDrivingRetreat) {
+                steerTowardPoint(
+                    movement,
+                    new Position(retreat.targetX, retreat.targetY),
+                    physics,
+                    { tolerance: 25, stopTurnWhenIdle: false },
+                );
+            }
             return;
         }
         // Keep live escort shield/armor/outfits mirrored onto owner authority in memory

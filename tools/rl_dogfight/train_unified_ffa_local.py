@@ -1840,7 +1840,7 @@ def run_phase1_ppo(
             vs_ema_np = np.zeros(N, dtype=np.float32)
             need_full_critic = bool(args.stratified_r2d2 or args.hl_gauss or args.dtvb_smdp)
             z_all_cache = torch.empty((N, UNIFIED_TRUNK_IN), dtype=torch.float32) if need_full_critic else None
-            c_eval_bs = 4096 if device.type == "mps" else 2048
+            c_eval_bs = 8192 if device.type == "cuda" else (4096 if device.type == "mps" else 2048)
             for s in range(0, N, c_eval_bs):
                 e = min(N, s + c_eval_bs)
                 obs_b = obs_t[s:e].to(device)
@@ -1932,7 +1932,7 @@ def run_phase1_ppo(
                 c_z_src, c_g_src, c_rf_src, c_rs_src = z_all_cache, gru_t, ret_t, ret_slow_t
                 c_ph_src = phase_oh_t if model.use_phase_critic else None
             n_c_tot = c_z_src.shape[0]
-            c_bs = 4096 if device.type == "mps" else 2048
+            c_bs = 8192 if device.type == "cuda" else (4096 if device.type == "mps" else 2048)
             n_c_ep = 3 if (is_critic_warmup and model.hl_gauss) else (2 if model.hl_gauss else 1)
             c_loss_acc = 0.0
             c_steps = 0
@@ -2114,7 +2114,7 @@ def run_phase1_ppo(
                     anc_tlg_sel = torch.cat(anc_tlg_chunks, dim=0) if anc_tlg_chunks else None
 
         mb_seqs = max(8, args.minibatch_size // T)
-        mb_stage1 = max(mb_seqs, 128 if device.type == "mps" else mb_seqs)
+        mb_stage1 = max(mb_seqs, 256 if device.type == "cuda" else (128 if device.type == "mps" else mb_seqs))
         pi_loss_sum = 0.0
         vf_loss_sum = 0.0
         dk_loss_sum = 0.0
@@ -3043,7 +3043,7 @@ def main():
     ap.add_argument("--min-scale", type=float, default=0.015)
     ap.add_argument("--max-scale", type=float, default=24.0)
     ap.add_argument("--max-scale-med-ratio", type=float, default=0.0)
-    ap.add_argument("--device", type=str, default="auto", choices=("auto", "mps", "cpu"))
+    ap.add_argument("--device", type=str, default="auto", choices=("auto", "cuda", "mps", "cpu"))
     ap.add_argument("--tau-lam-adv", type=float, default=9.0)
     ap.add_argument("--tau-lam-ret-fast", type=float, default=15.0)
     ap.add_argument("--tau-lam-ret-slow", type=float, default=35.0)
@@ -3066,7 +3066,12 @@ def main():
     torch.set_num_threads(1)
     torch.manual_seed(42)
     np.random.seed(42)
-    if args.device == "mps" or (args.device == "auto" and torch.backends.mps.is_available()):
+    if args.device == "cuda" or (args.device == "auto" and torch.cuda.is_available()):
+        train_device = torch.device("cuda")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
+    elif args.device == "mps" or (args.device == "auto" and torch.backends.mps.is_available()):
         train_device = torch.device("mps")
     else:
         train_device = torch.device("cpu")

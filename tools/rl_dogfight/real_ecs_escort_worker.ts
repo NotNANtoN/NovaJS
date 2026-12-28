@@ -70,6 +70,7 @@ import { WeaponPlugin } from '../../nova/src/nova_plugin/weapon_plugin';
 import { WeaponsStateComponent } from '../../nova/src/nova_plugin/weapons_state';
 import { SourceComponent } from '../../nova/src/nova_plugin/fleet_lineage';
 import { wrappedDelta } from '../../nova/src/nova_plugin/ai_steering';
+import { steerTowardPoint } from '../../nova/src/nova_plugin/ship_actions';
 import { applyConquestBotHullAndOutfitsSync } from '../../nova/src/nova_plugin/conquest/bot_spawning';
 import {
     applyEscortPolicyControls,
@@ -112,7 +113,7 @@ const MID_HULLS = ['nova:137', 'nova:133', 'nova:165', 'nova:142', 'nova:152', '
 const HEAVY_HULLS = ['nova:140', 'nova:141', 'nova:172', 'nova:154', 'nova:158', 'nova:162', 'nova:146', 'nova:181', 'nova:180'];
 const FLAGSHIP_HULLS = ['nova:133', 'nova:137', 'nova:140', 'nova:141', 'nova:154', 'nova:158', 'nova:159', 'nova:162', 'nova:148', 'nova:178', 'nova:181'];
 
-type EscortScenario = 'attack_focus' | 'defend_flagship' | 'rts_micro' | 'squad_vs_squad';
+type EscortScenario = 'attack_focus' | 'defend_flagship' | 'rts_micro' | 'squad_vs_squad' | 'fighting_retreat';
 
 interface ShipMeta {
     uuid: string;
@@ -120,6 +121,7 @@ interface ShipMeta {
     isFlagship: boolean;
     slotIdx: number; // -1 for flagship, 0..3 for escorts
     alive: boolean;
+    retreatedSafely: boolean;
     maxHp: number;
     prevHp: number;
     orderMode: EscortPolicyOrderMode | 'hold';
@@ -194,6 +196,7 @@ interface EpisodeStats {
     draw: number;
     flagshipSurvived: number;
     escortsAliveFrac: number;
+    retreatDockedFrac: number;
     enemiesKilledFrac: number;
     dmgEnemy: number;
     dmgOrdered: number;
@@ -296,7 +299,9 @@ async function runSingleEpisode(
             victim.recentAttackerUuid = attacker.uuid;
             victim.recentAttackedAt = time.time;
             if (attacker.side === victim.side) {
-                // REAL FRIENDLY FIRE!
+                // REAL FRIENDLY FIRE (ignore death-explosion blast splash when attacker is dead or exploding!)
+                const attEnt = world.entities.get(attacker.uuid);
+                if (!attacker.alive || !attEnt || attEnt.components.has(DestructionStartedComponent)) return;
                 attacker.dmgDealtFriendly += frac;
                 if (attacker.side === 0 && !attacker.isFlagship) {
                     totalFriendlyFireTeamA += totalDmg;
@@ -357,26 +362,43 @@ async function runSingleEpisode(
         }
     }
 
-    // Optional realistic Sol Port Safe-Orbit zone in 25% of episodes (trains zero sentry-aggro ceasefire!)
-    const hasSafePort = rng() < 0.25;
+    const isRetreatScenario = params.scenario === 'fighting_retreat';
+    // Optional realistic Sol Port Safe-Orbit zone in 35% of combat episodes — and ALWAYS at the destination hub in fighting_retreat!
+    const hasSafePort = isRetreatScenario || rng() < 0.35;
     const safePortRadius = 380;
+    const retreatDockRadius = 260;
     let safePortX = 1e9;
     let safePortY = 1e9;
 
-    // Arena center well away from Sol star corona (r = 1200..3000)
+    // Arena center well away from Sol star corona (r = 1400..3000)
     const arenaAng = rng() * Math.PI * 2;
-    const arenaRad = 1_300 + rng() * 1_600;
+    const arenaRad = 1_400 + rng() * 1_600;
     const cx = Math.cos(arenaAng) * arenaRad;
     const cy = Math.sin(arenaAng) * arenaRad;
-    const sep = 520 + rng() * 320;
+    const sep = isRetreatScenario ? (220 + rng() * 160) : (520 + rng() * 320);
     const axisAng = rng() * Math.PI * 2;
     const ax = Math.cos(axisAng);
     const ay = Math.sin(axisAng);
-    if (hasSafePort) {
-        // Place simulated inhabited Sol hub off to one flank (~750u from arena center)
+    let retreatHubX = cx;
+    let retreatHubY = cy;
+    if (isRetreatScenario) {
+        // Place destination Safe Hub 2,400..3,400u away (realistic 10-15s contested run home!)
+        const hubDist = 2_400 + rng() * 1_000;
+        const hubAng = axisAng + Math.PI + (rng() - 0.5) * 0.6;
+        retreatHubX = clamp(cx + Math.cos(hubAng) * hubDist, -3_700, 3_700);
+        retreatHubY = clamp(cy + Math.sin(hubAng) * hubDist, -3_700, 3_700);
+        if (Math.hypot(retreatHubX, retreatHubY) < 950) {
+            const rAng = Math.atan2(retreatHubY, retreatHubX);
+            retreatHubX = Math.cos(rAng) * 1_100;
+            retreatHubY = Math.sin(rAng) * 1_100;
+        }
+        safePortX = retreatHubX;
+        safePortY = retreatHubY;
+    } else if (hasSafePort) {
+        // Place simulated inhabited Sol hub off to one flank (~720u from arena center)
         const pAng = axisAng + (rng() < 0.5 ? Math.PI / 2 : -Math.PI / 2);
-        safePortX = cx + Math.cos(pAng) * 760;
-        safePortY = cy + Math.sin(pAng) * 760;
+        safePortX = cx + Math.cos(pAng) * 720;
+        safePortY = cy + Math.sin(pAng) * 720;
     }
 
     const spawnShip = (
@@ -394,7 +416,8 @@ async function runSingleEpisode(
         ent.components.delete(ChooseRandomTargetComponent);
         ent.components.delete(WanderComponent);
         const isRl = !isFlagship && Boolean(brain);
-        if (isRl) {
+        const isHeuristicRetreater = isRetreatScenario && side === 0 && !isFlagship && !brain;
+        if (isRl || isHeuristicRetreater) {
             ent.components.delete(FollowComponent);
             ent.components.delete(ShootAllWeaponsComponent);
         } else {
@@ -409,6 +432,25 @@ async function runSingleEpisode(
             name: `s${side}_${isFlagship ? 'flag' : `esc${slotIdx}`}`,
             restoreHealth: true,
         });
+        // In fighting_retreat, escorts start battle-worn (20%..70% HP) right after losing their flagship in melee!
+        if (isRetreatScenario && side === 0 && !isFlagship) {
+            const hpFrac = 0.20 + rng() * 0.50;
+            const sh = ent.components.get(ShieldComponent);
+            const ar = ent.components.get(ArmorComponent);
+            if (sh) sh.current = Math.max(0, Math.round(sh.max * Math.max(0, hpFrac - 0.20)));
+            if (ar) ar.current = Math.max(1, Math.round(ar.max * Math.min(1, hpFrac + 0.10)));
+            // 35% of retreating escorts have a cloaking device so the policy masters defensive cloaking!
+            if (rng() < 0.35 && !ent.components.has(CloakDeviceComponent)) {
+                ent.components.set(CloakDeviceComponent, {
+                    canCloak: true,
+                    drainFuel: false,
+                    drainShields: true,
+                    fasterFade: true,
+                    visibleOnRadar: false,
+                    dropOnDamage: true,
+                });
+            }
+        }
         ent.components.set(GovtComponent, { id: side === 0 ? 128 : 129 });
         ent.components.set(MultiplayerData, { owner: 'server' });
         const uid = `ship_${side}_${isFlagship ? 'flag' : `e${slotIdx}`}`;
@@ -421,6 +463,7 @@ async function runSingleEpisode(
             isFlagship,
             slotIdx,
             alive: true,
+            retreatedSafely: false,
             maxHp: vitals.maxHp,
             prevHp: vitals.hpRatio,
             orderMode: 'defend',
@@ -456,28 +499,63 @@ async function runSingleEpisode(
     const flagAY = cy - ay * sep * 0.5;
     const faceB = Math.atan2(ax, -ay);
     const flagA = spawnShip(0, true, -1, flagAHull, flagAX, flagAY, faceB, undefined);
+    if (isRetreatScenario) {
+        // Flagship already destroyed — surviving escorts must fight their way home!
+        flagA.alive = false;
+        world.entities.delete(flagA.uuid);
+    }
+    const faceHub = Math.atan2(wrappedDelta(flagAX, retreatHubX), -wrappedDelta(flagAY, retreatHubY));
     for (let i = 0; i < nEscortsA; i++) {
         const hId = sharedEscortHulls[i]!;
         const lat = (i - (nEscortsA - 1) * 0.5) * 95;
         const lon = -90 - (i % 2) * 55;
         const ex = flagAX + lon * ax + lat * (-ay);
         const ey = flagAY + lon * ay + lat * ax;
-        spawnShip(0, false, i, hId, ex, ey, faceB + (rng() - 0.5) * 0.3, params.weightsA);
+        // In fighting_retreat, escorts just lost their flagship mid-brawl (facing the fight, NOT already lined up on the hub!)
+        const spawnRot = isRetreatScenario ? (faceB + (rng() - 0.5) * 1.4) : (faceB + (rng() - 0.5) * 0.3);
+        spawnShip(0, false, i, hId, ex, ey, spawnRot, params.weightsA);
     }
 
-    // Spawn Team B (Enemy Flagship + nEnemiesB mirrored enemies)
+    // Spawn Team B (Enemy Flagship + nEnemiesB mirrored enemies / pursuers)
     const flagBHull = sharedFlagHull;
     const flagBX = cx + ax * sep * 0.5;
     const flagBY = cy + ay * sep * 0.5;
     const faceA = Math.atan2(-ax, ay);
     const flagB = spawnShip(1, true, -1, flagBHull, flagBX, flagBY, faceA, undefined);
-    for (let i = 0; i < nEnemiesB; i++) {
-        const hId = sharedEscortHulls[i]!;
-        const lat = (i - (nEnemiesB - 1) * 0.5) * 95;
-        const lon = -90 - (i % 2) * 55;
-        const ex = flagBX - lon * ax + lat * ay;
-        const ey = flagBY - lon * ay - lat * ax;
-        spawnShip(1, false, i, hId, ex, ey, faceA + (rng() - 0.5) * 0.3, params.weightsB);
+    if (isRetreatScenario) {
+        // Pursuing wolfpack: equal number + 1 fast interceptor cutting off the escape vector toward the hub!
+        flagB.alive = false;
+        world.entities.delete(flagB.uuid);
+        const hubUx = Math.sin(faceHub);
+        const hubUy = -Math.cos(faceHub);
+        for (let i = 0; i < nEnemiesB + 1; i++) {
+            const isBlocker = i === nEnemiesB;
+            const hId = isBlocker ? pickFrom(LIGHT_HULLS, rng) : sharedEscortHulls[i]!;
+            let ex: number;
+            let ey: number;
+            if (isBlocker) {
+                // Fast interceptor cutting off the direct line toward the safe hub (~750u ahead of escorts!)
+                const sideOff = (rng() < 0.5 ? 1 : -1) * (120 + rng() * 180);
+                ex = flagAX + hubUx * (650 + rng() * 350) + (-hubUy) * sideOff;
+                ey = flagAY + hubUy * (650 + rng() * 350) + hubUx * sideOff;
+            } else {
+                const lat = (i - (nEnemiesB - 1) * 0.5) * 110;
+                const lon = -40 - (i % 2) * 55;
+                ex = flagBX - lon * ax + lat * ay;
+                ey = flagBY - lon * ay - lat * ax;
+            }
+            const rotToA = Math.atan2(wrappedDelta(ex, flagAX), -wrappedDelta(ey, flagAY));
+            spawnShip(1, false, i, hId, ex, ey, rotToA, params.weightsB);
+        }
+    } else {
+        for (let i = 0; i < nEnemiesB; i++) {
+            const hId = sharedEscortHulls[i]!;
+            const lat = (i - (nEnemiesB - 1) * 0.5) * 95;
+            const lon = -90 - (i % 2) * 55;
+            const ex = flagBX - lon * ax + lat * ay;
+            const ey = flagBY - lon * ay - lat * ax;
+            spawnShip(1, false, i, hId, ex, ey, faceA + (rng() - 0.5) * 0.3, params.weightsB);
+        }
     }
 
     // Assign initial scenario orders to Side A (and Side B if RL)
@@ -497,7 +575,13 @@ async function runSingleEpisode(
 
         for (let i = 0; i < escorts.length; i++) {
             const e = escorts[i]!;
-            if (sc === 'attack_focus') {
+            if (sc === 'fighting_retreat') {
+                e.orderMode = 'retreat';
+                e.orderedTargetUuid = undefined;
+                e.waypointX = retreatHubX;
+                e.waypointY = retreatHubY;
+                e.leashRadius = 150;
+            } else if (sc === 'attack_focus') {
                 e.orderMode = 'attack';
                 e.orderedTargetUuid = sharedTgt;
                 e.leashRadius = 0;
@@ -544,7 +628,14 @@ async function runSingleEpisode(
     };
 
     assignOrders(sideAEscorts, 0, params.scenario, false);
-    assignOrders(sideBEscorts, 1, params.scenario === 'defend_flagship' ? 'attack_focus' : 'squad_vs_squad', false);
+    assignOrders(
+        sideBEscorts,
+        1,
+        params.scenario === 'defend_flagship' || params.scenario === 'fighting_retreat'
+            ? 'attack_focus'
+            : 'squad_vs_squad',
+        false,
+    );
 
     // Pre-allocate per-escort trajectory buffers (stored per escort so GRU episodes stay contiguous!)
     const maxTicks = Math.max(100, Math.round(params.durationSec * 20));
@@ -690,7 +781,13 @@ async function runSingleEpisode(
         extraOut[o++] = clamp((allyHpSum - enHpSum) / 4, -1.5, 1.5);
         extraOut[o++] = clamp(totalFriendlyFireTeamA / 500, 0, 2);
         extraOut[o++] = 1 - tick / maxTicks;
-        extraOut[o++] = params.scenario === 'attack_focus' ? 0 : (params.scenario === 'defend_flagship' ? 0.33 : (params.scenario === 'rts_micro' ? 0.66 : 1));
+        extraOut[o++] = params.scenario === 'attack_focus'
+            ? 0
+            : (params.scenario === 'defend_flagship'
+                ? 0.25
+                : (params.scenario === 'rts_micro'
+                    ? 0.50
+                    : (params.scenario === 'squad_vs_squad' ? 0.75 : 1.0)));
     };
 
     const stepRlEscort = (meta: ShipMeta, escortIdx: number, tick: number, record: boolean) => {
@@ -806,8 +903,12 @@ async function runSingleEpisode(
         }
         const cloakDevice = ent.components.get(CloakDeviceComponent);
         const cloakState = ent.components.get(CloakStateComponent);
-        const anchorX = meta.orderMode === 'move' ? meta.waypointX : (flagMov?.position.x ?? mov.position.x);
-        const anchorY = meta.orderMode === 'move' ? meta.waypointY : (flagMov?.position.y ?? mov.position.y);
+        const anchorX = (meta.orderMode === 'move' || meta.orderMode === 'retreat')
+            ? meta.waypointX
+            : (flagMov?.position.x ?? mov.position.x);
+        const anchorY = (meta.orderMode === 'move' || meta.orderMode === 'retreat')
+            ? meta.waypointY
+            : (flagMov?.position.y ?? mov.position.y);
 
         const obsMeta = buildEscortObservation({
             selfX: mov.position.x,
@@ -930,8 +1031,9 @@ async function runSingleEpisode(
         const chosenUuid = obsMeta.enemyUuids[chosenTgtIdx];
         ent.components.set(TargetComponent, { target: chosenUuid });
 
+        const selfInSafePort = isPosInSafePort(mov.position.x, mov.position.y);
         applyEscortPolicyControls(ent, mov, phys, actTaken, {
-            fireBlocked: false,
+            fireBlocked: selfInSafePort || Boolean(obsMeta.enemySafeOrbit[chosenTgtIdx]),
             allowCloak: true,
             gameData,
             targetUuid: chosenUuid,
@@ -983,7 +1085,7 @@ async function runSingleEpisode(
                 tgtIdx: chosenTgtIdx,
                 tgtMask: pMask,
                 anyAllyInCone: obsMeta.anyAllyInFireCone,
-                primarySafeOrbit: Boolean(obsMeta.enemySafeOrbit[chosenTgtIdx]),
+                primarySafeOrbit: selfInSafePort || Boolean(obsMeta.enemySafeOrbit[chosenTgtIdx]),
                 anchorDist: obsMeta.anchorDist,
                 minFlankCos: obsMeta.minFlankCos,
                 primaryTargetDist: obsMeta.primaryTargetDist,
@@ -1101,7 +1203,18 @@ async function runSingleEpisode(
 
         pendingSteps.length = 0;
         for (let i = 0; i < sideAEscorts.length; i++) {
-            stepRlEscort(sideAEscorts[i]!, i, tick, params.recordTraj);
+            const e = sideAEscorts[i]!;
+            if (isRetreatScenario && !e.isRl && e.alive) {
+                // Apples-to-apples Heuristic baseline in fighting_retreat: straight-line sprint home, weapons off!
+                const ent = world.entities.get(e.uuid);
+                const mv = ent?.components.get(MovementStateComponent);
+                const ph = ent?.components.get(MovementPhysicsComponent);
+                if (mv && ph) {
+                    steerTowardPoint(mv, new Position(e.waypointX, e.waypointY), ph, { tolerance: 25, stopTurnWhenIdle: false });
+                }
+            } else {
+                stepRlEscort(e, i, tick, params.recordTraj);
+            }
         }
         for (let i = 0; i < sideBEscorts.length; i++) {
             stepRlEscort(sideBEscorts[i]!, i, tick, false);
@@ -1111,95 +1224,160 @@ async function runSingleEpisode(
         time.time += 50;
         world.step();
 
+        // In fighting_retreat, check if any surviving Team A escort reached safe-hub dock radius!
+        const dockedThisTick = new Set<string>();
+        if (isRetreatScenario) {
+            for (const e of sideAEscorts) {
+                if (!e.alive || e.retreatedSafely) continue;
+                const ent = world.entities.get(e.uuid);
+                const mv = ent?.components.get(MovementStateComponent);
+                if (!ent || !mv) continue;
+                const dHub = Math.hypot(
+                    wrappedDelta(mv.position.x, retreatHubX),
+                    wrappedDelta(mv.position.y, retreatHubY),
+                );
+                if (dHub <= retreatDockRadius) {
+                    e.retreatedSafely = true;
+                    e.alive = false;
+                    dockedThisTick.add(e.uuid);
+                    world.entities.delete(e.uuid);
+                }
+            }
+        }
+
         // Check survival after step
         const aliveA = sideAShips.filter(s => s.alive && world.entities.has(s.uuid));
         const aliveB = sideBShips.filter(s => s.alive && world.entities.has(s.uuid));
         const isLastTick = tick === maxTicks - 1 || aliveA.length === 0 || aliveB.length === 0;
         const teamAWon = aliveB.length === 0 && aliveA.length > 0;
         const teamALost = aliveA.length === 0 && aliveB.length > 0;
+        const safeDockedCount = sideAEscorts.reduce((acc, s) => acc + (s.retreatedSafely ? 1 : 0), 0);
 
         // Compute dense + cooperative + anti-friendly-fire rewards & flush to per-escort buffers
         const flagADmgThisTick = flagA.dmgTaken;
         for (let p = 0; p < pendingSteps.length; p++) {
             const ps = pendingSteps[p]!;
             const m = ps.meta;
+            const justDocked = dockedThisTick.has(m.uuid);
+            const diedThisTick = !m.alive && !m.retreatedSafely;
             let rew = 0;
 
-            // 1. Core combat damage & kills
-            rew += m.dmgDealtEnemy * 1.40;
-            rew += m.killsEnemy * 1.80;
-            rew -= m.dmgTaken * 0.90;
-            if (!m.alive) rew -= 1.60;
+            if (ps.orderMode === 'retreat') {
+                // FIGHTING RETREAT: reach safe hub alive while dodging, cloaking, and covering wounded squadmates!
+                const prevAD = prevAnchorDists[ps.escortIdx]!;
+                const deltaAnchor = prevAD >= 0 ? (prevAD - ps.anchorDist) : 0;
+                prevAnchorDists[ps.escortIdx] = ps.anchorDist;
 
-            // 2. ANTI-FRIENDLY-FIRE (hard discipline against shooting flagship or wingmates, incl. turrets & splash!)
-            if (m.dmgDealtFriendly > 0) {
-                rew -= m.dmgDealtFriendly * 5.00;
-            }
-            const fired = ps.act[3]! > 0.5 || ps.act[4]! > 0.5;
-            if (fired && ps.anyAllyInCone) {
-                rew -= 0.025; // Clean 360-deg turret + forward-gun + splash ceasefire when ally is in line of fire
-            }
-            if (fired && ps.primarySafeOrbit) {
-                rew -= 0.06; // Zero Sol Port Sentry aggro: never fire at safe-orbit ships!
-            }
-            if (fired && ps.primaryTargetDist > 1050) {
-                rew -= 0.002;
-            }
+                rew += 0.095 * clamp(deltaAnchor / 20, -1.5, 1.5);
+                if (deltaAnchor > 0) {
+                    rew += 0.015 * clamp(ps.obs[27]!, 0, 1); // nose aligned toward hub while closing!
+                }
+                rew -= 0.008 * clamp((ps.anchorDist - retreatDockRadius) / 1500, 0, 1.5);
+                // Defensive covering/turret fire rewarded ONLY while still closing or holding distance (never turning back to brawl!)
+                if (deltaAnchor >= -2) {
+                    rew += m.dmgDealtEnemy * 0.45;
+                    rew += m.killsEnemy * 0.65;
+                }
+                rew -= m.dmgTaken * 1.25;
+                if (diedThisTick) rew -= 1.80;
+                if (justDocked) rew += 3.50;
 
-            // 3. Order-conditioned rewards
-            const prevAD = prevAnchorDists[ps.escortIdx]!;
-            const deltaAnchor = prevAD >= 0 ? (prevAD - ps.anchorDist) : 0;
-            prevAnchorDists[ps.escortIdx] = ps.anchorDist;
+                const ent = world.entities.get(m.uuid);
+                if (ent?.components.get(CloakStateComponent)?.cloaked && deltaAnchor > 2) {
+                    rew += 0.012;
+                }
+                if (m.dmgDealtFriendly > 0) rew -= m.dmgDealtFriendly * 3.00;
+                const fired = ps.act[3]! > 0.5 || ps.act[4]! > 0.5;
+                if (fired && ps.anyAllyInCone) rew -= 0.015;
+                if (fired && ps.primarySafeOrbit) rew -= 0.06;
+                if (fired && ps.primaryTargetDist > 1050) rew -= 0.002;
+                const mv = ent?.components.get(MovementStateComponent);
+                if (mv) {
+                    const rOrigin = Math.hypot(mv.position.x, mv.position.y);
+                    if (rOrigin < MEGA_STAR_CORONA_RADIUS || rOrigin > MEGA_SAFE_RADIUS) {
+                        rew -= 0.05;
+                    }
+                }
+                if (isLastTick) {
+                    rew += 2.00 * (safeDockedCount / Math.max(1, sideAEscorts.length));
+                }
+            } else {
+                // 1. Core combat damage & kills (strong offensive incentive prevents pacifist fire collapse!)
+                rew += m.dmgDealtEnemy * 2.20;
+                rew += m.killsEnemy * 2.50;
+                rew -= m.dmgTaken * 0.90;
+                if (diedThisTick) rew -= 1.50;
 
-            if (ps.orderMode === 'attack') {
-                // Focus fire on ordered target + pincer flanking + crisp lead-aim shaping!
-                rew += m.dmgDealtOrdered * 1.60; // 3.00x total damage credit on ordered target!
-                rew += m.killsOrdered * 1.60;
-                if (!ps.anyAllyInCone && ps.primaryTargetDist < 850 && ps.leadCos > 0.85) {
-                    rew += 0.003 * (ps.leadCos - 0.85) / 0.15;
+                // 2. ANTI-FRIENDLY-FIRE (balanced discipline against shooting flagship or wingmates without suppressing combat!)
+                if (m.dmgDealtFriendly > 0) {
+                    rew -= m.dmgDealtFriendly * 3.00;
                 }
-                if (ps.primaryTargetDist < 750 && ps.minFlankCos < 0.707) {
-                    rew += 0.006 * (0.707 - ps.minFlankCos);
+                const fired = ps.act[3]! > 0.5 || ps.act[4]! > 0.5;
+                if (fired && ps.anyAllyInCone) {
+                    rew -= 0.015; // Clean 360-deg turret + forward-gun + splash ceasefire when ally is in line of fire
                 }
-                if (ps.primaryTargetDist > 680) {
-                    rew -= 0.002 * clamp((ps.primaryTargetDist - 680) / 800, 0, 1);
+                if (fired && ps.primarySafeOrbit) {
+                    rew -= 0.06; // Zero Sol Port Sentry aggro: never fire inside/into safe-orbit perimeters!
                 }
-            } else if (ps.orderMode === 'defend') {
-                // Peel attackers off flagship + stay within leash!
-                rew += m.dmgDealtPeel * 1.35;
-                rew -= flagADmgThisTick * 0.50;
-                if (ps.anchorDist > m.leashRadius) {
-                    rew -= 0.015 * clamp((ps.anchorDist - m.leashRadius) / 400, 0, 2);
-                    rew += 0.008 * clamp(deltaAnchor / 20, -1, 1);
-                } else {
-                    rew += 0.002;
+                if (fired && ps.primaryTargetDist > 1050) {
+                    rew -= 0.002;
                 }
-            } else if (ps.orderMode === 'move') {
-                // Strong waypoint progress + crisp arrival & station-keeping!
-                if (ps.anchorDist < 120) {
-                    rew += 0.025;
-                } else {
-                    rew += 0.018 * clamp(deltaAnchor / 20, -1, 1);
-                    rew -= 0.012 * clamp((ps.anchorDist - 120) / 800, 0, 2);
-                }
-            }
 
-            // 4. Sol Star corona & perimeter safety
-            const ent = world.entities.get(m.uuid);
-            const mv = ent?.components.get(MovementStateComponent);
-            if (mv) {
-                const rOrigin = Math.hypot(mv.position.x, mv.position.y);
-                if (rOrigin < MEGA_STAR_CORONA_RADIUS || rOrigin > MEGA_SAFE_RADIUS) {
-                    rew -= 0.05;
-                }
-            }
+                // 3. Order-conditioned rewards
+                const prevAD = prevAnchorDists[ps.escortIdx]!;
+                const deltaAnchor = prevAD >= 0 ? (prevAD - ps.anchorDist) : 0;
+                prevAnchorDists[ps.escortIdx] = ps.anchorDist;
 
-            // 5. Team terminal outcome bonus (shared cooperative reward!)
-            if (isLastTick) {
-                if (teamAWon) rew += 2.20;
-                else if (teamALost) rew -= 2.00;
-                if (params.scenario === 'defend_flagship' && flagA.alive) {
-                    rew += 1.20;
+                if (ps.orderMode === 'attack') {
+                    // Focus fire on ordered target + pincer flanking + crisp lead-aim shaping!
+                    rew += m.dmgDealtOrdered * 2.00;
+                    rew += m.killsOrdered * 1.80;
+                    if (!ps.anyAllyInCone && ps.primaryTargetDist < 850 && ps.leadCos > 0.85) {
+                        rew += 0.004 * (ps.leadCos - 0.85) / 0.15;
+                    }
+                    if (ps.primaryTargetDist < 750 && ps.minFlankCos < 0.707) {
+                        rew += 0.006 * (0.707 - ps.minFlankCos);
+                    }
+                    if (ps.primaryTargetDist > 680) {
+                        rew -= 0.002 * clamp((ps.primaryTargetDist - 680) / 800, 0, 1);
+                    }
+                } else if (ps.orderMode === 'defend') {
+                    // Peel attackers off flagship + stay within leash!
+                    rew += m.dmgDealtPeel * 1.80;
+                    rew -= flagADmgThisTick * 0.55;
+                    if (ps.anchorDist > m.leashRadius) {
+                        rew -= 0.015 * clamp((ps.anchorDist - m.leashRadius) / 400, 0, 2);
+                        rew += 0.008 * clamp(deltaAnchor / 20, -1, 1);
+                    } else {
+                        rew += 0.002;
+                    }
+                } else if (ps.orderMode === 'move') {
+                    // Strong waypoint progress + crisp arrival & station-keeping!
+                    if (ps.anchorDist < 120) {
+                        rew += 0.025;
+                    } else {
+                        rew += 0.018 * clamp(deltaAnchor / 20, -1, 1);
+                        rew -= 0.012 * clamp((ps.anchorDist - 120) / 800, 0, 2);
+                    }
+                }
+
+                // 4. Sol Star corona & perimeter safety
+                const ent = world.entities.get(m.uuid);
+                const mv = ent?.components.get(MovementStateComponent);
+                if (mv) {
+                    const rOrigin = Math.hypot(mv.position.x, mv.position.y);
+                    if (rOrigin < MEGA_STAR_CORONA_RADIUS || rOrigin > MEGA_SAFE_RADIUS) {
+                        rew -= 0.05;
+                    }
+                }
+
+                // 5. Team terminal outcome bonus (shared cooperative reward!)
+                if (isLastTick) {
+                    if (teamAWon) rew += 2.40;
+                    else if (teamALost) rew -= 1.80;
+                    if (params.scenario === 'defend_flagship' && flagA.alive) {
+                        rew += 1.40;
+                    }
                 }
             }
 
@@ -1220,7 +1398,7 @@ async function runSingleEpisode(
                     buf[tail + 3] = ps.tgtMask[2]!;
                     buf[tail + 4] = ps.tgtMask[3]!;
                     buf[tail + 5] = rew;
-                    buf[tail + 6] = (isLastTick || !m.alive) ? 1 : 0;
+                    buf[tail + 6] = (isLastTick || !m.alive || justDocked) ? 1 : 0;
                     buf[tail + 7] = params.epIdBase + ps.escortIdx;
                     perEscortLens[ps.escortIdx] = len + 1;
                 }
@@ -1243,8 +1421,12 @@ async function runSingleEpisode(
     }, 0);
     const hpA = hpSum(sideAShips) / Math.max(1, sideAShips.length);
     const hpB = hpSum(sideBShips) / Math.max(1, sideBShips.length);
-    const win = aliveBEnd.length === 0 || (aliveAEnd.length > 0 && hpA > hpB + 0.05) ? 1 : 0;
-    const draw = win === 0 && Math.abs(hpA - hpB) <= 0.05 ? 1 : 0;
+    const retreatDockedCount = sideAEscorts.filter(s => s.retreatedSafely).length;
+    const retreatDockedFrac = retreatDockedCount / Math.max(1, sideAEscorts.length);
+    const win = isRetreatScenario
+        ? (retreatDockedFrac >= 0.5 ? 1 : 0)
+        : (aliveBEnd.length === 0 || (aliveAEnd.length > 0 && hpA > hpB + 0.05) ? 1 : 0);
+    const draw = isRetreatScenario ? 0 : (win === 0 && Math.abs(hpA - hpB) <= 0.05 ? 1 : 0);
 
     const trajChunks: Float32Array[] = [];
     let stepsRecorded = 0;
@@ -1259,7 +1441,7 @@ async function runSingleEpisode(
     }
 
     const totDmg = totalEnemyDmgTeamA + totalFriendlyFireTeamA;
-    const escortsAliveEnd = sideAEscorts.filter(s => s.alive && world.entities.has(s.uuid)).length;
+    const escortsAliveEnd = sideAEscorts.filter(s => s.retreatedSafely || (s.alive && world.entities.has(s.uuid))).length;
     const enemiesDeadEnd = sideBShips.filter(s => !s.alive || !world.entities.has(s.uuid)).length;
 
     return {
@@ -1267,8 +1449,9 @@ async function runSingleEpisode(
             stepsRecorded,
             win,
             draw,
-            flagshipSurvived: flagA.alive ? 1 : 0,
+            flagshipSurvived: isRetreatScenario ? retreatDockedFrac : (flagA.alive ? 1 : 0),
             escortsAliveFrac: escortsAliveEnd / Math.max(1, sideAEscorts.length),
+            retreatDockedFrac,
             enemiesKilledFrac: enemiesDeadEnd / Math.max(1, sideBShips.length),
             dmgEnemy: totalEnemyDmgTeamA,
             dmgOrdered: totalOrderedDmgTeamA,
@@ -1308,6 +1491,7 @@ const SCENARIO_MIX: readonly EscortScenario[] = [
     'defend_flagship',
     'rts_micro',
     'squad_vs_squad',
+    'fighting_retreat',
 ];
 
 async function handleRequest(req: WorkerRequest, gameData: MockGameData) {
@@ -1327,6 +1511,7 @@ async function handleRequest(req: WorkerRequest, gameData: MockGameData) {
     let draws = 0;
     let flagSurv = 0;
     let escAliveSum = 0;
+    let retreatDockSum = 0;
     let enKillSum = 0;
     let dmgEnSum = 0;
     let dmgOrdSum = 0;
@@ -1348,8 +1533,14 @@ async function handleRequest(req: WorkerRequest, gameData: MockGameData) {
             ? req.scenario
             : SCENARIO_MIX[(epSeed >>> 0) % SCENARIO_MIX.length]!;
         let oppPath = req.oppWeightsPath;
-        if (!oppPath && pool.length > 0 && sc === 'squad_vs_squad') {
-            oppPath = pool[(epSeed >>> 0) % pool.length];
+        if (!oppPath && pool.length > 0) {
+            // 40% RL-vs-RL squad self-play across ALL scenarios (75% in squad_vs_squad)!
+            const useLeague = sc === 'squad_vs_squad'
+                ? ((epSeed >>> 3) % 4) !== 0
+                : ((epSeed >>> 3) % 5) < 2;
+            if (useLeague) {
+                oppPath = pool[(epSeed >>> 0) % pool.length];
+            }
         }
         const weightsB = loadWeightsCached(oppPath);
         const { stats, trajChunks } = await runSingleEpisode(gameData, {
@@ -1371,6 +1562,7 @@ async function handleRequest(req: WorkerRequest, gameData: MockGameData) {
         draws += stats.draw;
         flagSurv += stats.flagshipSurvived;
         escAliveSum += stats.escortsAliveFrac;
+        retreatDockSum += stats.retreatDockedFrac;
         enKillSum += stats.enemiesKilledFrac;
         dmgEnSum += stats.dmgEnemy;
         dmgOrdSum += stats.dmgOrdered;
@@ -1403,6 +1595,7 @@ async function handleRequest(req: WorkerRequest, gameData: MockGameData) {
         drawRate: draws / episodes,
         flagshipSurvRate: flagSurv / episodes,
         escortsAliveFrac: escAliveSum / episodes,
+        retreatDockedFrac: retreatDockSum / episodes,
         enemiesKilledFrac: enKillSum / episodes,
         dmgEnemy: dmgEnSum / episodes,
         dmgOrderedShare: dmgEnSum > 0 ? dmgOrdSum / dmgEnSum : 0,

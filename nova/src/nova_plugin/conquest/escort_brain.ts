@@ -61,7 +61,7 @@ export const ESCORT_ACT_DIM = 6; // [turn, thrust, brake, fire_pri, fire_sec, cl
 export const ESCORT_TGT_DIM = ESCORT_MAX_ENEMIES; // 4 enemy pointer logits
 export const ESCORT_SOFTCAP_DEFAULT = 3.0;
 
-export type EscortPolicyOrderMode = 'defend' | 'attack' | 'move' | 'formation';
+export type EscortPolicyOrderMode = 'defend' | 'attack' | 'move' | 'formation' | 'retreat';
 
 export interface EscortW1A1LayerJson {
     rows: number;
@@ -708,7 +708,7 @@ export function buildEscortObservation(
     out[22] = inp.orderMode === 'defend' ? 1 : 0;
     out[23] = inp.orderMode === 'attack' ? 1 : 0;
     out[24] = inp.orderMode === 'move' ? 1 : 0;
-    out[25] = inp.orderMode === 'formation' ? 1 : 0;
+    out[25] = inp.orderMode === 'retreat' ? 1 : 0;
 
     const adx = wrappedDelta(inp.selfX, inp.anchorX);
     const ady = wrappedDelta(inp.selfY, inp.anchorY);

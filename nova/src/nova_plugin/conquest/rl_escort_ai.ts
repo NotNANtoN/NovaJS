@@ -83,6 +83,8 @@ import rawEscortWeights from './escort_weights.json';
 const ESCORT_RL_EVAL_INTERVAL_MS = 50; // 20 Hz (matches training dt=50ms)
 const ESCORT_RL_DEFEND_ENGAGE_RADIUS = 950;
 const ESCORT_RL_ATTACK_SCAN_RADIUS = 1_600;
+const ESCORT_RL_RETREAT_THREAT_RADIUS = 1_100;
+const ESCORT_RL_RETREAT_DOCK_RADIUS = 260;
 
 interface EscortRlPerEntityState {
     hGru: Float32Array;
@@ -169,31 +171,49 @@ export const RlEscortAiSystem = new System({
             return;
         }
         const owner = entities.get(escort.ownerUuid);
-        if (entity.components.has(EscortRetreatComponent)) {
-            entity.components.delete(EscortRlControlledComponent);
-            stateMap.delete(escortUuid);
-            return;
-        }
-        const ownerContracts = owner?.components.get(EscortRosterComponent)?.contracts
-            ?? owner?.components.get(PlayerStateComponent)?.escorts;
-        if (!owner || !ownerContracts?.some(c => c.id === escort.contractId)) {
-            entity.components.delete(EscortRlControlledComponent);
-            return;
-        }
-        const ownerOrder = owner.components.get(EscortOrderComponent);
-        const effOrder = resolveEffectiveEscortOrder(ownerOrder, escort.contractId);
+        const retreat = entity.components.get(EscortRetreatComponent);
+        let effectiveMode: 'defend' | 'attack' | 'move' | 'retreat';
+        let effectiveTargetUuid: string | undefined;
+        let effectiveWaypoint: readonly [number, number] | undefined;
 
-        // `hold` (V) and `formation` (K) stay deterministic inside FollowEscortOwner
-        if (effOrder.mode === 'hold' || effOrder.mode === 'formation') {
-            entity.components.delete(EscortRlControlledComponent);
-            stateMap.delete(escortUuid);
-            return;
+        if (retreat) {
+            // Hybrid smart fighting retreat: if already at dock radius, let FollowEscortOwner complete docking.
+            const distToHub = Math.hypot(
+                wrappedDelta(movement.position.x, retreat.targetX),
+                wrappedDelta(movement.position.y, retreat.targetY),
+            );
+            if (distToHub <= ESCORT_RL_RETREAT_DOCK_RADIUS) {
+                entity.components.delete(EscortRlControlledComponent);
+                stateMap.delete(escortUuid);
+                return;
+            }
+            effectiveMode = 'retreat';
+            effectiveWaypoint = [retreat.targetX, retreat.targetY];
+        } else {
+            const ownerContracts = owner?.components.get(EscortRosterComponent)?.contracts
+                ?? owner?.components.get(PlayerStateComponent)?.escorts;
+            if (!owner || !ownerContracts?.some(c => c.id === escort.contractId)) {
+                entity.components.delete(EscortRlControlledComponent);
+                return;
+            }
+            const ownerOrder = owner.components.get(EscortOrderComponent);
+            const effOrder = resolveEffectiveEscortOrder(ownerOrder, escort.contractId);
+
+            // `hold` (V) and `formation` (K) stay deterministic inside FollowEscortOwner
+            if (effOrder.mode === 'hold' || effOrder.mode === 'formation') {
+                entity.components.delete(EscortRlControlledComponent);
+                stateMap.delete(escortUuid);
+                return;
+            }
+            effectiveMode = effOrder.mode;
+            effectiveTargetUuid = effOrder.targetUuid;
+            effectiveWaypoint = effOrder.waypoint;
         }
 
-        const ownerPlayer = owner.components.get(PlayerStateComponent);
-        const ownerMov = owner.components.get(MovementStateComponent);
+        const ownerPlayer = owner?.components.get(PlayerStateComponent);
+        const ownerMov = owner?.components.get(MovementStateComponent);
         const ownerConquestFaction = ownerPlayer && isConquestMode(ownerPlayer)
-            ? playerConquestFaction(ownerPlayer, owner.components.get(ShipComponent)?.id)
+            ? playerConquestFaction(ownerPlayer, owner?.components.get(ShipComponent)?.id)
             : undefined;
         const inArena = isArenaRealmMode(realmMode)
             || isArenaMode(ownerPlayer)
@@ -203,10 +223,11 @@ export const RlEscortAiSystem = new System({
         const isOwnFleet = (candUuid: string): boolean =>
             candUuid === escort.ownerUuid
             || candUuid === escortUuid
+            || (retreat !== undefined && candUuid === retreat.ownerUuid)
             || areSameFleet(escort.ownerUuid, candUuid, entities)
             || areSameFleet(escortUuid, candUuid, entities);
 
-        const isSameConquestTeam = (candEnt: typeof owner): boolean => {
+        const isSameConquestTeam = (candEnt: typeof entity): boolean => {
             if (ownerConquestFaction === undefined) return false;
             const bot = candEnt.components.get(ConquestBotComponent);
             if (bot && isBotRogue(bot, now)) return false;
@@ -217,7 +238,7 @@ export const RlEscortAiSystem = new System({
             return bFac !== undefined && bFac === ownerConquestFaction;
         };
 
-        const isInSafeOrbit = (candUuid: string, candEnt: typeof owner): boolean => {
+        const isInSafeOrbit = (candUuid: string, candEnt: typeof entity): boolean => {
             const prot = candEnt.components.get(ArenaProtectionComponent);
             if (!inArena && !prot) return false;
             const mv = candEnt.components.get(MovementStateComponent);
@@ -239,7 +260,7 @@ export const RlEscortAiSystem = new System({
             return true;
         };
 
-        const ownerLastAttacker = owner.components.get(LastAttackerComponent);
+        const ownerLastAttacker = owner?.components.get(LastAttackerComponent);
         const selfLastAttacker = entity.components.get(LastAttackerComponent);
         const ownerX = ownerMov?.position.x ?? movement.position.x;
         const ownerY = ownerMov?.position.y ?? movement.position.y;
@@ -249,9 +270,9 @@ export const RlEscortAiSystem = new System({
         const allies: EscortAllyCandidate[] = [];
         const projectiles: Array<EscortProjCandidate & { ttc: number }> = [];
 
-        const scanRadius = effOrder.mode === 'attack'
+        const scanRadius = effectiveMode === 'attack'
             ? ESCORT_RL_ATTACK_SCAN_RADIUS
-            : ESCORT_RL_DEFEND_ENGAGE_RADIUS;
+            : (effectiveMode === 'retreat' ? ESCORT_RL_RETREAT_THREAT_RADIUS : ESCORT_RL_DEFEND_ENGAGE_RADIUS);
 
         for (const [candUuid, candEnt] of entities) {
             if (candUuid === escortUuid) continue;
@@ -306,22 +327,24 @@ export const RlEscortAiSystem = new System({
             }
             if (isSameConquestTeam(candEnt)) continue;
 
-            const isOrdered = effOrder.mode === 'attack' && effOrder.targetUuid === candUuid;
+            const isOrdered = effectiveMode === 'attack' && effectiveTargetUuid === candUuid;
             const candTgt = candEnt.components.get(TargetComponent)?.target;
             const attackingFlagship = candTgt === escort.ownerUuid
                 || ownerLastAttacker === candUuid
                 || candTgt === escortUuid
                 || selfLastAttacker === candUuid;
 
-            const distToOwner = Math.hypot(
-                wrappedDelta(ownerX, mv.position.x),
-                wrappedDelta(ownerY, mv.position.y),
+            const refX = effectiveMode === 'retreat' ? movement.position.x : ownerX;
+            const refY = effectiveMode === 'retreat' ? movement.position.y : ownerY;
+            const distToRef = Math.hypot(
+                wrappedDelta(refX, mv.position.x),
+                wrappedDelta(refY, mv.position.y),
             );
-            if (!isOrdered && !attackingFlagship && distToOwner > scanRadius) {
+            if (!isOrdered && !attackingFlagship && distToRef > scanRadius) {
                 continue;
             }
             // In defend mode, only engage actual attackers or Arena hostiles within leash
-            if (effOrder.mode === 'defend' && !attackingFlagship && !inArena) {
+            if (effectiveMode === 'defend' && !attackingFlagship && !inArena) {
                 continue;
             }
             const vit = readEntityShipVitals(candEnt);
@@ -343,13 +366,25 @@ export const RlEscortAiSystem = new System({
         // In defend mode with no threats nearby, return cleanly to crisp FollowEscortOwner formation!
         const actionableEnemies = enemies.filter(e => !e.inSafeOrbit);
         const hasActionableEnemy = actionableEnemies.length > 0;
-        if (effOrder.mode === 'defend' && !hasActionableEnemy) {
+        if (effectiveMode === 'defend' && !hasActionableEnemy) {
             entity.components.delete(EscortRlControlledComponent);
             return;
         }
+        // In retreat mode with NO pursuers and NO incoming hostile projectiles, let FollowEscortOwner
+        // burn straight to the safe hub at full speed! Take over with RL as soon as chased/shot at.
+        if (effectiveMode === 'retreat') {
+            const hasPursuer = actionableEnemies.some(e =>
+                Math.hypot(wrappedDelta(movement.position.x, e.x), wrappedDelta(movement.position.y, e.y))
+                    <= ESCORT_RL_RETREAT_THREAT_RADIUS,
+            );
+            if (!hasPursuer && projectiles.length === 0) {
+                entity.components.delete(EscortRlControlledComponent);
+                return;
+            }
+        }
         // In move mode with no nearby combat threats (pure transit or parked at waypoint),
         // let FollowEscortOwner fly a crisp direct course and brake cleanly on arrival.
-        if (effOrder.mode === 'move' && effOrder.waypoint) {
+        if (effectiveMode === 'move' && effectiveWaypoint) {
             const hasNearbyThreat = actionableEnemies.some(e =>
                 Math.hypot(wrappedDelta(movement.position.x, e.x), wrappedDelta(movement.position.y, e.y)) <= 900,
             );
@@ -360,7 +395,7 @@ export const RlEscortAiSystem = new System({
         }
         // In attack mode, hand off long-range pursuit (> 1,400u) to FollowAI so escorts
         // burn straight to intercept, then hand back to RL dogfighting inside 1,400u.
-        if (effOrder.mode === 'attack') {
+        if (effectiveMode === 'attack') {
             if (!hasActionableEnemy) {
                 entity.components.delete(EscortRlControlledComponent);
                 return;
@@ -398,7 +433,7 @@ export const RlEscortAiSystem = new System({
 
             enemies.sort((a, b) => {
                 if (a.isOrderedTarget !== b.isOrderedTarget) return a.isOrderedTarget ? -1 : 1;
-                if (effOrder.mode === 'defend' && a.isAttackingFlagship !== b.isAttackingFlagship) {
+                if (effectiveMode === 'defend' && a.isAttackingFlagship !== b.isAttackingFlagship) {
                     return a.isAttackingFlagship ? -1 : 1;
                 }
                 const da = Math.hypot(wrappedDelta(movement.position.x, a.x), wrappedDelta(movement.position.y, a.y));
@@ -414,16 +449,20 @@ export const RlEscortAiSystem = new System({
             projectiles.sort((a, b) => a.ttc - b.ttc);
 
             const vitals = readEntityShipVitals(entity);
-            const ownerVitals = readEntityShipVitals(owner);
+            const ownerVitals = owner ? readEntityShipVitals(owner) : { hpRatio: 0 };
             const wProf = inspectEscortWeaponProfile(entity.components.get(WeaponsStateComponent), gameData);
             const cloakDevice = entity.components.get(CloakDeviceComponent);
             const cloakState = entity.components.get(CloakStateComponent);
 
-            const anchorX = effOrder.mode === 'move' && effOrder.waypoint ? effOrder.waypoint[0] : ownerX;
-            const anchorY = effOrder.mode === 'move' && effOrder.waypoint ? effOrder.waypoint[1] : ownerY;
-            const leashRadius = effOrder.mode === 'defend'
+            const anchorX = (effectiveMode === 'move' || effectiveMode === 'retreat') && effectiveWaypoint
+                ? effectiveWaypoint[0]
+                : ownerX;
+            const anchorY = (effectiveMode === 'move' || effectiveMode === 'retreat') && effectiveWaypoint
+                ? effectiveWaypoint[1]
+                : ownerY;
+            const leashRadius = effectiveMode === 'defend'
                 ? ESCORT_DEFEND_LEASH
-                : (effOrder.mode === 'move' ? 120 : 0);
+                : (effectiveMode === 'retreat' ? 150 : (effectiveMode === 'move' ? 120 : 0));
 
             const obsMeta = buildEscortObservation({
                 selfX: movement.position.x,
@@ -452,14 +491,16 @@ export const RlEscortAiSystem = new System({
                 hasBay: wProf.hasBay,
                 hasCloak: Boolean(cloakDevice?.canCloak),
                 isCloaked: Boolean(cloakState?.cloaked),
-                orderMode: effOrder.mode,
+                orderMode: effectiveMode,
                 anchorX,
                 anchorY,
                 leashRadius,
-                flagshipVx: ownerMov?.velocity.x ?? 0,
-                flagshipVy: ownerMov?.velocity.y ?? 0,
-                flagshipHpRatio: ownerVitals.hpRatio,
-                flagshipUnderAttack: Boolean(ownerLastAttacker && enemies.some(e => e.uuid === ownerLastAttacker)),
+                flagshipVx: effectiveMode === 'retreat' ? 0 : (ownerMov?.velocity.x ?? 0),
+                flagshipVy: effectiveMode === 'retreat' ? 0 : (ownerMov?.velocity.y ?? 0),
+                flagshipHpRatio: effectiveMode === 'retreat' ? 0 : ownerVitals.hpRatio,
+                flagshipUnderAttack: effectiveMode === 'retreat'
+                    ? false
+                    : Boolean(ownerLastAttacker && enemies.some(e => e.uuid === ownerLastAttacker)),
                 enemies,
                 allies,
                 projectiles,
@@ -470,7 +511,7 @@ export const RlEscortAiSystem = new System({
 
             // Pick target: strictly lock ordered target in Slot 0 when valid; else argmax valid non-safeOrbit enemy
             let chosenIdx = -1;
-            if (effOrder.mode === 'attack' && effOrder.targetUuid && obsMeta.enemyUuids[0] === effOrder.targetUuid && !obsMeta.enemySafeOrbit[0]) {
+            if (effectiveMode === 'attack' && effectiveTargetUuid && obsMeta.enemyUuids[0] === effectiveTargetUuid && !obsMeta.enemySafeOrbit[0]) {
                 chosenIdx = 0;
             } else {
                 let bestL = -1e30;
@@ -481,8 +522,14 @@ export const RlEscortAiSystem = new System({
                     }
                 }
             }
+            const selfNearPort = inArena && Boolean(protectionState && findInhabitedPortWithinRadius(
+                protectionState.inhabitedPorts,
+                movement.position.x,
+                movement.position.y,
+                ARENA_PORT_DEFENSE_ORBIT_RADIUS,
+            ));
             st.lastTargetUuid = chosenIdx >= 0 ? obsMeta.enemyUuids[chosenIdx] : undefined;
-            st.lastFireBlocked = chosenIdx < 0 || Boolean(obsMeta.enemySafeOrbit[chosenIdx]);
+            st.lastFireBlocked = chosenIdx < 0 || Boolean(obsMeta.enemySafeOrbit[chosenIdx]) || selfNearPort;
         }
 
         if (targetComp) {
