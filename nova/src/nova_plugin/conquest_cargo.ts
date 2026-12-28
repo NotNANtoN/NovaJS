@@ -15,7 +15,7 @@ import {
     resolveMegaPlanetaryHubKey,
 } from './mega_system_layout';
 import type { CargoHold } from './player_state';
-import { VELLOS_ASTRAL_VEIL_ID } from './vellos_disciplines';
+import { isVellosPersistentLicenseId, VELLOS_ASTRAL_VEIL_ID } from './vellos_disciplines';
 
 export const ConquestCargoRarityCodec = t.union([
     t.literal('common'),
@@ -838,7 +838,7 @@ function resolveOutfitDiscountCandidates(outfit: {
             discountLabel: `-${ARENA_CLOAK_EXOTIC_DISCOUNT_PERCENT}% Cloaking (${ARENA_CLOAK_EXOTIC_REQUIRED_TONS}t)`,
         }];
     }
-    const isLicense = outfit.id.startsWith('conquest:vellos_') || lowerName.includes('license');
+    const isLicense = isVellosPersistentLicenseId(outfit.id) || lowerName.includes('license');
     const isWeapon = Boolean(outfit.weapons && Object.keys(outfit.weapons).length > 0);
     const p = outfit.physics ?? {};
     const isDefense = (p.shield ?? 0) > 0 || (p.armor ?? 0) > 0 || (p.shieldRecharge ?? 0) > 0 || (p.armorRecharge ?? 0) > 0;

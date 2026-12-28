@@ -1003,4 +1003,120 @@ describe('Vell-os Earth Conclave psychic upgrade disciplines', () => {
         // Base Arrow regen (7.5/s) + 3x Flow-State (+4.5/s) = +12.0 units over 1.0s => 712!
         expect(state.fuel).toBeCloseTo(712, 3);
     });
+
+    it('clears stale nova:226 Dart ammo across ship swaps and death respawns (no free Dart leak)', async () => {
+        const { gameData, shuttle, arrow } = await createVellosTestFixture();
+        const session = await createLedgerSession(gameData, 'nova:174', 5_000_000, {
+            'conquest:vellos_arrow_license': 1,
+            'conquest:vellos_javelin_license': 1,
+        });
+
+        // Buy Dart Projection Focus (seeds 2 Darts) and top up to 6 Darts.
+        await session.buy(VELLOS_CREATE_DART_ID);
+        await session.buy(VELLOS_DART_AMMO_OUTFIT_ID, 4);
+        expect(session.authority.balance.ammo[VELLOS_DART_AMMO_OUTFIT_ID]).toBe(6);
+
+        // 1. Swapping to a Shuttle must zero nova:226 and omit it from authoritativeOutfitEntries.
+        await session.buyShip(shuttle.id);
+        expect(session.authority.balance.ammo[VELLOS_DART_AMMO_OUTFIT_ID]).toBe(0);
+        expect(Object.fromEntries(session.authority.authoritativeOutfitEntries())[VELLOS_DART_AMMO_OUTFIT_ID]).toBeUndefined();
+
+        // 2. Swapping back to an Arrow and buying 6 Darts, then buying a Javelin must reset to 3 (not 6).
+        await session.buyShip(arrow.id);
+        await session.buy(VELLOS_CREATE_DART_ID);
+        await session.buy(VELLOS_DART_AMMO_OUTFIT_ID, 4);
+        expect(session.authority.balance.ammo[VELLOS_DART_AMMO_OUTFIT_ID]).toBe(6);
+        await session.buyShip('nova:175');
+        expect(session.authority.balance.ammo[VELLOS_DART_AMMO_OUTFIT_ID]).toBe(3);
+
+        // 3. Death respawn via replaceHull onto a fresh Arrow must zero nova:226 so re-buying grants 2 (not 6).
+        await session.buyShip(arrow.id);
+        await session.buy(VELLOS_CREATE_DART_ID);
+        await session.buy(VELLOS_DART_AMMO_OUTFIT_ID, 4);
+        expect(session.authority.balance.ammo[VELLOS_DART_AMMO_OUTFIT_ID]).toBe(6);
+
+        session.authority.replaceHull(arrow, {
+            cargoCapacity: arrow.physics.freeCargo,
+            holds: [],
+            fuel: arrow.fuelCapacity,
+            activeMissions: [],
+        });
+        expect(session.authority.balance.ammo[VELLOS_DART_AMMO_OUTFIT_ID]).toBe(0);
+        expect(Object.fromEntries(session.authority.authoritativeOutfitEntries())[VELLOS_DART_AMMO_OUTFIT_ID]).toBeUndefined();
+
+        // Re-opening and re-buying Create Dart on respawned Arrow seeds exactly 2 Darts.
+        await session.ledger.transact(session.token, {
+            action: 'open',
+            planet: 'nova:128',
+            revision: session.authority.balance.revision,
+            state: session.authority.state,
+        });
+        await session.buy(VELLOS_CREATE_DART_ID);
+        expect(session.authority.balance.ammo[VELLOS_DART_AMMO_OUTFIT_ID]).toBe(2);
+    });
+
+    it('classifies nova:226 Dart under Weapons -> Bays and unlocks it on Javelin even without nova:225 in outfits', async () => {
+        const { gameData, earth } = await createVellosTestFixture();
+        const dartAmmo = await gameData.data.Outfit.get(VELLOS_DART_AMMO_OUTFIT_ID);
+        expect(classifyOutfitCategory(dartAmmo)).toBe('weapons');
+        expect(classifyWeaponSubcategory(dartAmmo)).toBe('bays');
+
+        const javelinState: PlayerState = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa_mega',
+            shipId: 'nova:175',
+        };
+        expect(isPurchaseAvailable(dartAmmo, earth, javelinState, new Map())).toBeTrue();
+
+        const arrowState: PlayerState = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa_mega',
+            shipId: 'nova:174',
+        };
+        expect(isPurchaseAvailable(dartAmmo, earth, arrowState, new Map())).toBeFalse();
+    });
+
+    it('batch Shift+click buy/sell (quantity > 1) on Dart Projection Focus syncs and clears nova:226 in Outfitter', async () => {
+        const { gameData, arrow, earth } = await createVellosTestFixture();
+        spyOn(PIXI.CanvasTextMetrics, 'measureText').and.returnValue({
+            width: 50,
+            height: 12,
+            lines: ['test'],
+            lineHeight: 12,
+            maxLineWidth: 50,
+            fontProperties: { ascent: 10, descent: 2, fontSize: 12 },
+        } as any);
+        const controls = new Subject<ControlEvent>();
+        const outfitter = new Outfitter(gameData as any, controls);
+        const state: PlayerState = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa_mega',
+            currentSystem: 'nova:130',
+            shipId: arrow.id,
+            credits: 2_000_000,
+        };
+        outfitter.setPlanetData(earth);
+        outfitter.setPlayerState(state);
+        outfitter.setShipData(arrow);
+
+        const initialOutfits = new Map<string, { count: number }>(
+            Object.entries(arrow.outfits).map(([id, count]) => [id, { count }]),
+        );
+        const showPromise = outfitter.show(initialOutfits);
+        await new Promise(resolve => setTimeout(resolve, 20));
+
+        expect(outfitter.itemGrid!.selectId(VELLOS_CREATE_DART_ID)).toBeTrue();
+        await (outfitter as any).buyOutfit(5);
+        expect((outfitter as any).text.feedback.text).toBe('');
+        expect((outfitter as any).outfits.get(VELLOS_CREATE_DART_ID)).toBe(1);
+        expect((outfitter as any).outfits.get(VELLOS_DART_AMMO_OUTFIT_ID)).toBe(2);
+
+        await (outfitter as any).sellOutfit(5);
+        expect((outfitter as any).outfits.get(VELLOS_CREATE_DART_ID)).toBeUndefined();
+        expect((outfitter as any).outfits.get(VELLOS_DART_AMMO_OUTFIT_ID)).toBeUndefined();
+
+        (outfitter as any).done();
+        await showPromise;
+        outfitter.destroy();
+    });
 });

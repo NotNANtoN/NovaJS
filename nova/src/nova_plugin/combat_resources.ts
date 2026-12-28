@@ -177,9 +177,12 @@ export function hasCombatOwnerBinding(owner: string, ledger: CombatLedger): bool
 export function registerCombatAmmoIds(ids: Iterable<string>): void { for (const id of ids) ammoIds.add(id); }
 /** Whether the server ledger (not the owner) holds this outfit's count. */
 export function isCombatAmmoId(id: string): boolean { return ammoIds.has(id); }
-/** Hull stock for every ledger ammo id, as a ship purchase resets it. */
+/** Hull stock for every ledger ammo id (and any stale bay-ammo keys), as a ship purchase or respawn resets it. */
 export function resetAmmoToHullDefaults(balance: CombatResources, ship: { outfits: Record<string, number> }): void {
-    for (const id of ammoIds) balance.ammo[id] = Math.max(0, Math.floor(ship.outfits[id] ?? 0));
+    const keys = new Set<string>([...ammoIds, ...Object.keys(balance.ammo)]);
+    for (const id of keys) {
+        balance.ammo[id] = Math.max(0, Math.floor(ship.outfits[id] ?? 0));
+    }
 }
 function ownerWrite(context: ReplicationMergeContext): boolean {
     return context.localIsAdmin && !context.peerIsAdmin && context.source === context.owner;
@@ -1293,7 +1296,10 @@ function applyShipChange(balance: CombatResources,
     if (!change.includeDefaults) return;
     // E adds the hull's default outfits to the current ones; H first clears
     // the non-persistent outfits, so ammunition becomes exactly the defaults.
-    for (const id of ammoIds) {
+    const keys = change.resetNonPersistent
+        ? new Set<string>([...ammoIds, ...Object.keys(balance.ammo)])
+        : ammoIds;
+    for (const id of keys) {
         const stock = Math.max(0, Math.floor(ship.outfits[id] ?? 0));
         balance.ammo[id] = change.resetNonPersistent ? stock : (balance.ammo[id] ?? 0) + stock;
     }
@@ -2292,7 +2298,7 @@ export class CombatLedger {
                     || isVellosHullId(shipItem.id);
                 authority.balance.fuel = isVellosOrConquest
                     ? Math.max(0, shipItem.fuelCapacity) : clampFuel(authority.balance.fuel, shipItem.fuelCapacity);
-                for (const id of ammoIds) authority.balance.ammo[id] = shipItem.outfits[id] ?? 0;
+                resetAmmoToHullDefaults(authority.balance, shipItem);
                 if (shipItem.id === 'nova:175') {
                     authority.balance.ammo['nova:226'] = Math.max(authority.balance.ammo['nova:226'] ?? 0, 3);
                     authority.installedOutfits.set('nova:224', Math.max(authority.installedOutfits.get('nova:224') ?? 0, 1));

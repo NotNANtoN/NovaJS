@@ -49,7 +49,7 @@ type PurchaseData = Pick<ShipData | OutfitData, "techLevel" | "availabilityNCB">
 
 export type PurchasePlayerContext =
     | (Pick<PlayerState, 'missionBits' | 'gender' | 'exploredSystems'> &
-        Partial<Pick<PlayerState, 'gameDate' | 'registered' | 'daysSinceRegistration' | 'gameMode' | 'kills' | 'legalRecords'>>)
+        Partial<Pick<PlayerState, 'gameDate' | 'registered' | 'daysSinceRegistration' | 'gameMode' | 'kills' | 'legalRecords' | 'shipId'>>)
     | ReadonlySet<number>
     | readonly boolean[];
 
@@ -59,9 +59,9 @@ const WEAPON_OR_AMMO_OUTFIT_NUMS = new Set<number>([
     128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
     142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
     156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169,
-    170, 171, 172, 173, 174, 175, 176, 215, 216, 217, 218, 219, 220, 254,
-    255, 270, 276, 277, 278, 279, 280, 281, 282, 283, 284, 285, 298, 299,
-    328, 329, 330, 345, 346, 435, 436, 438,
+    170, 171, 172, 173, 174, 175, 176, 215, 216, 217, 218, 219, 220, 226,
+    254, 255, 270, 276, 277, 278, 279, 280, 281, 282, 283, 284, 285, 298,
+    299, 328, 329, 330, 345, 346, 435, 436, 438,
 ]);
 
 const DEFENSE_OUTFIT_NUMS = new Set<number>([
@@ -288,7 +288,7 @@ const TURRET_OR_HEAVY_OUTFIT_NUMS = new Set<number>([
 
 const FIGHTER_BAY_OUTFIT_NUMS = new Set<number>([
     157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168,
-    218, 219, 284, 285, 298, 299,
+    218, 219, 226, 284, 285, 298, 299,
 ]);
 
 const MINING_WEAPON_OUTFIT_NUMS = new Set<number>([270]);
@@ -481,6 +481,7 @@ function isConquestPurchaseAvailable(
     planet: PlanetData,
     outfits?: ReadonlyMap<string, unknown>,
     gameMode: 'conquest' | 'ffa' | 'ffa_mega' = 'conquest',
+    shipId?: string,
 ): boolean {
     const id = item.id ?? '';
     if (id.startsWith('debug:')) {
@@ -519,7 +520,7 @@ function isConquestPurchaseAvailable(
                 return false;
             }
             if (bareNum === 226) {
-                return hub.allowsVellos && hasCreateDartCapability(outfits as ReadonlyMap<string, number | { count: number }> | undefined);
+                return hub.allowsVellos && hasCreateDartCapability(outfits as ReadonlyMap<string, number | { count: number }> | undefined, shipId);
             }
             if ((item.price ?? 0) <= 0) {
                 return false;
@@ -549,7 +550,7 @@ function isConquestPurchaseAvailable(
             return CONQUEST_SOL_SHIPS.has(bareNum) || CONQUEST_AURORA_SHIPS.has(bareNum);
         }
         if (bareNum === 226) {
-            return hasCreateDartCapability(outfits as ReadonlyMap<string, number | { count: number }> | undefined);
+            return hasCreateDartCapability(outfits as ReadonlyMap<string, number | { count: number }> | undefined, shipId);
         }
         if ((item.price ?? 0) <= 0) return false;
         if (!Number.isFinite(bareNum)) {
@@ -580,7 +581,7 @@ function isConquestPurchaseAvailable(
     }
 
     if (bareNum === 226) {
-        return !onAurora && hasCreateDartCapability(outfits as ReadonlyMap<string, number | { count: number }> | undefined);
+        return !onAurora && hasCreateDartCapability(outfits as ReadonlyMap<string, number | { count: number }> | undefined, shipId);
     }
     if ((item.price ?? 0) <= 0) return false;
     if (!Number.isFinite(bareNum)) {
@@ -700,7 +701,7 @@ function evaluatePurchaseAvailability(
         ? playerStateOrMissionBits
         : undefined;
     if (state?.gameMode === 'conquest' || state?.gameMode === 'ffa' || state?.gameMode === 'ffa_mega') {
-        return isConquestPurchaseAvailable(item, planet, outfits, state.gameMode);
+        return isConquestPurchaseAvailable(item, planet, outfits, state.gameMode, state.shipId);
     }
     if ((item.id ?? '').startsWith('conquest:')
         || (item.displayWeight !== undefined && item.displayWeight <= 0)

@@ -9,6 +9,7 @@ import { EscortContract, PlayerState, PlayerStateComponent, setCargoCapacity } f
 import { ShipComponent, ShipDataComponent } from './ship_plugin';
 import { CombatAuthorityComponent, resetAmmoToHullDefaults } from './combat_resources';
 import { isArenaMode } from './conquest_config';
+import { isVellosPersistentLicenseId } from './vellos_disciplines';
 import {
     cloneEscorts,
     computeFleetCargoCapacitySync,
@@ -103,7 +104,7 @@ export function transferFlagship(
     if (auth && !auth.retired) {
         const carriedVellos = isArenaMode(auth.state)
             ? [...auth.installedOutfits.entries()].filter(
-                ([id, count]) => id.startsWith('conquest:vellos_') && count > 0,
+                ([id, count]) => isVellosPersistentLicenseId(id) && count > 0,
             )
             : [];
         auth.balance.shipId = newShipId;

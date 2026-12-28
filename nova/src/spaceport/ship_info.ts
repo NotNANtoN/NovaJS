@@ -8,6 +8,7 @@ import { getMegaHubSpec } from '../nova_plugin/mega_system_hubs';
 import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { ShipDataComponent } from '../nova_plugin/ship_plugin';
+import { formatShopItemName } from './availability';
 import { Button } from './button';
 import { Menu } from './menu';
 import { MenuControls } from './menu_controls';
@@ -205,7 +206,7 @@ export class ShipInfo extends Menu<Entity> {
             try {
                 const outfit: OutfitData = await this.gameData.data.Outfit
                     .get(id);
-                names.set(id, outfit.name);
+                names.set(id, formatShopItemName(outfit.name));
             } catch {
                 // An outfit from a missing plug-in still deserves a row.
             }

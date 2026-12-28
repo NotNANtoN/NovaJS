@@ -661,6 +661,7 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                 && !hasOnPurchase
                 && !isCloakOutfitData(outfit)
                 && !storySelfOwnedNcb
+                && outfit.id !== VELLOS_CREATE_DART_ID
             );
 
             if (!useSingleLoop) {
@@ -827,7 +828,7 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                 return;
             }
             const hasOnSell = Boolean(outfit.onSell?.trim());
-            if (quantity > 1 && !hasOnSell) {
+            if (quantity > 1 && !hasOnSell && id !== VELLOS_CREATE_DART_ID) {
                 const batchQty = Math.min(quantity, initialCount, MAX_SHOP_BATCH_QUANTITY);
                 const isTrackedAmmo = this.playerState.combatResources?.ammo[id] !== undefined;
                 if (this.playerState.combatResources && (isTrackedAmmo || isArenaMode(this.playerState))) {
