@@ -1,8 +1,7 @@
-import express from 'express';
 import { promises as fs } from 'node:fs';
-import { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { emptyResponse, fileResponse, HttpApp, textResponse } from './http_app';
 import {
     DEFAULT_HTTP_LIMIT_OPTIONS,
     HTTP_LIMIT_HEALTH_PATH,
@@ -19,18 +18,14 @@ function options(overrides: Partial<HttpLimitOptions> = {}): HttpLimitOptions {
 }
 
 async function withServer(
-    app: express.Express,
+    app: HttpApp,
     test: (baseUrl: string) => Promise<void>,
 ): Promise<void> {
-    const server = app.listen(0, '127.0.0.1');
-    await new Promise<void>(resolve => server.once('listening', resolve));
-    const address = server.address() as AddressInfo;
+    const server = app.listen(0, { hostname: '127.0.0.1' });
     try {
-        await test(`http://127.0.0.1:${address.port}`);
+        await test(`http://127.0.0.1:${server.port}`);
     } finally {
-        await new Promise<void>((resolve, reject) => {
-            server.close(error => error ? reject(error) : resolve());
-        });
+        server.stop(true);
     }
 }
 
@@ -111,16 +106,12 @@ describe('HTTP limiter', () => {
     });
 
     it('never limits the deployment health path', async () => {
-        const app = express();
+        const app = new HttpApp();
         setupHttpLimiter(app, {
             NOVA_HTTP_RATE_LIMIT_REQUESTS: '1',
         }, () => 0);
-        app.get(HTTP_LIMIT_HEALTH_PATH, (_req, res) => {
-            res.sendStatus(204);
-        });
-        app.get('/limited', (_req, res) => {
-            res.send('ok');
-        });
+        app.get(HTTP_LIMIT_HEALTH_PATH, () => emptyResponse(204));
+        app.get('/limited', () => textResponse('ok'));
 
         await withServer(app, async baseUrl => {
             expect((await fetch(baseUrl + HTTP_LIMIT_HEALTH_PATH)).status)
@@ -136,13 +127,11 @@ describe('HTTP limiter', () => {
     });
 
     it('replaces an over-budget response with a small 429', async () => {
-        const app = express();
+        const app = new HttpApp();
         setupHttpLimiter(app, {
             NOVA_HTTP_BYTE_LIMIT_BYTES: '6',
         }, () => 0);
-        app.get('/asset', (_req, res) => {
-            res.send('data');
-        });
+        app.get('/asset', () => textResponse('data'));
 
         await withServer(app, async baseUrl => {
             expect(await (await fetch(baseUrl + '/asset')).text())
@@ -159,13 +148,11 @@ describe('HTTP limiter', () => {
             path.join(os.tmpdir(), 'novajs-http-limiter-'));
         const assetPath = path.join(directory, 'asset.bin');
         await fs.writeFile(assetPath, 'large asset');
-        const app = express();
+        const app = new HttpApp();
         setupHttpLimiter(app, {
             NOVA_HTTP_BYTE_LIMIT_BYTES: '6',
         }, () => 0);
-        app.get('/asset.bin', (_req, res) => {
-            res.sendFile(assetPath);
-        });
+        app.get('/asset.bin', async () => (await fileResponse(assetPath)) ?? textResponse('Not found', 404));
 
         try {
             await withServer(app, async baseUrl => {
@@ -183,11 +170,9 @@ describe('HTTP limiter', () => {
     });
 
     it('attributes clients to Caddy forwarded addresses', async () => {
-        const app = express();
+        const app = new HttpApp();
         setupHttpLimiter(app);
-        app.get('/ip', (req, res) => {
-            res.send(req.ip);
-        });
+        app.get('/ip', ctx => textResponse(ctx.ip));
 
         await withServer(app, async baseUrl => {
             const response = await fetch(baseUrl + '/ip', {

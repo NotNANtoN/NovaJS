@@ -1,10 +1,9 @@
 import 'jasmine';
-import express from 'express';
-import { Server } from 'node:http';
 import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MockGameData } from 'novadatainterface/MockGameData';
+import { HttpApp } from './http_app';
 import { PlayerStore } from './player_store';
 import { FRAME_HISTOGRAM_BUCKETS, PERF_STATS_LOG_TYPE, PERF_STATS_PATH, PERF_STATS_VERSION, PerfSample } from '../common/perf_stats';
 
@@ -52,20 +51,12 @@ import {
 } from './perf_stats_route';
 import { setupRoutes } from './setupRoutes';
 
-async function withServer(app: express.Express, fn: (baseUrl: string) => Promise<void>): Promise<void> {
-    let server: Server;
-    await new Promise<void>(resolve => {
-        server = app.listen(0, '127.0.0.1', () => resolve());
-    });
+async function withServer(app: HttpApp, fn: (baseUrl: string) => Promise<void>): Promise<void> {
+    const server = app.listen(0, { hostname: '127.0.0.1' });
     try {
-        const addr = server!.address();
-        if (!addr || typeof addr === 'string') {
-            throw new Error('Expected TCP address');
-        }
-        await fn(`http://127.0.0.1:${addr.port}`);
+        await fn(`http://127.0.0.1:${server.port}`);
     } finally {
-        await new Promise<void>((resolve, reject) =>
-            server!.close(err => (err ? reject(err) : resolve())));
+        server.stop(true);
     }
 }
 
@@ -73,7 +64,7 @@ describe('perf_stats_route', () => {
     it('accepts valid samples (204), strips unknown keys, and rejects invalid/oversized payloads', async () => {
         const records: PerfStatsRecord[] = [];
         const sink: PerfStatsSink = { write: r => records.push(r) };
-        const app = express();
+        const app = new HttpApp();
         installPerfStats(app, {
             enabled: true,
             env: { NODE_ENV: 'development' },
@@ -196,7 +187,7 @@ describe('perf_stats_route', () => {
     });
 
     it('reports accurate disabled status when turned off by caller', () => {
-        const app = express();
+        const app = new HttpApp();
         const status = installPerfStats(app, {
             enabled: false,
             env: { NODE_ENV: 'development' },
@@ -235,7 +226,7 @@ describe('perf_stats_route', () => {
             await store.ready;
 
             // Production mode with playerStore: must return 404 (not 413/400 from global 10mb parser)
-            const prodApp = express();
+            const prodApp = new HttpApp();
             setupRoutes(
                 new MockGameData(),
                 prodApp,
@@ -272,7 +263,7 @@ describe('perf_stats_route', () => {
             expect(entries).not.toContain('perf_stats');
 
             // Dev mode with playerStore: must enforce 16 KB limit (413), not global 10 MB parser
-            const devApp = express();
+            const devApp = new HttpApp();
             setupRoutes(
                 new MockGameData(),
                 devApp,

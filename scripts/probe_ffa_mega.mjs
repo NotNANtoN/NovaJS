@@ -91,7 +91,7 @@ const consoleErrors = [];
 
 try {
     if (serve) {
-        server = spawn('node', ['dist/server.js'], {
+        server = spawn('bun', ['dist/server.js'], {
             stdio: 'ignore',
             env: {
                 ...process.env,

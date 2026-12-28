@@ -1,26 +1,46 @@
 import * as crypto from 'crypto';
-import * as express from "express";
-import { Express } from "express";
 import fs from 'fs';
 import * as path from 'path';
-import { brotliCompress, constants as zlibConstants, gzip } from "zlib";
-import { idsPath, dataPath, settingsPrefix } from "../common/GameDataPaths";
-import { GameDataInterface } from "../../../novadatainterface/GameDataInterface";
-import { NovaDataType } from "../../../novadatainterface/NovaDataInterface";
-import { extractEncodedShipId, PlayerStore, publicPilotId } from "./player_store";
+import { brotliCompress, constants as zlibConstants, gzip } from 'zlib';
+import { idsPath, dataPath, settingsPrefix } from '../common/GameDataPaths';
+import { GameDataInterface } from '../../../novadatainterface/GameDataInterface';
+import { NovaDataType } from '../../../novadatainterface/NovaDataInterface';
+import { extractEncodedShipId, PlayerStore, publicPilotId } from './player_store';
 import { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
-import { combatLedger, CombatShopRequest, copyCombatResources, isShipGrantSource,
-    makePlayerDataWithCombatResources as makePlayerData } from '../nova_plugin/combat_resources';
+import {
+    combatLedger,
+    CombatShopRequest,
+    copyCombatResources,
+    isShipGrantSource,
+    makePlayerDataWithCombatResources as makePlayerData,
+} from '../nova_plugin/combat_resources';
 import { isArenaMode } from '../nova_plugin/conquest_config';
 import { cloneEscorts } from '../nova_plugin/escort_terms';
-import { createInitialPlayerState, decodePlayerState, PlayerState, PlayerStateCodec, toPersistentPlayerState } from '../nova_plugin/player_state';
+import {
+    createInitialPlayerState,
+    decodePlayerState,
+    PlayerState,
+    PlayerStateCodec,
+    toPersistentPlayerState,
+} from '../nova_plugin/player_state';
 import { syncFlightRecordRevision } from '../nova_plugin/server_plugin';
+import {
+    binaryResponse,
+    emptyResponse,
+    fileResponse,
+    htmlResponse,
+    HttpApp,
+    HttpContext,
+    jsonResponse,
+    readJsonBody,
+    readLimitedText,
+    textResponse,
+    toBodyInit,
+} from './http_app';
 import { negotiateEncoding, setupHttpLimiter, UNCOMPRESSIBLE_ASSET_PATTERN } from './http_limiter';
 import { DebugRouteOptions, setupDebugRoutes } from './debug_routes';
 import { LosslessWebPCache } from './lossless_webp';
-import {
-    summarizeSnapshot,
-} from '../nova_plugin/player_data_projection';
+import { summarizeSnapshot } from '../nova_plugin/player_data_projection';
 import { normalizeRealmMode } from '../nova_plugin/realm';
 import { PlanetBarChatStore } from './planet_bar_chat';
 import { recordServerLog, redactPilotToken, redactSensitiveTokens } from './server_log_buffer';
@@ -41,6 +61,8 @@ export const REVALIDATE_METADATA_CACHE =
     'public, max-age=86400, stale-while-revalidate=604800';
 
 const MIN_COMPRESSIBLE_BYTES = 256;
+const PLAYER_JSON_MAX_BYTES = 10 * 1024 * 1024;
+const CLIENT_ERROR_MAX_BYTES = 1024 * 1024;
 
 export function gameDataCacheControl(requestPath: string): string {
     return /\.(?:png|webp|mp3)$/i.test(requestPath)
@@ -69,74 +91,45 @@ function compressBuffer(
     });
 }
 
-/**
- * Serves GameData to the client
- * Maybe consider https://github.com/RioloGiuseppe/byte-serializer in the future?
- */
-export function setupRoutes(gameData: GameDataInterface, app: Express, htmlPath: string, bundlePath: string, bundleMapPath: string, settingsPath: string, novaDataPath?: string, playerStore?: PlayerStore, debug: DebugRouteOptions = {}, perfStats?: SetupPerfStatsOptions) {
-    return new GameDataServer(gameData, app, htmlPath, bundlePath, bundleMapPath, settingsPath, novaDataPath, playerStore, debug, perfStats);
-}
-
-function compressionMiddleware(req: express.Request, res: express.Response,
-    next: express.NextFunction) {
-    const preferred = negotiateEncoding(req.headers['accept-encoding']);
-    if (!preferred || UNCOMPRESSIBLE_ASSET_PATTERN.test(req.path)) {
-        next();
+function appendVaryHeader(headers: Headers, value: string): void {
+    const existing = headers.get('vary');
+    if (!existing) {
+        headers.set('vary', value);
         return;
     }
+    const tokens = existing.split(',').map(v => v.trim().toLowerCase());
+    if (!tokens.includes(value.toLowerCase())) {
+        headers.set('vary', `${existing}, ${value}`);
+    }
+}
 
-    const chunks: Buffer[] = [];
-    const append = (chunk: any, encoding?: BufferEncoding) => {
-        if (chunk !== undefined && chunk !== null) {
-            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding));
-        }
-    };
-    const originalEnd = res.end.bind(res);
-
-    res.write = ((chunk: any, encoding?: any, callback?: any) => {
-        const writeCallback = typeof encoding === 'function' ? encoding : callback;
-        append(chunk, typeof encoding === 'string' ? encoding as BufferEncoding : undefined);
-        if (typeof writeCallback === 'function') {
-            writeCallback();
-        }
-        return true;
-    }) as typeof res.write;
-    res.end = ((chunk?: any, encoding?: any, callback?: any) => {
-        let endCallback = callback;
-        if (typeof chunk === 'function') {
-            endCallback = chunk;
-            chunk = undefined;
-        } else if (typeof encoding === 'function') {
-            endCallback = encoding;
-        }
-        append(chunk, typeof encoding === 'string' ? encoding as BufferEncoding : undefined);
-
-        const body = Buffer.concat(chunks);
-        const contentType = String(res.getHeader('Content-Type') ?? '');
-        const compressible = /^(text\/|application\/(json|javascript|xml)|image\/svg\+xml)/
-            .test(contentType);
-        if (!compressible || body.length < MIN_COMPRESSIBLE_BYTES
-            || res.getHeader('Content-Encoding')) {
-            (originalEnd as any)(body, endCallback);
-            return res;
-        }
-
-        void compressBuffer(body, preferred, false).then(compressed => {
-            if (compressed.length >= body.length) {
-                (originalEnd as any)(body, endCallback);
-                return;
-            }
-            res.setHeader('Content-Encoding', preferred);
-            res.vary('Accept-Encoding');
-            res.removeHeader('Content-Length');
-            (originalEnd as any)(compressed, endCallback);
-        }, () => {
-            (originalEnd as any)(body, endCallback);
-        });
-        return res;
-    }) as typeof res.end;
-
-    next();
+/**
+ * Serves GameData and gameplay HTTP routes on a Bun-backed `HttpApp`.
+ */
+export function setupRoutes(
+    gameData: GameDataInterface,
+    app: HttpApp,
+    htmlPath: string,
+    bundlePath: string,
+    bundleMapPath: string,
+    settingsPath: string,
+    novaDataPath?: string,
+    playerStore?: PlayerStore,
+    debug: DebugRouteOptions = {},
+    perfStats?: SetupPerfStatsOptions,
+) {
+    return new GameDataServer(
+        gameData,
+        app,
+        htmlPath,
+        bundlePath,
+        bundleMapPath,
+        settingsPath,
+        novaDataPath,
+        playerStore,
+        debug,
+        perfStats,
+    );
 }
 
 interface CachedCompressedAsset {
@@ -187,8 +180,7 @@ class GameDataServer {
     }
 
     private sendNegotiatedBuffers(
-        req: express.Request,
-        res: express.Response,
+        ctx: HttpContext,
         options: {
             raw: Buffer;
             gzip: Buffer;
@@ -197,44 +189,46 @@ class GameDataServer {
             contentType: string;
             cacheControl?: string;
         },
-    ): void {
+    ): Response {
+        const headers = new Headers();
         if (options.cacheControl !== undefined) {
-            res.setHeader('Cache-Control', options.cacheControl);
+            headers.set('Cache-Control', options.cacheControl);
         }
-        res.setHeader('ETag', options.etag);
-        res.setHeader('Vary', 'Accept-Encoding');
+        headers.set('ETag', options.etag);
+        headers.set('Vary', 'Accept-Encoding');
 
-        if (req.headers['if-none-match'] === options.etag) {
-            res.status(304).end();
-            return;
+        if (ctx.req.headers.get('if-none-match') === options.etag) {
+            return new Response(null, { status: 304, headers });
         }
 
-        const encoding = negotiateEncoding(req.headers['accept-encoding']);
-        res.setHeader('Content-Type', options.contentType);
+        const encoding = negotiateEncoding(ctx.req.headers.get('accept-encoding'));
+        headers.set('Content-Type', options.contentType);
+        let selected: Buffer;
         if (encoding === 'br' && options.br.length < options.raw.length) {
-            res.setHeader('Content-Encoding', 'br');
-            res.setHeader('Content-Length', options.br.length);
-            res.status(200).end(req.method === 'HEAD' ? undefined : options.br);
+            headers.set('Content-Encoding', 'br');
+            selected = options.br;
         } else if (encoding === 'gzip' && options.gzip.length < options.raw.length) {
-            res.setHeader('Content-Encoding', 'gzip');
-            res.setHeader('Content-Length', options.gzip.length);
-            res.status(200).end(req.method === 'HEAD' ? undefined : options.gzip);
+            headers.set('Content-Encoding', 'gzip');
+            selected = options.gzip;
         } else {
-            res.setHeader('Content-Length', options.raw.length);
-            res.status(200).end(req.method === 'HEAD' ? undefined : options.raw);
+            selected = options.raw;
         }
+        headers.set('Content-Length', String(selected.length));
+        return new Response(ctx.method === 'HEAD' ? null : toBodyInit(selected), {
+            status: 200,
+            headers,
+        });
     }
 
     private async serveCompressedAsset(
-        req: express.Request,
-        res: express.Response,
+        ctx: HttpContext,
         filePath: string,
         contentType: string,
         cacheControl: (mtimeMs: number) => string,
-    ): Promise<void> {
+    ): Promise<Response> {
         try {
             const asset = await this.getCachedFile(filePath);
-            this.sendNegotiatedBuffers(req, res, {
+            return this.sendNegotiatedBuffers(ctx, {
                 raw: asset.raw,
                 gzip: asset.gzip,
                 br: asset.br,
@@ -243,7 +237,7 @@ class GameDataServer {
                 cacheControl: cacheControl(asset.mtimeMs),
             });
         } catch {
-            res.status(404).send('Not found');
+            return textResponse('Not found', 404);
         }
     }
 
@@ -322,7 +316,7 @@ class GameDataServer {
 
     constructor(
         private readonly gameData: GameDataInterface,
-        private readonly app: Express,
+        private readonly app: HttpApp,
         private readonly htmlPath: string,
         private readonly bundlePath: string,
         private readonly bundleMapPath: string,
@@ -330,7 +324,8 @@ class GameDataServer {
         private readonly novaDataPath?: string,
         private readonly playerStore?: PlayerStore,
         private readonly debug: DebugRouteOptions = {},
-        private readonly perfStatsOptions: SetupPerfStatsOptions = {}) {
+        private readonly perfStatsOptions: SetupPerfStatsOptions = {},
+    ) {
         const env = perfStatsOptions.env ?? process.env;
         this.perfStatsEnabled = isProductionEnv(env)
             ? false
@@ -339,62 +334,127 @@ class GameDataServer {
     }
 
     private setupRoutes(env: Record<string, string | undefined>): string {
-        // The order in which these routes are set up matters.
-        // Earlier routes take precedence over later ones.
-        // NOTE: This can not be converted to RPCs because PIXI.js
-        // expects assets to be loaded from URLs.
-
+        // The order in which wrappers and routes are set up matters.
+        // Outermost wrapper: HTTP rate & wire-byte limiter (measures compressed wire bytes).
         setupHttpLimiter(this.app);
-        this.app.use((req, res, next) => {
+
+        // Access logging wrapper
+        this.app.wrap(async (ctx, next) => {
             const start = Date.now();
-            res.on('finish', () => {
-                const duration = Date.now() - start;
-                // Log non-200 responses, API endpoints, error posts, or slow requests (> 150ms)
-                if (res.statusCode >= 400 || req.path.startsWith('/player') || req.path.startsWith('/api') || req.path === '/client-error' || duration > 150) {
-                    // Never write debug or player tokens to the access log.
-                    const url = redactSensitiveTokens(req.originalUrl || req.url);
-                    const level = res.statusCode >= 500 ? 'ERROR' : res.statusCode >= 400 ? 'WARN' : 'INFO';
-                    console.log(`[${new Date().toISOString()}] [${level}] [HTTP] ${req.method} ${url} ${res.statusCode} (${duration}ms)`);
-                    if (res.statusCode >= 400) {
-                        recordServerLog(
-                            res.statusCode >= 500 ? 'error' : 'warn',
-                            'http',
-                            `${req.method} ${url} ${res.statusCode} (${duration}ms)`,
-                        );
-                    }
+            const res = await next();
+            const duration = Date.now() - start;
+            if (
+                res.status >= 400
+                || ctx.path.startsWith('/player')
+                || ctx.path.startsWith('/api')
+                || ctx.path === '/client-error'
+                || duration > 150
+            ) {
+                // Never write debug or player tokens to the access log.
+                const url = redactSensitiveTokens(ctx.url.pathname + ctx.url.search);
+                const level = res.status >= 500 ? 'ERROR' : res.status >= 400 ? 'WARN' : 'INFO';
+                console.log(`[${new Date().toISOString()}] [${level}] [HTTP] ${ctx.method} ${url} ${res.status} (${duration}ms)`);
+                if (res.status >= 400) {
+                    recordServerLog(
+                        res.status >= 500 ? 'error' : 'warn',
+                        'http',
+                        `${ctx.method} ${url} ${res.status} (${duration}ms)`,
+                    );
                 }
-            });
-            next();
-        });
-        this.app.use(compressionMiddleware);
-        this.app.use(dataPath, (req, res, next) => {
-            res.setHeader('Cache-Control', gameDataCacheControl(req.path));
-            next();
+            }
+            return res;
         });
 
-        this.app.get(path.join(dataPath, ":name/:item.png"), this.requestFulfiller.bind(this));
-        this.app.get(path.join(dataPath, ":name/:item.webp"),
-            this.requestFulfiller.bind(this));
-        this.app.get(path.join(dataPath, ":name/:item.json"), this.requestFulfiller.bind(this));
-        this.app.get(path.join(dataPath, ":name/:item.mp3"), this.requestFulfiller.bind(this));
-        this.app.get(path.join(dataPath, ":name/:item"), this.requestFulfiller.bind(this));
-        this.app.get(idsPath + ".json", (_req, res, next) => {
-            res.setHeader('Cache-Control', REVALIDATE_METADATA_CACHE);
-            next();
-        }, this.idRequestFulfiller.bind(this));
+        // Dynamic text/JSON response compression wrapper (Brotli / Gzip)
+        this.app.wrap(async (ctx, next) => {
+            const preferred = negotiateEncoding(ctx.req.headers.get('accept-encoding'));
+            if (!preferred || UNCOMPRESSIBLE_ASSET_PATTERN.test(ctx.path)) {
+                return next();
+            }
+            const res = await next();
+            if (
+                res.status === 204
+                || res.status === 304
+                || res.headers.has('content-encoding')
+                || res.body === null
+            ) {
+                return res;
+            }
+            const contentType = res.headers.get('content-type') ?? '';
+            const compressible = /^(text\/|application\/(json|javascript|xml)|image\/svg\+xml)/
+                .test(contentType);
+            if (!compressible) {
+                return res;
+            }
+            const declaredLength = res.headers.get('content-length');
+            if (declaredLength !== null && Number(declaredLength) < MIN_COMPRESSIBLE_BYTES) {
+                return res;
+            }
+
+            const raw = Buffer.from(await res.arrayBuffer());
+            if (raw.length < MIN_COMPRESSIBLE_BYTES) {
+                const headers = new Headers(res.headers);
+                headers.set('content-length', String(raw.length));
+                return new Response(ctx.method === 'HEAD' ? null : toBodyInit(raw), {
+                    status: res.status,
+                    statusText: res.statusText,
+                    headers,
+                });
+            }
+
+            try {
+                const compressed = await compressBuffer(raw, preferred, false);
+                const headers = new Headers(res.headers);
+                if (compressed.length < raw.length) {
+                    headers.set('Content-Encoding', preferred);
+                    appendVaryHeader(headers, 'Accept-Encoding');
+                    headers.set('Content-Length', String(compressed.length));
+                    return new Response(ctx.method === 'HEAD' ? null : toBodyInit(compressed), {
+                        status: res.status,
+                        statusText: res.statusText,
+                        headers,
+                    });
+                }
+                headers.set('Content-Length', String(raw.length));
+                return new Response(ctx.method === 'HEAD' ? null : toBodyInit(raw), {
+                    status: res.status,
+                    statusText: res.statusText,
+                    headers,
+                });
+            } catch {
+                const headers = new Headers(res.headers);
+                headers.set('Content-Length', String(raw.length));
+                return new Response(ctx.method === 'HEAD' ? null : toBodyInit(raw), {
+                    status: res.status,
+                    statusText: res.statusText,
+                    headers,
+                });
+            }
+        });
+
+        this.app.get(path.posix.join(dataPath, ':name/:item.png'), ctx => this.requestFulfiller(ctx));
+        this.app.get(path.posix.join(dataPath, ':name/:item.webp'), ctx => this.requestFulfiller(ctx));
+        this.app.get(path.posix.join(dataPath, ':name/:item.json'), ctx => this.requestFulfiller(ctx));
+        this.app.get(path.posix.join(dataPath, ':name/:item.mp3'), ctx => this.requestFulfiller(ctx));
+        this.app.get(path.posix.join(dataPath, ':name/:item'), ctx => this.requestFulfiller(ctx));
+        this.app.get(idsPath + '.json', async () => jsonResponse(await this.gameData.ids, 200, {
+            'Cache-Control': REVALIDATE_METADATA_CACHE,
+        }));
 
         if (this.novaDataPath) {
-            this.app.get("/music/Nova%20Music.mp3", (_req, res) => {
-                res.setHeader('Cache-Control', IMMUTABLE_ASSET_CACHE);
-                res.sendFile(path.join(this.novaDataPath!, "Nova Files",
-                    "Nova Music.mp3"));
+            this.app.get('/music/Nova%20Music.mp3', async () => {
+                const filePath = path.join(this.novaDataPath!, 'Nova Files', 'Nova Music.mp3');
+                const res = await fileResponse(filePath, {
+                    'Cache-Control': IMMUTABLE_ASSET_CACHE,
+                }, 'audio/mpeg');
+                return res ?? textResponse('Not found', 404);
             });
         }
 
-        this.app.all('/preloadData.json', async (req, res) => {
+        this.app.all('/preloadData.json', async ctx => {
             try {
                 const { json, gzip: gzipBuf, br: brBuf, etag } = await this.getPreloadedBuffers();
-                this.sendNegotiatedBuffers(req, res, {
+                return this.sendNegotiatedBuffers(ctx, {
                     raw: json,
                     gzip: gzipBuf,
                     br: brBuf,
@@ -403,35 +463,67 @@ class GameDataServer {
                     cacheControl: REVALIDATE_METADATA_CACHE,
                 });
             } catch {
-                res.status(500).send('Failed to serve preload data');
+                return textResponse('Failed to serve preload data', 500);
             }
         });
 
-        this.app.use(settingsPrefix, (_req, res, next) => {
-            res.setHeader('Cache-Control', 'no-cache');
-            next();
-        },
-            express.static(path.dirname(this.settingsPath)));
+        // Serve controls.json directly from settingsPath (honors custom paths in tests)
+        this.app.get('/settings/controls.json', async () => {
+            const res = await fileResponse(this.settingsPath, {
+                'Cache-Control': 'no-cache',
+            }, 'application/json; charset=utf-8');
+            return res ?? textResponse('Not found', 404);
+        });
 
-        this.app.post('/client-error', express.text({ type: '*/*' }), (req, res) => {
-            let payload: any = req.body;
-            if (typeof payload === 'string') {
-                try { payload = JSON.parse(payload); } catch {}
+        const settingsDir = path.resolve(path.dirname(this.settingsPath));
+        this.app.use(settingsPrefix, async ctx => {
+            if (ctx.method !== 'GET' && ctx.method !== 'HEAD') {
+                return textResponse('Not found', 404);
             }
-            const { message, stack, context, systemId, url, playerToken } =
-                (payload && typeof payload === 'object') ? payload : { message: String(payload) };
-            const pilotTag = playerToken ? `[${redactPilotToken(String(playerToken))}] ` : '';
+            const prefixWithSlash = settingsPrefix.endsWith('/') ? settingsPrefix : `${settingsPrefix}/`;
+            if (!ctx.path.startsWith(prefixWithSlash)) {
+                return textResponse('Not found', 404);
+            }
+            let relPath: string;
+            try {
+                relPath = decodeURIComponent(ctx.path.slice(prefixWithSlash.length));
+            } catch {
+                return textResponse('Bad Request', 400);
+            }
+            if (!relPath || relPath.includes('\0')) {
+                return textResponse('Not found', 404);
+            }
+            const resolved = path.resolve(settingsDir, relPath);
+            if (!resolved.startsWith(settingsDir + path.sep)) {
+                return textResponse('Not found', 404);
+            }
+            const res = await fileResponse(resolved, { 'Cache-Control': 'no-cache' });
+            return res ?? textResponse('Not found', 404);
+        });
+
+        this.app.post('/client-error', async ctx => {
+            const rawText = await readLimitedText(ctx.req, CLIENT_ERROR_MAX_BYTES);
+            let payload: unknown = rawText;
+            try {
+                payload = JSON.parse(rawText);
+            } catch {}
+            const obj = (payload && typeof payload === 'object')
+                ? payload as Record<string, unknown>
+                : { message: String(payload) };
+            const pilotTag = obj.playerToken
+                ? `[${redactPilotToken(String(obj.playerToken))}] `
+                : '';
             const detail = redactSensitiveTokens(
-                `[sys:${systemId || 'none'}] [ctx:${context || 'general'}] ${pilotTag}${message}${url ? ` (at ${url})` : ''}${stack ? `\nStack: ${stack}` : ''}`,
+                `[sys:${obj.systemId || 'none'}] [ctx:${obj.context || 'general'}] ${pilotTag}${obj.message}${obj.url ? ` (at ${obj.url})` : ''}${obj.stack ? `\nStack: ${obj.stack}` : ''}`,
             );
             recordServerLog('error', 'client-error', detail);
             console.error(`[CLIENT TELEMETRY] [${new Date().toISOString()}] ${detail}`);
-            res.status(204).end();
+            return emptyResponse(204);
         });
 
-        // Mount /perf_stats BEFORE any global express.json() body parser (and
-        // before the '/' catch-all) so production 404s without reading the body
-        // and dev enforces its own 16 KB limit and pre-parse rate limiter.
+        // Mount /perf_stats BEFORE player routes and before the '/' catch-all
+        // so production 404s without reading the body and dev enforces its own
+        // 16 KB limit and pre-parse rate limiter.
         const perfStatsDefaultDir = this.perfStatsOptions.defaultDir
             ?? path.resolve(path.dirname(this.bundlePath), '..', 'perf_stats');
         const perfStatsStatus = installPerfStats(this.app, {
@@ -441,40 +533,52 @@ class GameDataServer {
         });
 
         if (this.playerStore) {
-            this.app.use(express.json({ limit: '10mb' }));
-            this.app.post('/player/combat/shop', async (req, res) => {
-                const token = req.body?.token;
-                const decoded = decodePlayerState(req.body?.state);
-                if (typeof token !== 'string' || decoded._tag === 'Left'
-                    || typeof req.body?.planet !== 'string'
-                    || !Number.isSafeInteger(req.body?.revision)
-                    || !['open', 'close', 'buy', 'sell', 'ship', 'refuel', 'recover', 'sync', 'grant', 'sell_hangar', 'hire_escort'].includes(req.body?.action)
-                    || req.body?.item !== undefined && typeof req.body.item !== 'string'
-                    || req.body?.quantity !== undefined && (!Number.isSafeInteger(req.body.quantity) || req.body.quantity <= 0)
-                    || (req.body?.action === 'sell_hangar' || req.body?.action === 'hire_escort') && typeof req.body?.item !== 'string'
-                    || req.body?.action === 'grant' && (typeof req.body?.item !== 'string' || !isShipGrantSource(req.body?.source))
-                    || req.body?.source !== undefined && !isShipGrantSource(req.body.source)
-                    || req.body?.resolveAction !== undefined && !['open', 'close', 'buy', 'sell', 'ship', 'refuel', 'grant', 'sell_hangar', 'hire_escort'].includes(req.body.resolveAction)) {
-                    res.status(400).send('Invalid combat transaction');
-                    return;
+            this.app.post('/player/combat/shop', async ctx => {
+                const rawBody = await readJsonBody(ctx.req, PLAYER_JSON_MAX_BYTES);
+                const body = (rawBody && typeof rawBody === 'object')
+                    ? rawBody as Record<string, any>
+                    : undefined;
+                const token = body?.token;
+                const decoded = decodePlayerState(body?.state);
+                if (
+                    typeof token !== 'string' || decoded._tag === 'Left'
+                    || typeof body?.planet !== 'string'
+                    || !Number.isSafeInteger(body?.revision)
+                    || !['open', 'close', 'buy', 'sell', 'ship', 'refuel', 'recover', 'sync', 'grant', 'sell_hangar', 'hire_escort'].includes(body?.action)
+                    || body?.item !== undefined && typeof body.item !== 'string'
+                    || body?.quantity !== undefined && (!Number.isSafeInteger(body.quantity) || body.quantity <= 0)
+                    || (body?.action === 'sell_hangar' || body?.action === 'hire_escort') && typeof body?.item !== 'string'
+                    || body?.action === 'grant' && (typeof body?.item !== 'string' || !isShipGrantSource(body?.source))
+                    || body?.source !== undefined && !isShipGrantSource(body?.source)
+                    || body?.resolveAction !== undefined && !['open', 'close', 'buy', 'sell', 'ship', 'refuel', 'grant', 'sell_hangar', 'hire_escort'].includes(body.resolveAction)
+                ) {
+                    return textResponse('Invalid combat transaction', 400);
                 }
                 try {
                     const result = await combatLedger(this.playerStore!, this.gameData).transact(token, {
-                        action: req.body.action, planet: req.body.planet, revision: req.body.revision,
-                        item: req.body.item, quantity: req.body.quantity, outfits: req.body.outfits,
-                        resolveAction: req.body.resolveAction, source: req.body.source, state: decoded.right,
+                        action: body.action,
+                        planet: body.planet,
+                        revision: body.revision,
+                        item: body.item,
+                        quantity: body.quantity,
+                        outfits: body.outfits,
+                        resolveAction: body.resolveAction,
+                        source: body.source,
+                        state: decoded.right,
                     } as CombatShopRequest);
-                    res.send(result);
+                    return jsonResponse(result);
                 } catch (error) {
-                    res.status(409).send(error instanceof Error ? error.message : 'Combat transaction rejected');
+                    return textResponse(
+                        error instanceof Error ? error.message : 'Combat transaction rejected',
+                        409,
+                    );
                 }
             });
-            this.app.get('/player/state', async (req, res) => {
-                const token = typeof req.query.token === 'string'
-                    ? req.query.token : undefined;
+
+            this.app.get('/player/state', async ctx => {
+                const token = ctx.url.searchParams.get('token') ?? undefined;
                 if (!token) {
-                    res.status(400).send('Missing player token');
-                    return;
+                    return textResponse('Missing player token', 400);
                 }
                 const [player, quarantine] = await Promise.all([
                     this.playerStore!.get(token),
@@ -482,10 +586,9 @@ class GameDataServer {
                         ?? Promise.resolve('none' as const),
                 ]);
                 if (!player && quarantine === 'none') {
-                    res.status(404).send('Player not found');
-                    return;
+                    return textResponse('Player not found', 404);
                 }
-                res.send(makePlayerData('persisted', {
+                return jsonResponse(makePlayerData('persisted', {
                     pilotId: publicPilotId(token),
                     ...(player === undefined ? {} : {
                         state: player,
@@ -496,39 +599,40 @@ class GameDataServer {
                     quarantine,
                 }));
             });
+
             // The server's template for a brand-new pilot (default chär).
-            // Clients should build New Pilot state from this rather than from
-            // createInitialPlayerState, so start system, date and legal
-            // records match what the server grants.
-            this.app.get('/player/new-pilot', async (_req, res) => {
-                res.send(PlayerStateCodec.encode(
-                    await this.playerStore!.startingState() as PlayerState));
-            });
-            this.app.get('/player/snapshots', async (req, res) => {
-                const token = typeof req.query.token === 'string'
-                    ? req.query.token : undefined;
+            this.app.get('/player/new-pilot', async () => jsonResponse(
+                PlayerStateCodec.encode(
+                    await this.playerStore!.startingState() as PlayerState,
+                ),
+            ));
+
+            this.app.get('/player/snapshots', async ctx => {
+                const token = ctx.url.searchParams.get('token') ?? undefined;
                 if (!token) {
-                    res.status(400).send('Missing player token');
-                    return;
+                    return textResponse('Missing player token', 400);
                 }
                 const snapshots = await this.playerStore!.getSnapshots(token);
-                res.send(snapshots.map(summarizeSnapshot));
+                return jsonResponse(snapshots.map(summarizeSnapshot));
             });
-            this.app.post('/player/snapshots', async (req, res) => {
-                const token = typeof req.body?.token === 'string'
-                    ? req.body.token : undefined;
+
+            this.app.post('/player/snapshots', async ctx => {
+                const rawBody = await readJsonBody(ctx.req, PLAYER_JSON_MAX_BYTES);
+                const body = (rawBody && typeof rawBody === 'object')
+                    ? rawBody as Record<string, any>
+                    : undefined;
+                const token = typeof body?.token === 'string'
+                    ? body.token : undefined;
                 if (!token) {
-                    res.status(400).send('Missing player token');
-                    return;
+                    return textResponse('Missing player token', 400);
                 }
-                const state = req.body?.state;
+                const state = body?.state;
                 if (!state || typeof state !== 'object') {
-                    res.status(400).send('Missing pilot state');
-                    return;
+                    return textResponse('Missing pilot state', 400);
                 }
-                const reason = req.body?.reason === 'landing'
-                    || req.body?.reason === 'manual'
-                    ? req.body.reason
+                const reason = body?.reason === 'landing'
+                    || body?.reason === 'manual'
+                    ? body.reason
                     : 'manual';
                 const existing = await this.playerStore!.get(token);
                 const baseline = existing ?? await this.playerStore!.startingState();
@@ -553,24 +657,22 @@ class GameDataServer {
                         : {}),
                     combatResources: existing?.combatResources,
                 };
-                const ship = req.body?.ship;
+                const ship = body?.ship;
                 let decodedShip: EncodedEntity | undefined;
                 if (ship !== undefined) {
                     const shipResult = EncodedEntity.decode(ship);
                     if (shipResult._tag === 'Left') {
-                        res.status(400).send('Invalid ship snapshot');
-                        return;
+                        return textResponse('Invalid ship snapshot', 400);
                     }
                     decodedShip = shipResult.right;
                 }
-                const replaceCurrent = req.body?.replaceCurrent;
-                const replaceShip = req.body?.replaceShip;
+                const replaceCurrent = body?.replaceCurrent;
+                const replaceShip = body?.replaceShip;
                 let decodedReplaceShip: EncodedEntity | undefined;
                 if (replaceCurrent && typeof replaceCurrent === 'object' && replaceShip !== undefined) {
                     const replaceShipResult = EncodedEntity.decode(replaceShip);
                     if (replaceShipResult._tag === 'Left') {
-                        res.status(400).send('Invalid replacement ship');
-                        return;
+                        return textResponse('Invalid replacement ship', 400);
                     }
                     decodedReplaceShip = replaceShipResult.right;
                 }
@@ -594,8 +696,7 @@ class GameDataServer {
                     );
                 } catch (error) {
                     console.error('Pilot archive failed', error);
-                    res.status(500).send('Pilot archive failed');
-                    return;
+                    return textResponse('Pilot archive failed', 500);
                 }
                 if (replaceCurrent && typeof replaceCurrent === 'object') {
                     const encodedReplaceShip = isArenaMode(baseline)
@@ -669,75 +770,70 @@ class GameDataServer {
                         }
                     } catch (error) {
                         console.error('Pilot switch save failed', error);
-                        res.status(500).send('Pilot switch save failed');
-                        return;
+                        return textResponse('Pilot switch save failed', 500);
                     }
                 }
                 const snapshots = await this.playerStore!.getSnapshots(token);
-                res.send(snapshots.map(summarizeSnapshot));
+                return jsonResponse(snapshots.map(summarizeSnapshot));
             });
-            this.app.post('/player/snapshots/:snapshotId/restore',
-                async (req, res) => {
-                    const token = typeof req.body?.token === 'string'
-                        ? req.body.token : undefined;
-                    if (!token) {
-                        res.status(400).send('Missing player token');
-                        return;
-                    }
-                    const snapshotId = Array.isArray(req.params.snapshotId)
-                        ? req.params.snapshotId[0]
-                        : req.params.snapshotId;
-                    const player = await this.playerStore!.restoreSnapshot(
-                        token, snapshotId);
-                    if (!player) {
-                        res.status(404).send('Snapshot not found');
-                        return;
-                    }
-                    const liveAuthority = combatLedger(this.playerStore!, this.gameData).getSync(token);
-                    if (liveAuthority && !liveAuthority.retired) {
-                        const synced = toPersistentPlayerState(player) as PlayerState;
-                        synced.combatResources = copyCombatResources(liveAuthority.balance);
-                        synced.fuel = liveAuthority.balance.fuel;
-                        synced.shipId = liveAuthority.balance.shipId;
-                        synced.credits = player.credits;
-                        liveAuthority.state = synced;
-                        liveAuthority.clearLandingState();
-                        liveAuthority.receipts.clear();
-                        syncFlightRecordRevision(liveAuthority, player.revision);
-                    }
-                    res.send(makePlayerData('persisted', {
-                        pilotId: publicPilotId(token),
-                        state: player,
-                        savedAt: player.savedAt,
-                        ship: player.ship,
-                        snapshots: player.snapshots,
-                    }));
-                });
-            this.app.get('/api/galaxy/pilots', async (req, res) => {
+
+            this.app.post('/player/snapshots/:snapshotId/restore', async ctx => {
+                const rawBody = await readJsonBody(ctx.req, PLAYER_JSON_MAX_BYTES);
+                const body = (rawBody && typeof rawBody === 'object')
+                    ? rawBody as Record<string, unknown>
+                    : undefined;
+                const token = typeof body?.token === 'string'
+                    ? body.token : undefined;
+                if (!token) {
+                    return textResponse('Missing player token', 400);
+                }
+                const snapshotId = ctx.params.snapshotId ?? '';
+                const player = await this.playerStore!.restoreSnapshot(token, snapshotId);
+                if (!player) {
+                    return textResponse('Snapshot not found', 404);
+                }
+                const liveAuthority = combatLedger(this.playerStore!, this.gameData).getSync(token);
+                if (liveAuthority && !liveAuthority.retired) {
+                    const synced = toPersistentPlayerState(player) as PlayerState;
+                    synced.combatResources = copyCombatResources(liveAuthority.balance);
+                    synced.fuel = liveAuthority.balance.fuel;
+                    synced.shipId = liveAuthority.balance.shipId;
+                    synced.credits = player.credits;
+                    liveAuthority.state = synced;
+                    liveAuthority.clearLandingState();
+                    liveAuthority.receipts.clear();
+                    syncFlightRecordRevision(liveAuthority, player.revision);
+                }
+                return jsonResponse(makePlayerData('persisted', {
+                    pilotId: publicPilotId(token),
+                    state: player,
+                    savedAt: player.savedAt,
+                    ship: player.ship,
+                    snapshots: player.snapshots,
+                }));
+            });
+
+            this.app.get('/api/galaxy/pilots', async ctx => {
                 try {
-                    const rawMode = typeof req.query.gameMode === 'string'
-                        ? req.query.gameMode
-                        : undefined;
+                    const rawMode = ctx.url.searchParams.get('gameMode') ?? undefined;
                     const gameMode = rawMode ? normalizeRealmMode(rawMode) : undefined;
                     const list = await this.playerStore!.getAllPilotsSummary?.(gameMode) ?? [];
-                    res.json(list);
+                    return jsonResponse(list);
                 } catch (error) {
                     console.error('Failed to get pilot directory', error);
-                    res.status(500).send('Failed to get pilot directory');
+                    return textResponse('Failed to get pilot directory', 500);
                 }
             });
-            this.app.get('/api/bar/chat', async (req, res) => {
-                const rawPlanetId = typeof req.query.planetId === 'string'
-                    ? req.query.planetId.trim()
-                    : '';
+
+            this.app.get('/api/bar/chat', async ctx => {
+                const rawPlanetId = ctx.url.searchParams.get('planetId')?.trim() ?? '';
                 if (!rawPlanetId || rawPlanetId.length > 64) {
-                    res.status(400).send('Missing or invalid planetId');
-                    return;
+                    return textResponse('Missing or invalid planetId', 400);
                 }
                 const gameMode = normalizeRealmMode(
-                    typeof req.query.gameMode === 'string' ? req.query.gameMode : undefined,
+                    ctx.url.searchParams.get('gameMode') ?? undefined,
                 );
-                const headerToken = req.header('X-Nova-Player-Token')?.trim();
+                const headerToken = ctx.req.headers.get('x-nova-player-token')?.trim();
                 if (headerToken) {
                     const stored = await this.playerStore!.get(headerToken);
                     if (stored) {
@@ -746,29 +842,30 @@ class GameDataServer {
                             pilotName: stored.pilotName,
                             shipId: stored.shipId,
                         });
-                        res.json(snapshot);
-                        return;
+                        return jsonResponse(snapshot);
                     }
                 }
-                res.json(this.barChat.snapshot(gameMode, rawPlanetId));
+                return jsonResponse(this.barChat.snapshot(gameMode, rawPlanetId));
             });
-            this.app.post('/api/bar/chat', async (req, res) => {
-                const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
-                const planetId = typeof req.body?.planetId === 'string' ? req.body.planetId.trim() : '';
+
+            this.app.post('/api/bar/chat', async ctx => {
+                const rawBody = await readJsonBody(ctx.req, PLAYER_JSON_MAX_BYTES);
+                const body = (rawBody && typeof rawBody === 'object')
+                    ? rawBody as Record<string, unknown>
+                    : undefined;
+                const token = typeof body?.token === 'string' ? body.token.trim() : '';
+                const planetId = typeof body?.planetId === 'string' ? body.planetId.trim() : '';
                 if (!token) {
-                    res.status(401).send('Missing player token');
-                    return;
+                    return textResponse('Missing player token', 401);
                 }
                 if (!planetId || planetId.length > 64) {
-                    res.status(400).send('Missing or invalid planetId');
-                    return;
+                    return textResponse('Missing or invalid planetId', 400);
                 }
                 const stored = await this.playerStore!.get(token);
                 if (!stored) {
-                    res.status(401).send('Unknown pilot session');
-                    return;
+                    return textResponse('Unknown pilot session', 401);
                 }
-                const gameMode = normalizeRealmMode(req.body?.gameMode ?? stored.gameMode);
+                const gameMode = normalizeRealmMode(body?.gameMode ?? stored.gameMode);
                 const result = this.barChat.postMessage(
                     gameMode,
                     planetId,
@@ -777,56 +874,53 @@ class GameDataServer {
                         pilotName: stored.pilotName,
                         shipId: stored.shipId,
                     },
-                    req.body?.text,
+                    body?.text,
                 );
                 if (!result.ok) {
-                    res.status(result.status).send(result.error);
-                    return;
+                    return textResponse(result.error, result.status);
                 }
-                res.json({
+                return jsonResponse({
                     message: result.message,
                     snapshot: result.snapshot,
                 });
             });
-            this.app.post('/api/bar/leave', (req, res) => {
-                const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
-                const planetId = typeof req.body?.planetId === 'string' ? req.body.planetId.trim() : '';
+
+            this.app.post('/api/bar/leave', async ctx => {
+                const rawBody = await readJsonBody(ctx.req, PLAYER_JSON_MAX_BYTES);
+                const body = (rawBody && typeof rawBody === 'object')
+                    ? rawBody as Record<string, unknown>
+                    : undefined;
+                const token = typeof body?.token === 'string' ? body.token.trim() : '';
+                const planetId = typeof body?.planetId === 'string' ? body.planetId.trim() : '';
                 if (!token || !planetId || planetId.length > 64) {
-                    res.status(204).end();
-                    return;
+                    return emptyResponse(204);
                 }
-                const gameMode = normalizeRealmMode(req.body?.gameMode);
+                const gameMode = normalizeRealmMode(body?.gameMode);
                 this.barChat.leave(gameMode, planetId, publicPilotId(token));
-                res.status(204).end();
+                return emptyResponse(204);
             });
         }
-        if (!this.playerStore) this.app.use(express.json({ limit: '64kb' }));
-        setupDebugRoutes(this.app, this.gameData, this.playerStore, this.debug);
 
-        //        // This has to be here or else sourcemaps don't work!
-        //        const staticPath = path.join(this.appRoot, "build", "static");
-        //        this.app.use("/static", express.static(staticPath));
-        this.app.use("/settings/controls.json", (_req: express.Request, res: express.Response) => {
-            res.setHeader('Cache-Control', 'no-cache');
-            res.sendFile(this.settingsPath);
-        });
+        setupDebugRoutes(
+            this.app,
+            this.gameData,
+            this.playerStore,
+            this.debug,
+            this.playerStore ? PLAYER_JSON_MAX_BYTES : 64 * 1024,
+        );
 
         const chunksDir = path.join(path.dirname(this.bundlePath), 'chunks');
-        this.app.get('/chunks/:chunkFile', async (req: express.Request, res: express.Response) => {
-            const rawName = Array.isArray(req.params.chunkFile)
-                ? req.params.chunkFile[0]
-                : req.params.chunkFile;
+        this.app.get('/chunks/:chunkFile', async ctx => {
+            const rawName = ctx.params.chunkFile ?? '';
             if (!/^[A-Za-z0-9._-]+\.js(?:\.map)?$/.test(rawName)) {
-                res.status(400).send('Invalid chunk name');
-                return;
+                return textResponse('Invalid chunk name', 400);
             }
             const chunkPath = path.join(chunksDir, rawName);
             const contentType = rawName.endsWith('.map')
                 ? 'application/json; charset=utf-8'
                 : 'application/javascript; charset=utf-8';
-            await this.serveCompressedAsset(
-                req,
-                res,
+            return this.serveCompressedAsset(
+                ctx,
                 chunkPath,
                 contentType,
                 () => IMMUTABLE_ASSET_CACHE,
@@ -834,77 +928,63 @@ class GameDataServer {
         });
 
         const assetsDir = path.join(path.dirname(this.bundlePath), 'assets');
-        this.app.get('/assets/:assetFile', (req: express.Request, res: express.Response) => {
-            const rawName = Array.isArray(req.params.assetFile)
-                ? req.params.assetFile[0]
-                : req.params.assetFile;
+        this.app.get('/assets/:assetFile', async ctx => {
+            const rawName = ctx.params.assetFile ?? '';
             if (!/^[A-Za-z0-9._-]+\.(?:webp|png|jpg|jpeg)$/.test(rawName)) {
-                res.status(400).send('Invalid asset name');
-                return;
+                return textResponse('Invalid asset name', 400);
             }
             const assetPath = path.join(assetsDir, rawName);
-            res.setHeader('Cache-Control', 'public, max-age=86400');
-            res.sendFile(assetPath, err => {
-                if (err && !res.headersSent) {
-                    res.status(404).send('Asset not found');
-                }
+            const res = await fileResponse(assetPath, {
+                'Cache-Control': 'public, max-age=86400',
             });
+            return res ?? textResponse('Asset not found', 404);
         });
 
-        this.app.use("/browser_bundle.js", async (req: express.Request, res: express.Response) => {
-            await this.serveCompressedAsset(
-                req,
-                res,
-                this.bundlePath,
-                'application/javascript; charset=utf-8',
-                mtimeMs => req.query.v === String(Math.floor(mtimeMs))
-                    ? IMMUTABLE_ASSET_CACHE
-                    : 'no-cache',
-            );
-        });
+        this.app.use('/browser_bundle.js', async ctx => this.serveCompressedAsset(
+            ctx,
+            this.bundlePath,
+            'application/javascript; charset=utf-8',
+            mtimeMs => ctx.url.searchParams.get('v') === String(Math.floor(mtimeMs))
+                ? IMMUTABLE_ASSET_CACHE
+                : 'no-cache',
+        ));
 
-        this.app.use("/browser_bundle.js.map", async (req: express.Request, res: express.Response) => {
-            await this.serveCompressedAsset(
-                req,
-                res,
-                this.bundleMapPath,
-                'application/json; charset=utf-8',
-                () => 'no-cache',
-            );
-        });
+        this.app.use('/browser_bundle.js.map', async ctx => this.serveCompressedAsset(
+            ctx,
+            this.bundleMapPath,
+            'application/json; charset=utf-8',
+            () => 'no-cache',
+        ));
 
-        this.app.use("/", async (_req: express.Request, res: express.Response) => {
-            res.setHeader('Cache-Control', 'no-cache');
+        this.app.use('/', async () => {
             try {
                 const html = await this.getIndexHtml();
-                res.type('html').send(html);
+                return htmlResponse(html, 200, { 'Cache-Control': 'no-cache' });
             } catch {
-                res.status(500).send('Failed to load index');
+                return textResponse('Failed to load index', 500);
             }
         });
         return perfStatsStatus;
     }
 
-    private async requestFulfiller(req: express.Request, res: express.Response): Promise<void> {
-        const name: string = Array.isArray(req.params.name) ? req.params.name[0] : req.params.name;
-        const item: string = Array.isArray(req.params.item) ? req.params.item[0] : req.params.item;
-        const wantsWebP = /\.webp$/i.test(req.path);
+    private async requestFulfiller(ctx: HttpContext): Promise<Response> {
+        const name = ctx.params.name ?? '';
+        const item = ctx.params.item ?? '';
+        const wantsWebP = /\.webp$/i.test(ctx.path);
+        const cacheHeaders = { 'Cache-Control': gameDataCacheControl(ctx.path) };
 
-        // TODO: Replace with protobufs
         const dataGettable = Object.prototype.hasOwnProperty.call(this.gameData.data, name)
             ? this.gameData.data[name as NovaDataType]
             : undefined;
 
         if (!dataGettable) {
-            res.status(404).send("Unknown data type " + name);
-            return;
+            return textResponse('Unknown data type ' + name, 404, cacheHeaders);
         }
 
         try {
             const validIds = await this.validIdsForType(name);
             if (!validIds || !validIds.has(item)) {
-                res.status(404).send('Not found');
-                return;
+                return textResponse('Not found', 404, cacheHeaders);
             }
 
             const data = await dataGettable.get(item);
@@ -915,25 +995,22 @@ class GameDataServer {
                         `${name}\0${item}`,
                         buffer,
                     );
-                    res.type('webp').send(webP);
-                } else if (name === 'SoundFile' || /\.mp3$/i.test(req.path)) {
-                    if (buffer.length === 0) {
-                        res.status(404).send('Sound file empty');
-                    } else {
-                        res.type('audio/mpeg').send(buffer);
-                    }
-                } else {
-                    res.type('png').send(buffer);
+                    return binaryResponse(webP, 'image/webp', 200, cacheHeaders);
                 }
-            } else {
-                res.send(data);
+                if (name === 'SoundFile' || /\.mp3$/i.test(ctx.path)) {
+                    if (buffer.length === 0) {
+                        return textResponse('Sound file empty', 404, cacheHeaders);
+                    }
+                    return binaryResponse(buffer, 'audio/mpeg', 200, cacheHeaders);
+                }
+                return binaryResponse(buffer, 'image/png', 200, cacheHeaders);
             }
+            if (typeof data === 'string') {
+                return textResponse(data, 200, cacheHeaders);
+            }
+            return jsonResponse(data, 200, cacheHeaders);
         } catch {
-            res.status(404).send('Not found');
+            return textResponse('Not found', 404, cacheHeaders);
         }
-    }
-
-    private async idRequestFulfiller(_req: express.Request, res: express.Response): Promise<void> {
-        res.send(await this.gameData.ids);
     }
 }

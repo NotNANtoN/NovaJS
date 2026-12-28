@@ -11,7 +11,7 @@ Use this workflow when validating UI, PixiJS rendering, input handling, spacepor
 - Build first: `bun run build`.
 - Start the server on an isolated port with HTTP rate limiting disabled so rapid probes are not throttled:
   ```bash
-  NOVA_PORT=8099 NOVA_HTTP_LIMIT_ENABLED=false node dist/server.js
+  NOVA_PORT=8099 NOVA_HTTP_LIMIT_ENABLED=false bun dist/server.js
   ```
 - Optional debug menu for rapid state setup: add `NOVA_DEBUG_TOKEN=local-dev-debug-token` and open `http://127.0.0.1:8099/?debug=local-dev-debug-token`.
 

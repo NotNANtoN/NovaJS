@@ -1,25 +1,64 @@
 import { isLeft } from 'nova_ecs/either';
-import https from "https";
-import http from "http";
-import { BehaviorSubject, Subject } from "rxjs";
-import { v4 } from "uuid";
-import WebSocket, { WebSocketServer } from "ws";
+import { BehaviorSubject, Subject } from 'rxjs';
+import { v4 } from 'uuid';
 import {
     BinaryPacketSession,
     decodeFastBinaryPacket,
     isBinaryPacket,
     tryEncodeFastBinaryPacket,
-} from "./binary_packet";
-import { ChannelServer, MessageWithSourceType, SUPERSEDED_SESSION_CLOSE_CODE } from "./Channel";
-import { SocketMessage } from "./SocketMessage";
+} from './binary_packet';
+import { ChannelServer, MessageWithSourceType, SUPERSEDED_SESSION_CLOSE_CODE } from './Channel';
+import { SocketMessage } from './SocketMessage';
 
-const MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
+export const WS_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
+const WS_OPEN = 1;
+
+export interface NovaWebSocketData {
+    clientId?: string;
+    playerToken?: string;
+}
+
+/**
+ * Structural subset of Bun's `ServerWebSocket<NovaWebSocketData>` so unit tests
+ * can drive `SocketChannelServer` directly without requiring an OS socket.
+ */
+export interface ServerWebSocketLike {
+    readonly readyState: number;
+    readonly data: NovaWebSocketData;
+    send(data: string | ArrayBufferView | ArrayBuffer, compress?: boolean): unknown;
+    close(code?: number, reason?: string): void;
+    terminate?(): void;
+}
+
+export interface SocketChannelServerWebSocketHandler {
+    maxPayloadLength: number;
+    idleTimeout: number;
+    perMessageDeflate: boolean;
+    open: (ws: ServerWebSocketLike) => void;
+    message: (ws: ServerWebSocketLike, message: string | Buffer) => void;
+    close: (ws: ServerWebSocketLike) => void;
+}
 
 interface Client {
-    socket: WebSocket;
+    socket: ServerWebSocketLike;
     playerToken?: string;
     keepaliveTimeout?: NodeJS.Timeout;
     binarySession: BinaryPacketSession;
+}
+
+export function extractPlayerTokenFromUrl(rawUrl: string | undefined): string | undefined {
+    if (!rawUrl) {
+        return undefined;
+    }
+    try {
+        const url = rawUrl.startsWith('http://') || rawUrl.startsWith('https://')
+            || rawUrl.startsWith('ws://') || rawUrl.startsWith('wss://')
+            ? new URL(rawUrl)
+            : new URL(rawUrl, 'http://localhost');
+        return url.searchParams.get('playerToken') ?? undefined;
+    } catch {
+        return undefined;
+    }
 }
 
 export class SocketChannelServer implements ChannelServer {
@@ -29,45 +68,31 @@ export class SocketChannelServer implements ChannelServer {
     readonly connected = new BehaviorSubject(true); // Server is always connected
 
     private clientMap = new Map<string, Client>();
-    readonly wss: WebSocketServer;
     private warn: (m: string) => void = console.warn;
 
-    // Send a ping if a packet hasn't been received in this long
+    // Send a ping if a packet hasn't been received in this long.
     // If the ping doesn't get back in this much time, disconnect them.
     readonly timeout: number;
 
-    constructor({ server, warn, wss, timeout }: {
-        server?: http.Server | https.Server,
-        warn?: ((m: string) => void),
-        wss?: WebSocketServer,
-        timeout?: number,
-    }) {
+    /** Native Bun.serve `websocket` handler bound to this channel server. */
+    readonly websocketHandler: SocketChannelServerWebSocketHandler;
 
+    constructor({ warn, timeout }: {
+        warn?: (m: string) => void;
+        timeout?: number;
+    } = {}) {
         if (warn) {
             this.warn = warn;
         }
-
-        if (wss) {
-            this.wss = wss;
-        }
-        else if (server) {
-            this.wss = new WebSocketServer({
-                server: server,
-                // Game packets are a few KB; the ws default is 100 MiB.
-                maxPayload: MAX_PAYLOAD_BYTES,
-            });
-        }
-        else {
-            throw new Error("httpsServer or wss must be defined");
-        }
-
-        if (timeout) {
-            this.timeout = timeout;
-        } else {
-            this.timeout = 30000;
-        }
-
-        this.wss.on("connection", this.onConnect.bind(this));
+        this.timeout = timeout ?? 30_000;
+        this.websocketHandler = {
+            maxPayloadLength: WS_MAX_PAYLOAD_BYTES,
+            idleTimeout: Math.min(960, Math.max(120, Math.ceil((this.timeout * 3) / 1000))),
+            perMessageDeflate: false,
+            open: (ws) => this.handleOpen(ws),
+            message: (ws, data) => this.handleMessage(ws, data),
+            close: (ws) => this.handleClose(ws),
+        };
     }
 
     get clients() {
@@ -78,13 +103,14 @@ export class SocketChannelServer implements ChannelServer {
         return this.clientMap.has(clientId);
     }
 
-    private sendRawIfOpen(destination: string,
-        socketMessage: SocketMessage): boolean {
-
+    private sendRawIfOpen(
+        destination: string,
+        socketMessage: SocketMessage,
+    ): boolean {
         const client = this.clientMap.get(destination);
         if (!client) {
             this.warn(`No such client ${destination}`);
-        } else if (client.socket.readyState === WebSocket.OPEN) {
+        } else if (client.socket.readyState === WS_OPEN) {
             const binary = tryEncodeFastBinaryPacket(socketMessage, client.binarySession);
             client.socket.send(binary ?? JSON.stringify(socketMessage));
             return true;
@@ -114,7 +140,11 @@ export class SocketChannelServer implements ChannelServer {
                 // Remove the client if it hasn't responded. Terminate the
                 // socket too; otherwise a half-open TCP connection leaks.
                 try {
-                    client.socket.terminate();
+                    if (client.socket.terminate) {
+                        client.socket.terminate();
+                    } else {
+                        client.socket.close();
+                    }
                 } catch {}
                 this.handleClientClose(uuid);
             }, this.timeout);
@@ -125,33 +155,26 @@ export class SocketChannelServer implements ChannelServer {
         return this.clientMap.get(clientId)?.playerToken;
     }
 
-    /** Handles when a client first connects */
-    private onConnect(webSocket: WebSocket, request?: http.IncomingMessage) {
+    /** Handles a newly opened WebSocket connection. */
+    handleOpen(webSocket: ServerWebSocketLike): string | undefined {
         // Guard against already-closing/closed incoming sockets before evicting
         // existing sessions, mutating clientMap, or starting keepalive timers.
-        if (
-            webSocket.readyState !== WebSocket.CONNECTING
-            && webSocket.readyState !== WebSocket.OPEN
-        ) {
-            webSocket.on("error", () => {});
-            const state = webSocket.readyState === WebSocket.CLOSING
-                ? "CLOSING" : "CLOSED";
+        if (webSocket.readyState !== WS_OPEN) {
+            const state = webSocket.readyState === 2 ? 'CLOSING' : 'CLOSED';
             this.warn(`Ignoring incoming socket in ${state} state`);
-            return;
+            return undefined;
         }
 
-        const clientUUID = v4();
         // This uuid is used only for communication and
-        // has nothing to do with the game engine's uuids
-        // Disable Nagle's algorithm for immediate dispatch of low-latency game deltas
-        const tcpSocket = (webSocket as unknown as { _socket?: { setNoDelay?: (noDelay: boolean) => void } })._socket;
-        if (tcpSocket && typeof tcpSocket.setNoDelay === 'function') {
-            tcpSocket.setNoDelay(true);
-        }
-
-        const playerToken = this.getTokenFromRequest(request);
+        // has nothing to do with the game engine's uuids.
+        const clientUUID = v4();
+        const playerToken = webSocket.data?.playerToken;
         if (playerToken) {
             this.evictDuplicateToken(playerToken);
+        }
+
+        if (webSocket.data) {
+            webSocket.data.clientId = clientUUID;
         }
 
         const client: Client = {
@@ -161,20 +184,27 @@ export class SocketChannelServer implements ChannelServer {
         };
         this.clientMap.set(clientUUID, client);
         this.resetClientTimeout(clientUUID);
+        this.clientConnect.next(clientUUID);
+        return clientUUID;
+    }
 
-        webSocket.on("message", this.handleMessageFromClient.bind(this, clientUUID));
-        webSocket.on("close", this.handleClientClose.bind(this, clientUUID));
-        webSocket.on("error", () => {});
-
-        if (webSocket.readyState === WebSocket.CONNECTING) {
-            webSocket.on("open", () => {
-                if (this.clientMap.has(clientUUID)) {
-                    this.clientConnect.next(clientUUID);
-                }
-            });
-        } else {
-            this.clientConnect.next(clientUUID);
+    handleMessage(
+        webSocket: ServerWebSocketLike,
+        serialized: string | ArrayBuffer | ArrayBufferView,
+    ): void {
+        const clientUUID = webSocket.data?.clientId;
+        if (!clientUUID || !this.clientMap.has(clientUUID)) {
+            return;
         }
+        this.handleMessageFromClient(clientUUID, serialized);
+    }
+
+    handleClose(webSocket: ServerWebSocketLike): void {
+        const clientUUID = webSocket.data?.clientId;
+        if (!clientUUID) {
+            return;
+        }
+        this.handleClientClose(clientUUID);
     }
 
     private evictDuplicateToken(playerToken: string) {
@@ -193,19 +223,10 @@ export class SocketChannelServer implements ChannelServer {
                 );
             } catch {
                 try {
-                    existingClient.socket.terminate();
+                    existingClient.socket.terminate?.();
                 } catch {}
             }
         }
-    }
-
-    private getTokenFromRequest(request?: http.IncomingMessage) {
-        if (!request?.url) {
-            return undefined;
-        }
-        const host = request.headers.host ?? 'localhost';
-        const url = new URL(request.url, `http://${host}`);
-        return url.searchParams.get('playerToken') ?? undefined;
     }
 
     // Handles messages received from clients. Forwards messages to their destination.
@@ -277,10 +298,6 @@ export class SocketChannelServer implements ChannelServer {
             clearTimeout(client.keepaliveTimeout);
         }
 
-        client.socket.removeAllListeners();
-        // Retain a no-op error listener so late socket errors emitted during
-        // close()/terminate() teardown never become uncaught exceptions.
-        client.socket.on("error", () => {});
         this.clientMap.delete(clientUUID);
         this.clientDisconnect.next(clientUUID);
     }

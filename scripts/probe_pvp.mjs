@@ -8,7 +8,7 @@
  * player token, so the server sees two distinct pilots rather than one.
  *
  * Usage: node scripts/probe_pvp.mjs [--url http://localhost:8200] [--headful]
- *        node scripts/probe_pvp.mjs --serve   (start dist/server.js itself)
+ *        bun scripts/probe_pvp.mjs --serve   (start dist/server.js itself)
  *        node scripts/probe_pvp.mjs --serve --latency-ms 25 --jitter-ms 10
  */
 import { spawn } from 'node:child_process';
@@ -192,7 +192,7 @@ let server;
 if (serve) {
     const profileArgs = argv.includes('--profile-server')
         ? ['--cpu-prof', '--cpu-prof-dir=dist/remote-combat-probe'] : [];
-    server = spawn('node', [...profileArgs, 'dist/server.js'], { stdio: 'ignore' });
+    server = spawn('bun', [...profileArgs, 'dist/server.js'], { stdio: 'ignore' });
     for (let attempt = 0; attempt < 60; attempt++) {
         try {
             const response = await fetch(url);

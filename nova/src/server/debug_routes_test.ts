@@ -1,6 +1,4 @@
 import 'jasmine';
-import express from 'express';
-import { Server } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -24,6 +22,8 @@ import {
     PilotLocator,
     resolveDebugToken,
 } from './debug_routes';
+import { BunServer } from './bun_runtime';
+import { HttpApp } from './http_app';
 import { PlayerStore } from './player_store';
 import { redactPilotToken } from './server_log_buffer';
 import { setupRoutes } from './setupRoutes';
@@ -63,25 +63,21 @@ describe('/debug routes', () => {
     const TOKEN = 'test-debug-token-123';
     let directory: string;
     let playerStore: PlayerStore;
-    let server: Server | undefined;
+    let server: BunServer | undefined;
     let baseUrl: string;
     let gameData: MockGameData;
     let logs: string[];
     let pilot: { entities: Map<string, Entity>; uuid: string; entity: Entity } | undefined;
 
     async function start(token: string | undefined) {
-        const app = express();
+        const app = new HttpApp();
         logs = [];
         const locatePilot: PilotLocator = playerToken =>
             playerToken === 'pilot' ? pilot : undefined;
         setupRoutes(gameData, app, '/dev/null', '/dev/null', '/dev/null', '/dev/null',
             undefined, playerStore, { token, locatePilot, log: message => logs.push(message) });
-        await new Promise<void>(resolve => {
-            server = app.listen(0, '127.0.0.1', () => resolve());
-        });
-        const address = server!.address();
-        if (!address || typeof address === 'string') throw new Error('No TCP port');
-        baseUrl = `http://127.0.0.1:${address.port}`;
+        server = app.listen(0, { hostname: '127.0.0.1' });
+        baseUrl = `http://127.0.0.1:${server.port}`;
     }
 
     const action = (body: Record<string, unknown>) => fetch(`${baseUrl}/debug/action`, {
@@ -109,8 +105,7 @@ describe('/debug routes', () => {
 
     afterEach(async () => {
         if (server) {
-            await new Promise<void>((resolve, reject) =>
-                server!.close(error => error ? reject(error) : resolve()));
+            server.stop(true);
             server = undefined;
         }
         await playerStore.flush();
@@ -146,13 +141,11 @@ describe('/debug routes', () => {
     });
 
     it('throttles repeated bad tokens', async () => {
-        const app = express();
+        const app = new HttpApp();
         setupRoutes(gameData, app, '/dev/null', '/dev/null', '/dev/null', '/dev/null',
             undefined, playerStore, { token: TOKEN, maxFailures: 2, log: () => undefined });
-        await new Promise<void>(resolve => { server = app.listen(0, '127.0.0.1', () => resolve()); });
-        const address = server!.address();
-        if (!address || typeof address === 'string') throw new Error('No TCP port');
-        const url = `http://127.0.0.1:${address.port}/debug/status`;
+        server = app.listen(0, { hostname: '127.0.0.1' });
+        const url = `http://127.0.0.1:${server.port}/debug/status`;
         expect((await fetch(`${url}?token=a`)).status).toBe(403);
         expect((await fetch(`${url}?token=b`)).status).toBe(403);
         expect((await fetch(`${url}?token=${TOKEN}`)).status).toBe(429);

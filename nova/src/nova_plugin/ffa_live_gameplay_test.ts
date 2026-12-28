@@ -1,6 +1,4 @@
 import 'jasmine';
-import express from 'express';
-import { Server } from 'node:http';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,6 +21,8 @@ import { multiplayer, MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugi
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { World } from 'nova_ecs/world';
 import { MultiRoom } from '../communication/multi_room_communicator';
+import { BunServer } from '../server/bun_runtime';
+import { HttpApp } from '../server/http_app';
 import {
     clearServerLogs,
     getServerLogs,
@@ -882,7 +882,7 @@ describe('FFA Live Production Hotfix End-to-End Regression Suite', () => {
         clearServerLogs();
         const uninstallConsole = installConsoleLogCapture();
         const dir = await mkdtemp(join(tmpdir(), 'novajs-debug-logs-e2e-'));
-        let server: Server | undefined;
+        let server: BunServer | undefined;
         try {
             const controlsPath = join(dir, 'controls.json');
             const htmlPath = join(dir, 'index.html');
@@ -893,7 +893,7 @@ describe('FFA Live Production Hotfix End-to-End Regression Suite', () => {
             await writeFile(bundlePath, 'console.log("ok");');
             await writeFile(mapPath, '{}');
 
-            const app = express();
+            const app = new HttpApp();
             const gameData = makeFfaGameData(false);
             const store = makeMemoryPlayerStore(new Map());
             const DEBUG_SECRET = 'super-secret-debug-token-xyz';
@@ -902,12 +902,8 @@ describe('FFA Live Production Hotfix End-to-End Regression Suite', () => {
                 log: () => {},
             });
 
-            await new Promise<void>(resolve => {
-                server = app.listen(0, '127.0.0.1', () => resolve());
-            });
-            const addr = server!.address();
-            if (!addr || typeof addr === 'string') throw new Error('Expected TCP port');
-            const baseUrl = `http://127.0.0.1:${addr.port}`;
+            server = app.listen(0, { hostname: '127.0.0.1' });
+            const baseUrl = `http://127.0.0.1:${server.port}`;
 
             // 1. /settings/controls.json must return Cache-Control: no-cache
             const controlsRes = await fetch(`${baseUrl}/settings/controls.json`);
@@ -923,25 +919,18 @@ describe('FFA Live Production Hotfix End-to-End Regression Suite', () => {
             expect(wrongAuthRes.status).toBe(403);
 
             // 2b. Unset / blank NOVA_DEBUG_TOKEN must NOT mount /debug/logs (returns 404)
-            const disabledApp = express();
+            const disabledApp = new HttpApp();
             setupRoutes(gameData, disabledApp, htmlPath, bundlePath, mapPath, controlsPath, undefined, store as any, {
                 token: '   ',
                 log: () => {},
             });
-            let disabledServer: Server | undefined;
+            let disabledServer: BunServer | undefined;
             try {
-                await new Promise<void>(resolve => {
-                    disabledServer = disabledApp.listen(0, '127.0.0.1', () => resolve());
-                });
-                const disabledAddr = disabledServer!.address();
-                if (!disabledAddr || typeof disabledAddr === 'string') throw new Error('Expected TCP port');
-                const disabledRes = await fetch(`http://127.0.0.1:${disabledAddr.port}/debug/logs`);
+                disabledServer = disabledApp.listen(0, { hostname: '127.0.0.1' });
+                const disabledRes = await fetch(`http://127.0.0.1:${disabledServer.port}/debug/logs`);
                 expect(disabledRes.status).toBe(404);
             } finally {
-                if (disabledServer) {
-                    await new Promise<void>((resolve, reject) =>
-                        disabledServer!.close(err => err ? reject(err) : resolve()));
-                }
+                disabledServer?.stop(true);
             }
 
             // 2c. redactSensitiveTokens covers JSON authorization/header/Bearer forms
@@ -998,10 +987,7 @@ describe('FFA Live Production Hotfix End-to-End Regression Suite', () => {
             expect(body.entries.some(e => e.source === 'http' && e.level === 'warn')).toBeTrue();
         } finally {
             uninstallConsole();
-            if (server) {
-                await new Promise<void>((resolve, reject) =>
-                    server!.close(err => err ? reject(err) : resolve()));
-            }
+            server?.stop(true);
             await rm(dir, { recursive: true, force: true });
         }
     });

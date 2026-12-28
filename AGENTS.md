@@ -1,6 +1,6 @@
 # NovaJS — Agent Guide
 
-NovaJS is a TypeScript browser + Node.js engine for *Escape Velocity: Nova* that parses user-supplied retail data files and runs online multiplayer realms: **Story Co-op** (persistent retail EV Nova campaign), **FFA Mega System** (giant single-system Sol arena with planetary harvesting and safe-zone PvP), and **Galactic Conquest** (diep.io-style territory control and progression).
+NovaJS is a TypeScript browser + Bun server engine for *Escape Velocity: Nova* that parses user-supplied retail data files and runs online multiplayer realms: **Story Co-op** (persistent retail EV Nova campaign), **FFA Mega System** (giant single-system Sol arena with planetary harvesting and safe-zone PvP), and **Galactic Conquest** (diep.io-style territory control and progression).
 
 ## Hard Constraints
 
@@ -14,7 +14,7 @@ NovaJS is a TypeScript browser + Node.js engine for *Escape Velocity: Nova* that
 
 | Path | Responsibility |
 | :--- | :--- |
-| `nova/` | Express + WebSocket server (`server.ts`), browser client (`src/browser.ts`), PixiJS renderer (`src/display/`), spaceport UI (`src/spaceport/`), shared gameplay plugins (`src/nova_plugin/`), server infra (`src/server/`). |
+| `nova/` | Native `Bun.serve` HTTP + WebSocket server (`server.ts`), browser client (`src/browser.ts`), PixiJS renderer (`src/display/`), spaceport UI (`src/spaceport/`), shared gameplay plugins (`src/nova_plugin/`), server infra (`src/server/`). |
 | `nova_ecs/` | Custom ECS (`World`, `Entity`, `Component`, `Resource`, `Query`, `System`, `AsyncSystem`) and multiplayer delta/replication plugins. |
 | `novaparse/` | Retail EV Nova binary resource parser (`.ndat` / Mac resource forks). |
 | `novadatainterface/` | Pure TypeScript data contracts shared between `novaparse` and `nova`. |

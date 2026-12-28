@@ -1,22 +1,20 @@
-import * as Comlink from 'comlink';
-//import nodeEndpoint from "comlink/dist/esm/node-adapter";
-import nodeEndpoint from "comlink/dist/umd/node-adapter";
-import express from "express";
 import { isLeft } from 'nova_ecs/either';
-import fs from "fs";
-import http from "http";
+import fs from 'fs';
 import * as t from 'io-ts';
-import { multiplayer, MultiplayerData } from "nova_ecs/plugins/multiplayer_plugin";
-import { TimeResource } from "nova_ecs/plugins/time_plugin";
-import { World } from "nova_ecs/world";
-import path from "path";
-import { v4 } from "uuid";
-import { Worker } from "worker_threads";
-import { CommunicatorServer } from "./src/communication/CommunicatorServer";
+import { multiplayer, MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
+import { TimeResource } from 'nova_ecs/plugins/time_plugin';
+import { World } from 'nova_ecs/world';
+import path from 'path';
+import { v4 } from 'uuid';
+import { CommunicatorServer } from './src/communication/CommunicatorServer';
 import { MultiRoom } from './src/communication/multi_room_communicator';
-import { SocketChannelServer } from "./src/communication/SocketChannelServer";
+import {
+    extractPlayerTokenFromUrl,
+    NovaWebSocketData,
+    SocketChannelServer,
+} from './src/communication/SocketChannelServer';
 import { GameDataResource } from './src/nova_plugin/game_data_resource';
-import { makeShip } from "./src/nova_plugin/make_ship";
+import { makeShip } from './src/nova_plugin/make_ship';
 import { MultiRoomResource, NovaPlugin, SystemComponent } from './src/nova_plugin/nova_plugin';
 import { PlayerStoreResource } from './src/nova_plugin/player_state';
 import {
@@ -24,13 +22,15 @@ import {
     ArenaRealmHandlesResource,
     flushOnlinePilotsForShutdown,
     ServerPlugin,
-} from "./src/nova_plugin/server_plugin";
+} from './src/nova_plugin/server_plugin';
 import { ArenaStateStoreResource } from './src/nova_plugin/conquest_match';
-import { NovaRepl } from "./src/server/nova_repl";
-import { FilesystemData } from "./src/server/parsing/FilesystemData";
-import { GameDataAggregator } from "./src/server/parsing/GameDataAggregator";
-import { NovaParseWorkerApi } from "./src/server/parsing/nova_parse_worker";
-import { setupRoutes } from "./src/server/setupRoutes";
+import { BunServer } from './src/server/bun_runtime';
+import { HttpApp } from './src/server/http_app';
+import { NovaRepl } from './src/server/nova_repl';
+import { FilesystemData } from './src/server/parsing/FilesystemData';
+import { GameDataAggregator } from './src/server/parsing/GameDataAggregator';
+import { NovaParseWorkerClient } from './src/server/parsing/nova_parse_worker_client';
+import { setupRoutes } from './src/server/setupRoutes';
 import { arenaAdminForWorld, pilotLocatorForWorld, resolveDebugToken } from './src/server/debug_routes';
 import { ArenaStateStore, defaultArenaStatePath } from './src/server/arena_state_store';
 import { PlayerStore } from './src/server/player_store';
@@ -67,13 +67,13 @@ const Settings = t.partial({
 });
 type Settings = t.TypeOf<typeof Settings>;
 
-const projectRoot = path.resolve(__dirname, "..");
-const sourceRoot = path.join(projectRoot, "nova");
+const projectRoot = path.resolve(__dirname, '..');
+const sourceRoot = path.join(projectRoot, 'nova');
 const resolveAsset = (sourcePath: string): string => path.join(projectRoot, sourcePath);
 
-const serverSettingsPath = resolveAsset("nova/settings/server.json");
+const serverSettingsPath = resolveAsset('nova/settings/server.json');
 const maybeSettings = Settings.decode(
-    JSON.parse(fs.readFileSync(serverSettingsPath, "utf8")) as unknown);
+    JSON.parse(fs.readFileSync(serverSettingsPath, 'utf8')) as unknown);
 
 if (isLeft(maybeSettings)) {
     throw new Error('Failed to parse settings');
@@ -83,28 +83,28 @@ const settings = maybeSettings.right;
 const compatibilityProfile: CompatibilityProfile =
     settings.compatibilityProfile ?? 'modern';
 const port = Number(process.env.NOVA_PORT ?? settings.port ?? 8000);
-const novaDataPath = path.join(sourceRoot, settings.relativeDataPath ?? "Nova_Data");
+const novaDataPath = path.join(sourceRoot, settings.relativeDataPath ?? 'Nova_Data');
 
-const app = express();
-const httpServer = http.createServer(app);
+const app = new HttpApp();
 
 const debugToken = resolveDebugToken(process.env, settings.debugToken);
-const filesystemDataPath = path.join(sourceRoot, "objects");
+const filesystemDataPath = path.join(sourceRoot, 'objects');
 // Debug-only content (the Planet Buster) is withheld unless debugging is on.
 const filesystemData = new FilesystemData(filesystemDataPath, {
     excludeIdPrefixes: debugToken ? [] : ['debug:'],
 });
 
-const htmlPath = resolveAsset("nova/src/index.html");
-const bundlePath = resolveAsset("dist/browser_bundle.js");
-const bundleMapPath = resolveAsset("dist/browser_bundle.js.map");
-const clientSettingsPath = resolveAsset("nova/settings/controls.json");
+const htmlPath = resolveAsset('nova/src/index.html');
+const bundlePath = resolveAsset('dist/browser_bundle.js');
+const bundleMapPath = resolveAsset('dist/browser_bundle.js.map');
+const clientSettingsPath = resolveAsset('nova/settings/controls.json');
 
-
-const channel = new SocketChannelServer({ server: httpServer });
-const novaParseWorkerPath = resolveAsset("dist/nova_parse_worker.js");
+const channel = new SocketChannelServer();
+const novaParseWorkerPath = resolveAsset('dist/nova_parse_worker.js');
 
 let world: World;
+let bunServer: BunServer<NovaWebSocketData> | undefined;
+let novaParseWorker: NovaParseWorkerClient | undefined;
 const repl = new NovaRepl();
 const playerStore = new PlayerStore();
 const arenaStateStore = new ArenaStateStore(defaultArenaStatePath(playerStore.filePath));
@@ -139,6 +139,8 @@ async function shutdown(signal: 'SIGINT' | 'SIGTERM') {
     } catch (error) {
         console.error(`Failed to flush player/arena data during ${signal}`, error);
     } finally {
+        bunServer?.stop(true);
+        novaParseWorker?.terminate();
         if (timeout !== undefined) {
             clearTimeout(timeout);
         }
@@ -157,18 +159,9 @@ let communicator: CommunicatorServer;
 async function startGame() {
     // Load persistent pilot & FFA arena snapshots before asset parsing starts.
     await Promise.all([playerStore.ready, arenaStateStore.ready]);
-    // Set up the novaparse webworker
-    const novaParseWorker = new Worker(novaParseWorkerPath);
-    const novaParseWorkerApi = Comlink.wrap<NovaParseWorkerApi>(
-        nodeEndpoint(novaParseWorker));
 
-    await novaParseWorkerApi.init(novaDataPath);
-    const novaFileData = await novaParseWorkerApi.novaParse;
-    //const novaFileData = new NovaParse(novaDataPath, false);
-    if (!novaFileData) {
-        throw new Error("Expected novaparse worker to be defined");
-    }
-    const gameData = new GameDataAggregator([filesystemData, novaFileData]);
+    novaParseWorker = await NovaParseWorkerClient.create(novaParseWorkerPath, novaDataPath);
+    const gameData = new GameDataAggregator([filesystemData, novaParseWorker]);
     // New pilots start from the default chär resource once data is parsed.
     playerStore.setStartingStateFactory(() => createStartingPlayerState(gameData));
     if (repl.repl) {
@@ -176,23 +169,39 @@ async function startGame() {
         repl.repl.context.makeShip = makeShip;
     }
 
-    const routes = setupRoutes(gameData, app, htmlPath, bundlePath, bundleMapPath,
-        clientSettingsPath, novaDataPath, playerStore, {
+    const routes = setupRoutes(
+        gameData,
+        app,
+        htmlPath,
+        bundlePath,
+        bundleMapPath,
+        clientSettingsPath,
+        novaDataPath,
+        playerStore,
+        {
             token: debugToken,
             locatePilot: pilotLocatorForWorld(() => world, playerStore),
             arenaAdmin: arenaAdminForWorld(() => world, playerStore, gameData),
-        }, {
+        },
+        {
             env: process.env,
             defaultDir: path.join(projectRoot, 'perf_stats'),
-        });
+        },
+    );
     log.info(`Performance stats: ${routes.perfStatsStatus}`);
     log.info(debugToken
         ? '[DEBUG] Debug menu ENABLED (NOVA_DEBUG_TOKEN is set)'
         : 'Debug menu disabled (NOVA_DEBUG_TOKEN unset)');
 
-    httpServer.listen(port, function() {
-        log.info(`NovaJS server listening on port ${port} (compatibilityProfile: ${compatibilityProfile})`);
+    bunServer = app.listen<NovaWebSocketData>(port, {
+        idleTimeout: 120,
+        websocket: channel.websocketHandler,
+        onUpgrade: (req, server) => {
+            const playerToken = extractPlayerTokenFromUrl(req.url);
+            return server.upgrade(req, { data: { playerToken } });
+        },
     });
+    log.info(`NovaJS server listening on port ${bunServer.port} via Bun.serve (compatibilityProfile: ${compatibilityProfile})`);
 
     communicator = new CommunicatorServer(channel);
     const multiRoom = new MultiRoom(communicator);
@@ -285,4 +294,3 @@ function stepper() {
 }
 
 startGame();
-

@@ -1,12 +1,12 @@
 # NovaJS Architecture
 
-NovaJS is a TypeScript browser and Node.js engine for *Escape Velocity: Nova* that parses user-supplied retail data files and runs online multiplayer realms (**Story Co-op**, **FFA Mega System**, **FFA Arena**, and **Galactic Conquest**).
+NovaJS is a TypeScript browser and Bun server engine for *Escape Velocity: Nova* that parses user-supplied retail data files and runs online multiplayer realms (**Story Co-op**, **FFA Mega System**, **FFA Arena**, and **Galactic Conquest**).
 
 ## 1. Package Map
 
 | Package / Directory | Role |
 | :--- | :--- |
-| `nova/` | Main application: Express + WebSocket server (`nova/server.ts`), browser client (`nova/src/browser.ts`), PixiJS renderer (`nova/src/display/`), spaceport UI (`nova/src/spaceport/`), shared gameplay plugins (`nova/src/nova_plugin/`), and server infrastructure (`nova/src/server/`). |
+| `nova/` | Main application: native `Bun.serve` HTTP + WebSocket server (`nova/server.ts`), browser client (`nova/src/browser.ts`), PixiJS renderer (`nova/src/display/`), spaceport UI (`nova/src/spaceport/`), shared gameplay plugins (`nova/src/nova_plugin/`), and server infrastructure (`nova/src/server/`). |
 | `nova_ecs/` | Custom Entity Component System: `World`, `Entity`, `Component`, `Resource`, `Query`, `System`, `AsyncSystem`, zero-dependency plain-object structural diff/patch engine (`nova_ecs/patch.ts`), and multiplayer delta/replication plugins (`nova_ecs/plugins/`). |
 | `novaparse/` | Retail EV Nova binary data parser (`.ndat` / Mac resource forks) turning raw resources (`shïp`, `wëap`, `oütf`, `spöb`, `sÿst`, `mïsn`, `gövt`, `düde`, `përs`, `jünk`, `rlëD`, `PICT`, `snd`, etc.) into typed game objects. |
 | `novadatainterface/` | Pure TypeScript data contracts (`GameDataInterface`, `NovaDataInterface`, `ShipData`, `WeaponData`, `SystemData`, etc.) shared between `novaparse` and `nova`. |

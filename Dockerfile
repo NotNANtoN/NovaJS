@@ -26,11 +26,10 @@ WORKDIR /app
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --production --ignore-scripts
 
-FROM node:24-bookworm-slim AS runtime
+FROM oven/bun:1.4.3-slim AS runtime
 
 ENV NODE_ENV=production \
     NOVA_PORT=8200 \
-    NODE_OPTIONS="--max-old-space-size=1400" \
     NOVA_PLAYER_DATA=/var/lib/novajs/players.json
 
 WORKDIR /app
@@ -54,13 +53,13 @@ COPY deploy/novajs-updater.service deploy/novajs-updater.timer \
 
 RUN chmod 0755 /usr/local/share/novajs/deploy/scripts/*.sh \
     && mkdir -p /app/nova/objects /var/lib/novajs \
-    && chown -R node:node /app /var/lib/novajs
+    && chown -R bun:bun /app /var/lib/novajs
 
-USER node
+USER bun
 
 EXPOSE 8200
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-    CMD node -e "fetch('http://127.0.0.1:8200/').then(response => process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1))"
+    CMD bun -e "fetch('http://127.0.0.1:8200/').then(response => process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1))"
 
-ENTRYPOINT ["node", "dist/server.js"]
+ENTRYPOINT ["bun", "dist/server.js"]

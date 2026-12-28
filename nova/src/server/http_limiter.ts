@@ -1,16 +1,15 @@
-import * as express from 'express';
-import { Express } from 'express';
+import { HttpApp, HttpContext, textResponse } from './http_app';
 
 export const HTTP_LIMIT_HEALTH_PATH = '/__novajs_health';
 const REJECTION_BODY = 'Too many requests\n';
 export const UNCOMPRESSIBLE_ASSET_PATTERN = /\.(?:png|webp|mp3)(?:$|\?)/i;
 
-export function extractClientIp(req: express.Request): string {
-    return req.ip || req.socket.remoteAddress || 'unknown';
+export function extractClientIp(ctx: Pick<HttpContext, 'ip'>): string {
+    return ctx.ip || 'unknown';
 }
 
 export function negotiateEncoding(
-    acceptEncoding: string | string[] | undefined,
+    acceptEncoding: string | string[] | null | undefined,
 ): 'br' | 'gzip' | undefined {
     const header = Array.isArray(acceptEncoding)
         ? acceptEncoding.join(',')
@@ -167,7 +166,7 @@ export class HttpLimiter {
     private pruneBytes(state: ClientState, now: number): void {
         const staleBefore = now - this.options.byteWindowMs;
         while (state.byteBuckets.length > 0
-            && state.byteBuckets[0].startedAt + this.byteBucketMs
+            && state.byteBuckets[0]!.startedAt + this.byteBucketMs
                 <= staleBefore) {
             state.byteBuckets.shift();
         }
@@ -295,128 +294,67 @@ export function isHttpLimitExempt(requestPath: string): boolean {
     return requestPath === HTTP_LIMIT_HEALTH_PATH;
 }
 
-function chunkBytes(chunk: any, encoding?: BufferEncoding): number {
-    if (chunk === undefined || chunk === null) {
-        return 0;
-    }
-    return Buffer.isBuffer(chunk)
-        ? chunk.length
-        : Buffer.byteLength(chunk, encoding);
+function rejectionResponse(retryAfterSeconds: number): Response {
+    return textResponse(REJECTION_BODY, 429, {
+        'Retry-After': String(retryAfterSeconds),
+    });
 }
 
 export function setupHttpLimiter(
-    app: Express,
+    app: HttpApp,
     environment: NodeJS.ProcessEnv = process.env,
     now: () => number = Date.now,
 ): HttpLimiter | undefined {
     // Only Caddy publishes public ports. The app is exposed on Docker's
     // internal network, so public requests have exactly one trusted proxy hop.
-    app.set('trust proxy', 1);
+    app.setTrustProxy(1);
 
     if (!httpLimitEnabled(environment)) {
         return undefined;
     }
 
     const limiter = new HttpLimiter(httpLimitOptions(environment));
-    app.use((req: express.Request, res: express.Response,
-        next: express.NextFunction) => {
-        if (isHttpLimitExempt(req.path)) {
-            next();
-            return;
+    app.wrap(async (ctx, next) => {
+        if (isHttpLimitExempt(ctx.path)) {
+            return next();
         }
 
-        const client = extractClientIp(req);
+        const client = extractClientIp(ctx);
         const decision = limiter.check(client, now());
         if (!decision.allowed) {
-            res.setHeader('Retry-After', String(decision.retryAfterSeconds));
-            res.status(429).type('text/plain').send(REJECTION_BODY);
-            return;
+            return rejectionResponse(decision.retryAfterSeconds);
         }
 
+        let response = await next();
+
         let responseBytes = 0;
-        let byteCharged = false;
-        let byteRejected = false;
-        const originalWrite = res.write.bind(res);
-        const originalEnd = res.end.bind(res);
-        const rejectResponse = (
-            byteDecision: HttpLimitDecision,
-        ): express.Response => {
-            byteRejected = true;
-            res.statusCode = 429;
-            res.setHeader('Retry-After',
-                String(byteDecision.retryAfterSeconds));
-            res.setHeader('Content-Type',
-                'text/plain; charset=utf-8');
-            res.setHeader('Content-Length',
-                String(Buffer.byteLength(REJECTION_BODY)));
-            for (const header of [
-                'Accept-Ranges',
-                'Cache-Control',
-                'Content-Encoding',
-                'Content-Range',
-                'ETag',
-                'Last-Modified',
-            ]) {
-                res.removeHeader(header);
+        if (ctx.method !== 'HEAD' && response.status !== 204 && response.status !== 304) {
+            const contentLengthHeader = response.headers.get('content-length');
+            const parsedLength = contentLengthHeader !== null ? Number(contentLengthHeader) : NaN;
+            if (Number.isSafeInteger(parsedLength) && parsedLength >= 0) {
+                responseBytes = parsedLength;
+            } else if (response.body !== null) {
+                const buf = await response.arrayBuffer();
+                responseBytes = buf.byteLength;
+                const headers = new Headers(response.headers);
+                headers.set('content-length', String(responseBytes));
+                response = new Response(buf, {
+                    status: response.status,
+                    statusText: response.statusText,
+                    headers,
+                });
             }
-            return originalEnd(REJECTION_BODY) as express.Response;
-        };
-        res.write = ((chunk: any, encoding?: any, callback?: any) => {
-            if (byteRejected) {
-                const writeCallback = typeof encoding === 'function'
-                    ? encoding : callback;
-                writeCallback?.();
-                return true;
-            }
-            responseBytes += chunkBytes(chunk,
-                typeof encoding === 'string'
-                    ? encoding as BufferEncoding : undefined);
-            return originalWrite(chunk, encoding, callback);
-        }) as typeof res.write;
-        res.end = ((chunk?: any, encoding?: any, callback?: any) => {
-            if (byteRejected) {
-                const endCallback = typeof chunk === 'function'
-                    ? chunk
-                    : typeof encoding === 'function' ? encoding : callback;
-                endCallback?.();
-                return res;
-            }
-            responseBytes += chunkBytes(chunk,
-                typeof encoding === 'string'
-                    ? encoding as BufferEncoding : undefined);
-            if (byteCharged) {
-                return originalEnd(chunk, encoding, callback);
-            }
-            const byteDecision = limiter.consumeBytes(
-                client, responseBytes, now());
-            if (!byteDecision.allowed && !res.headersSent) {
-                return rejectResponse(byteDecision);
-            }
-            if (!byteDecision.allowed) {
-                limiter.recordBytes(client, responseBytes, now());
-            }
-            return originalEnd(chunk, encoding, callback);
-        }) as typeof res.end;
-        res.once('pipe', (source: NodeJS.ReadableStream) => {
-            const compressionWillBuffer = Boolean(
-                negotiateEncoding(req.headers['accept-encoding']),
-            ) && !UNCOMPRESSIBLE_ASSET_PATTERN.test(req.path);
-            const contentLength = Number(res.getHeader('Content-Length'));
-            if (compressionWillBuffer || !Number.isSafeInteger(contentLength)
-                || contentLength < 0) {
-                return;
-            }
-            const byteDecision = limiter.consumeBytes(
-                client, contentLength, now());
-            if (byteDecision.allowed) {
-                byteCharged = true;
-                return;
-            }
-            source.unpipe(res);
-            source.resume();
-            rejectResponse(byteDecision);
-        });
-        next();
+        }
+
+        const byteDecision = limiter.consumeBytes(client, responseBytes, now());
+        if (!byteDecision.allowed) {
+            try {
+                await response.body?.cancel();
+            } catch {}
+            return rejectionResponse(byteDecision.retryAfterSeconds);
+        }
+
+        return response;
     });
     return limiter;
 }

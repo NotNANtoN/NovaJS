@@ -1,6 +1,4 @@
 import * as crypto from 'crypto';
-import * as express from 'express';
-import { Express } from 'express';
 import { Entity } from 'nova_ecs/entity';
 import { EntityMap } from 'nova_ecs/entity_map';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
@@ -77,6 +75,7 @@ import {
     recordPilotStellarRegeneration,
 } from '../nova_plugin/stellar_damage_plugin';
 import { SystemComponent } from '../nova_plugin/nova_plugin';
+import { HttpApp, HttpContext, jsonResponse, readJsonBody, textResponse } from './http_app';
 import { extractClientIp } from './http_limiter';
 import { getServerLogs, redactPilotToken } from './server_log_buffer';
 
@@ -771,14 +770,19 @@ export interface DebugRouteOptions {
 }
 
 /**
- * Mounts `/debug/*`. Must run after express.json() and before the index.html
- * catch-all, which would otherwise answer every unknown path with 200.
+ * Mounts `/debug/*`. Must run before the index.html catch-all, which would
+ * otherwise answer every unknown path with 200.
  */
-export function setupDebugRoutes(app: Express, gameData: GameDataInterface,
-    store: PlayerStorePort | undefined, options: DebugRouteOptions): void {
+export function setupDebugRoutes(
+    app: HttpApp,
+    gameData: GameDataInterface,
+    store: PlayerStorePort | undefined,
+    options: DebugRouteOptions,
+    maxBodyBytes = 64 * 1024,
+): void {
     const token = options.token?.trim();
     if (!token || !store) {
-        app.use('/debug', (_req, res) => { res.status(404).send('Not found'); });
+        app.use('/debug', () => textResponse('Not found', 404));
         return;
     }
     const log = options.log ?? (message => console.log(message));
@@ -787,70 +791,75 @@ export function setupDebugRoutes(app: Express, gameData: GameDataInterface,
     const windowMs = options.failureWindowMs ?? 10 * 60_000;
     const failures = new Map<string, { count: number; resetAt: number }>();
 
-    const authorized = (req: express.Request, res: express.Response, provided: unknown): boolean => {
-        const key = extractClientIp(req);
+    const checkAuthorized = (ctx: HttpContext, provided: unknown): Response | undefined => {
+        const key = extractClientIp(ctx);
         const now = Date.now();
         const entry = failures.get(key);
         if (entry && entry.resetAt <= now) failures.delete(key);
         const current = failures.get(key);
         if (current && current.count >= maxFailures) {
-            res.status(429).send('Too many failed debug attempts');
-            return false;
+            return textResponse('Too many failed debug attempts', 429, { 'Cache-Control': 'no-store' });
         }
-        if (debugTokenMatches(token, provided)) return true;
-        failures.set(key, { count: (current?.count ?? 0) + 1,
-            resetAt: current?.resetAt ?? now + windowMs });
+        if (debugTokenMatches(token, provided)) return undefined;
+        failures.set(key, {
+            count: (current?.count ?? 0) + 1,
+            resetAt: current?.resetAt ?? now + windowMs,
+        });
         if (failures.size > 4096) failures.delete(failures.keys().next().value!);
-        log(`[DEBUG] Rejected debug token from ${key} (${req.method} ${req.path})`);
-        res.status(403).send('Forbidden');
-        return false;
+        log(`[DEBUG] Rejected debug token from ${key} (${ctx.method} ${ctx.path})`);
+        return textResponse('Forbidden', 403, { 'Cache-Control': 'no-store' });
     };
 
-    app.get('/debug/status', (req, res) => {
-        res.setHeader('Cache-Control', 'no-store');
-        if (!authorized(req, res, req.query.token)) return;
-        res.json({ ok: true });
+    app.get('/debug/status', ctx => {
+        const denied = checkAuthorized(ctx, ctx.url.searchParams.get('token'));
+        if (denied) return denied;
+        return jsonResponse({ ok: true }, 200, { 'Cache-Control': 'no-store' });
     });
 
-    app.get('/debug/logs', (req, res) => {
-        res.setHeader('Cache-Control', 'no-store');
-        if (!authorized(req, res, req.query.token)) return;
-        const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
-        const limit = rawLimit !== undefined && Number.isFinite(rawLimit)
-            ? Math.max(1, Math.min(200, Math.floor(rawLimit)))
+    app.get('/debug/logs', ctx => {
+        const denied = checkAuthorized(ctx, ctx.url.searchParams.get('token'));
+        if (denied) return denied;
+        const rawLimit = ctx.url.searchParams.get('limit');
+        const parsedLimit = rawLimit !== null ? Number(rawLimit) : undefined;
+        const limit = parsedLimit !== undefined && Number.isFinite(parsedLimit)
+            ? Math.max(1, Math.min(200, Math.floor(parsedLimit)))
             : 200;
-        res.json({ ok: true, entries: getServerLogs(limit) });
+        return jsonResponse({ ok: true, entries: getServerLogs(limit) }, 200, { 'Cache-Control': 'no-store' });
     });
 
-    app.post('/debug/action', async (req, res) => {
-        res.setHeader('Cache-Control', 'no-store');
-        if (!authorized(req, res, req.body?.token)) return;
-        const request = parseDebugAction(req.body);
+    app.post('/debug/action', async ctx => {
+        const rawBody = await readJsonBody(ctx.req, maxBodyBytes);
+        const body = (rawBody && typeof rawBody === 'object')
+            ? rawBody as Record<string, unknown>
+            : undefined;
+        const denied = checkAuthorized(ctx, body?.token);
+        if (denied) return denied;
+        const request = parseDebugAction(body);
         if (!request) {
-            res.status(400).send('Invalid debug action');
-            return;
+            return textResponse('Invalid debug action', 400, { 'Cache-Control': 'no-store' });
         }
-        const rawPlayerToken = req.body?.playerToken;
+        const rawPlayerToken = body?.playerToken;
         const playerTokenOptional = (request.action === 'resetArenaBots'
             || request.action === 'startNewRound') && request.realm !== undefined;
         let playerToken = '';
         if (typeof rawPlayerToken === 'string' && rawPlayerToken.length > 0 && rawPlayerToken.length <= 128) {
             playerToken = rawPlayerToken;
         } else if (!playerTokenOptional) {
-            res.status(400).send('Missing player token');
-            return;
+            return textResponse('Missing player token', 400, { 'Cache-Control': 'no-store' });
         }
         const { action, ...details } = request;
         const pilotTag = playerToken ? `[${redactPilotToken(playerToken)}]` : '[admin]';
         try {
             const result = await actions.run(playerToken, request);
-            log(`[DEBUG] ${pilotTag} ${action} ${JSON.stringify(details)} ok (from ${extractClientIp(req)})`);
-            res.json(result);
+            log(`[DEBUG] ${pilotTag} ${action} ${JSON.stringify(details)} ok (from ${extractClientIp(ctx)})`);
+            return jsonResponse(result, 200, { 'Cache-Control': 'no-store' });
         } catch (error) {
             const status = error instanceof DebugActionError ? error.status : 500;
             const message = error instanceof Error ? error.message : String(error);
             log(`[DEBUG] ${pilotTag} ${action} ${JSON.stringify(details)} failed: ${message}`);
-            res.status(status).send(message);
+            return textResponse(message, status, { 'Cache-Control': 'no-store' });
         }
     });
+
+    app.use('/debug', () => textResponse('Not found', 404));
 }

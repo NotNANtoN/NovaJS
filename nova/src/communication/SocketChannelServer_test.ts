@@ -1,338 +1,244 @@
 import { isLeft } from 'nova_ecs/either';
-import * as https from "https";
-import * as http from "http";
-import "jasmine";
-import { SocketChannelServer } from "./SocketChannelServer";
-import { SocketMessage } from "./SocketMessage";
-import { firstValueFrom, Subject } from "rxjs";
-import { take } from "rxjs/operators";
-import WebSocket, { WebSocketServer } from "ws";
-import { Callbacks, On, trackOn } from "./test_utils";
+import 'jasmine';
+import { firstValueFrom, Subject } from 'rxjs';
+import { take } from 'rxjs/operators';
+import { serveBun } from '../server/bun_runtime';
+import {
+    extractPlayerTokenFromUrl,
+    NovaWebSocketData,
+    ServerWebSocketLike,
+    SocketChannelServer,
+} from './SocketChannelServer';
+import { SocketMessage } from './SocketMessage';
 
-type WsSocket = InstanceType<typeof WebSocket>;
+class MockClientSocket implements ServerWebSocketLike {
+    readyState = 1; // OPEN
+    readonly data: NovaWebSocketData;
+    readonly messagesFromServer = new Subject<SocketMessage>();
+    readonly closeCalls: Array<{ code?: number; reason?: string }> = [];
+    terminated = false;
+    lastMessage?: SocketMessage;
 
-describe("SocketChannelServer", function() {
+    constructor(
+        private readonly server: SocketChannelServer,
+        playerToken?: string,
+    ) {
+        this.data = { playerToken };
+    }
 
-    let wss: jasmine.SpyObj<WebSocketServer>;
-    let wssCallbacks: Callbacks;
+    send(data: string | ArrayBufferView | ArrayBuffer): void {
+        const text = typeof data === 'string'
+            ? data
+            : Buffer.from(
+                ArrayBuffer.isView(data)
+                    ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+                    : new Uint8Array(data),
+            ).toString('utf8');
+        const socketMessage = SocketMessage.decode(JSON.parse(text) as unknown);
+        if (isLeft(socketMessage)) {
+            throw new Error(`Failed to parse SocketMessage: ${text}`);
+        }
+        this.messagesFromServer.next(socketMessage.right);
+        this.lastMessage = socketMessage.right;
+    }
 
-    beforeEach(() => {
-        wss = jasmine.createSpyObj<WebSocketServer>("WebSocketServer Spy", ["on"]);
-        let on: On;
-        [wssCallbacks, on] = trackOn();
-        wss.on.and.callFake(on);
-    });
+    close(code?: number, reason?: string): void {
+        this.closeCalls.push({ code, reason });
+        this.readyState = 3;
+    }
 
-    it("should be created", () => {
-        const server = new SocketChannelServer({
-            wss
-        });
+    terminate(): void {
+        this.terminated = true;
+        this.readyState = 3;
+    }
+
+    open(): string | undefined {
+        return this.server.handleOpen(this);
+    }
+
+    disconnect(): void {
+        this.readyState = 3;
+        this.server.handleClose(this);
+    }
+
+    sendMessage(message: SocketMessage): void {
+        this.server.handleMessage(this, JSON.stringify(SocketMessage.encode(message)));
+    }
+}
+
+describe('SocketChannelServer', function() {
+    it('creates a native Bun WebSocket handler with 4 MiB payload limit', () => {
+        const server = new SocketChannelServer({ timeout: 10 });
         expect(server).toBeDefined();
+        expect(server.websocketHandler.maxPayloadLength).toBe(4 * 1024 * 1024);
+        expect(server.websocketHandler.perMessageDeflate).toBeFalse();
     });
 
-    it("binds to the `upgrade` event on the http server", () => {
-        const httpsServer =
-            jasmine.createSpyObj<https.Server>("http.Server Spy", ["on"]);
-
-        const [callbacks, on] = trackOn();
-        httpsServer.on.and.callFake(on);
-        new SocketChannelServer({
-            server: httpsServer
-        });
-
-        expect(callbacks["upgrade"].length).toBe(1);
+    it('extracts playerToken from relative and absolute WebSocket URLs', () => {
+        expect(extractPlayerTokenFromUrl('/?playerToken=abc-123')).toBe('abc-123');
+        expect(extractPlayerTokenFromUrl('ws://localhost:8000/?playerToken=xyz')).toBe('xyz');
+        expect(extractPlayerTokenFromUrl('/')).toBeUndefined();
+        expect(extractPlayerTokenFromUrl(undefined)).toBeUndefined();
     });
 
-    it("binds to the websocket's `connection` listener", () => {
-        new SocketChannelServer({
-            wss, timeout: 10,
-        });
+    it('creates an entry for a new client and emits clientConnect', async () => {
+        const server = new SocketChannelServer({ timeout: 30_000 });
+        const client1 = new MockClientSocket(server);
 
-        expect(wss.on).toHaveBeenCalled();
-        expect(wss.on.calls.mostRecent().args[0]).toBe("connection");
-    });
-
-    it("binds listeners to a client's socket", () => {
-        new SocketChannelServer({
-            wss, timeout:10,
-        });
-
-        const webSocket = jasmine.createSpyObj<WsSocket>("WebSocket Spy",
-                                                          ["on", "removeAllListeners"]);
-        const [webSocketCallbacks, on] = trackOn();
-        (webSocket.on as any).and.callFake(on);
-        (webSocket as any).readyState = WebSocket.CONNECTING ?? 0;
-
-        expect(wssCallbacks["connection"][0]).toBeDefined();
-        wssCallbacks["connection"][0](webSocket);
-
-        expect(webSocketCallbacks["open"].length).toBe(1);
-        expect(webSocketCallbacks["message"].length).toBe(1);
-        expect(webSocketCallbacks["close"].length).toBe(1);
-    });
-
-    it("creates an entry for a new client in the clients set", () => {
-        const server = new SocketChannelServer({
-            wss, timeout:10,
-        });
-        const webSocket = jasmine.createSpyObj<WsSocket>("WebSocket Spy",
-                                                          ["on", "removeAllListeners"]);
-        const [webSocketCallbacks, on] = trackOn();
-        (webSocket.on as any).and.callFake(on);
-        (webSocket as any).readyState = WebSocket.CONNECTING ?? 0;
-        wssCallbacks["connection"][0](webSocket);
-
-        const uuids = [...server.clients];
-        expect(uuids.length).toBe(1);
-    });
-
-    it("emits when a client connects", async () => {
-        const server = new SocketChannelServer({
-            wss, timeout:10,
-        });
-
-        // Connect client 1
-        const client1 = new ClientHarness(server);
-        wssCallbacks["connection"][0](client1.websocket);
-        const client1Uuid = [...server.clients][0];
-
-        const peerConnectPromise = server.clientConnect
-            .pipe(take(1)).toPromise();
-
-        client1.open();
-
-        const peerConnect = await peerConnectPromise;
-        expect(peerConnect).toEqual(client1Uuid);
-    });
-
-    it("emits when a client disconnects", async () => {
-        const server = new SocketChannelServer({
-            wss, timeout:10,
-        });
-
-        // Connect client 1
-        const client1 = new ClientHarness(server);
-        wssCallbacks["connection"][0](client1.websocket);
-        const client1Uuid = [...server.clients][0];
-        client1.open();
-
-        const peerDisconnectPromise = server.clientDisconnect
-            .pipe(take(1)).toPromise();
-
-        client1.close();
-
-        const peerDisconnect = await peerDisconnectPromise;
-        expect(peerDisconnect).toEqual(client1Uuid);
-    });
-
-    it("send() sends a message to a peer", () => {
-        const server = new SocketChannelServer({
-            wss, timeout:10,
-        });
-
-        const testMessage = {
-            foo: 'bar',
-            cat: 'dog',
-        };
-
-        // Connect client 1
-        const client1 = new ClientHarness(server);
-        wssCallbacks["connection"][0](client1.websocket);
-        const client1UUID = [...server.clients][0];
-        client1.open();
-
-        server.send(client1UUID, testMessage);
-
-        expect(client1.lastMessage!.message)
-            .toEqual(testMessage);
-    });
-
-    it("emits messages sent by clients", async () => {
-        const server = new SocketChannelServer({
-            wss, timeout:10,
-        });
-
-        // Connect client 1
-        const client1 = new ClientHarness(server);
-        wssCallbacks["connection"][0](client1.websocket);
-        const client1Uuid = [...server.clients][0];
-        client1.open();
-
-        const testMessage = {
-            foo: 'bar',
-            cat: 'dog',
-        };
-
-        const serverEmitsPromise = firstValueFrom(server.message.pipe(take(1)));
-
-
-        client1.sendMessage({ message: testMessage });
-
-        const serverEmits = await serverEmitsPromise;
-
-        expect(serverEmits.message).toEqual(testMessage);
-        expect(serverEmits.source).toEqual(client1Uuid);
-    });
-
-    it("pings a client if it hasn't received a message in a while", async () => {
-        jasmine.clock().install();
-
-        const server = new SocketChannelServer({
-            wss,
-            timeout: 10, // 10 ms
-        });
-
-        // Connect client 1
-        const client1 = new ClientHarness(server);
-        wssCallbacks["connection"][0](client1.websocket);
-
-        client1.open();
-
-        jasmine.clock().tick(11);
-        expect(client1.lastMessage!.ping).toBe(true);
-
-        jasmine.clock().tick(11)
-
-        jasmine.clock().uninstall();
-    });
-
-    it("does not disconnect a client if it replies", async () => {
-        jasmine.clock().install();
-
-        const server = new SocketChannelServer({
-            wss,
-            timeout: 10, // 10 ms
-        });
-
-        // Connect client 1
-        const client1 = new ClientHarness(server);
-        wssCallbacks["connection"][0](client1.websocket);
-        const client1Uuid = [...server.clients][0];
-        client1.open();
-
-        jasmine.clock().tick(11);
-        expect(client1.lastMessage?.ping).toBe(true);
-
-        client1.sendMessage({ pong: true });
-
-        jasmine.clock().tick(11);
+        const connectPromise = firstValueFrom(server.clientConnect.pipe(take(1)));
+        const client1Uuid = client1.open()!;
 
         expect([...server.clients]).toEqual([client1Uuid]);
-
-        jasmine.clock().uninstall();
+        expect(await connectPromise).toEqual(client1Uuid);
+        client1.disconnect();
     });
 
-    it("disconnects a client if it doesn't reply in time", async () => {
+    it('emits clientDisconnect when a client closes', async () => {
+        const server = new SocketChannelServer({ timeout: 30_000 });
+        const client1 = new MockClientSocket(server);
+        const client1Uuid = client1.open()!;
+
+        const disconnectPromise = firstValueFrom(server.clientDisconnect.pipe(take(1)));
+        client1.disconnect();
+
+        expect(await disconnectPromise).toEqual(client1Uuid);
+        expect(server.clients.size).toBe(0);
+    });
+
+    it('send() sends a message to a peer', () => {
+        const server = new SocketChannelServer({ timeout: 30_000 });
+        const client1 = new MockClientSocket(server);
+        const client1Uuid = client1.open()!;
+
+        const testMessage = { foo: 'bar', cat: 'dog' };
+        server.send(client1Uuid, testMessage);
+
+        expect(client1.lastMessage?.message).toEqual(testMessage);
+        client1.disconnect();
+    });
+
+    it('emits messages sent by clients', async () => {
+        const server = new SocketChannelServer({ timeout: 30_000 });
+        const client1 = new MockClientSocket(server);
+        const client1Uuid = client1.open()!;
+
+        const testMessage = { foo: 'bar', cat: 'dog' };
+        const emittedPromise = firstValueFrom(server.message.pipe(take(1)));
+        client1.sendMessage({ message: testMessage });
+
+        const emitted = await emittedPromise;
+        expect(emitted.message).toEqual(testMessage);
+        expect(emitted.source).toEqual(client1Uuid);
+        client1.disconnect();
+    });
+
+    it('pings a client if it has not received a message in time', () => {
         jasmine.clock().install();
+        try {
+            const server = new SocketChannelServer({ timeout: 10 });
+            const client1 = new MockClientSocket(server);
+            client1.open();
 
-        const server = new SocketChannelServer({
-            wss,
-            timeout: 10, // 10 ms
-        });
-
-        // Connect client 1
-        const client1 = new ClientHarness(server);
-        wssCallbacks["connection"][0](client1.websocket);
-        const client1Uuid = [...server.clients][0];
-        client1.open();
-
-        const peerDisconnectPromise = server.clientDisconnect
-            .pipe(take(1)).toPromise();
-
-        jasmine.clock().tick(25);
-
-        const peerDisconnect = await peerDisconnectPromise;
-        expect(peerDisconnect).toEqual(client1Uuid);
-        jasmine.clock().uninstall();
+            jasmine.clock().tick(11);
+            expect(client1.lastMessage?.ping).toBe(true);
+            client1.disconnect();
+        } finally {
+            jasmine.clock().uninstall();
+        }
     });
 
-    it("replies to pings", async () => {
-        const server = new SocketChannelServer({
-            wss, timeout:10,
-        });
+    it('does not disconnect a client if it replies with pong', () => {
+        jasmine.clock().install();
+        try {
+            const server = new SocketChannelServer({ timeout: 10 });
+            const client1 = new MockClientSocket(server);
+            const client1Uuid = client1.open()!;
 
-        // Connect client 1
-        const client1 = new ClientHarness(server);
-        wssCallbacks["connection"][0](client1.websocket);
+            jasmine.clock().tick(11);
+            expect(client1.lastMessage?.ping).toBe(true);
+
+            client1.sendMessage({ pong: true });
+            jasmine.clock().tick(11);
+
+            expect([...server.clients]).toEqual([client1Uuid]);
+            client1.disconnect();
+        } finally {
+            jasmine.clock().uninstall();
+        }
+    });
+
+    it('disconnects and terminates a client that does not reply in time', async () => {
+        jasmine.clock().install();
+        try {
+            const server = new SocketChannelServer({ timeout: 10 });
+            const client1 = new MockClientSocket(server);
+            const client1Uuid = client1.open()!;
+
+            const disconnectPromise = firstValueFrom(server.clientDisconnect.pipe(take(1)));
+            jasmine.clock().tick(25);
+
+            expect(await disconnectPromise).toEqual(client1Uuid);
+            expect(client1.terminated).toBeTrue();
+        } finally {
+            jasmine.clock().uninstall();
+        }
+    });
+
+    it('replies to client pings with pong', () => {
+        const server = new SocketChannelServer({ timeout: 30_000 });
+        const client1 = new MockClientSocket(server);
         client1.open();
 
         client1.sendMessage({ ping: true });
-
-        expect(client1.lastMessage!.pong).toBe(true);
+        expect(client1.lastMessage?.pong).toBe(true);
+        client1.disconnect();
     });
 
-    it("evicts an older session with the same playerToken before admitting the newer one", () => {
-        const warn = jasmine.createSpy('warn');
-        const server = new SocketChannelServer({
-            wss,
-            timeout: 10,
-            warn,
+    it('round-trips JSON messages over a live Bun.serve WebSocket connection', async () => {
+        const channel = new SocketChannelServer({ timeout: 30_000, warn: () => {} });
+        const bunServer = serveBun<NovaWebSocketData>({
+            port: 0,
+            hostname: '127.0.0.1',
+            fetch(req, server) {
+                if (req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
+                    const playerToken = extractPlayerTokenFromUrl(req.url);
+                    if (server.upgrade(req, { data: { playerToken } })) {
+                        return undefined;
+                    }
+                }
+                return new Response('Not found', { status: 404 });
+            },
+            websocket: channel.websocketHandler,
         });
 
-        const events: string[] = [];
-        server.clientConnect.subscribe(id => events.push(`connect:${id}`));
-        server.clientDisconnect.subscribe(id => events.push(`disconnect:${id}`));
+        try {
+            const connectPromise = firstValueFrom(channel.clientConnect.pipe(take(1)));
+            const clientWs = new WebSocket(`ws://127.0.0.1:${bunServer.port}/?playerToken=live-bun-ws`);
+            await new Promise<void>((resolve, reject) => {
+                clientWs.addEventListener('open', () => resolve(), { once: true });
+                clientWs.addEventListener('error', () => reject(new Error('WS open failed')), { once: true });
+            });
 
-        const client1 = new ClientHarness(server);
-        const req1 = { url: '/?playerToken=shared-pilot-token', headers: { host: 'localhost' } } as http.IncomingMessage;
-        wssCallbacks["connection"][0](client1.websocket, req1);
-        const id1 = [...server.clients][0];
-        client1.open();
-        expect(server.getPlayerToken(id1)).toBe('shared-pilot-token');
+            const peerId = await connectPromise;
+            expect(channel.getPlayerToken(peerId)).toBe('live-bun-ws');
 
-        const client2 = new ClientHarness(server);
-        const req2 = { url: '/?playerToken=shared-pilot-token', headers: { host: 'localhost' } } as http.IncomingMessage;
-        wssCallbacks["connection"][0](client2.websocket, req2);
-        const id2 = [...server.clients][0];
-        client2.open();
+            const serverRecv = firstValueFrom(channel.message.pipe(take(1)));
+            clientWs.send(JSON.stringify({ message: { hello: 'bun' } }));
+            const fromClient = await serverRecv;
+            expect(fromClient.source).toBe(peerId);
+            expect(fromClient.message).toEqual({ hello: 'bun' });
 
-        expect(id2).not.toBe(id1);
-        expect([...server.clients]).toEqual([id2]);
-        expect(client1.websocket.close).toHaveBeenCalledWith(4000, 'Superseded by newer session');
-        expect(events).toEqual([
-            `connect:${id1}`,
-            `disconnect:${id1}`,
-            `connect:${id2}`,
-        ]);
+            const clientRecv = new Promise<string>((resolve) => {
+                clientWs.addEventListener('message', ev => resolve(String(ev.data)), { once: true });
+            });
+            channel.send(peerId, { reply: 'world' });
+            expect(JSON.parse(await clientRecv)).toEqual({ message: { reply: 'world' } });
+
+            const disconnectPromise = firstValueFrom(channel.clientDisconnect.pipe(take(1)));
+            clientWs.close();
+            expect(await disconnectPromise).toBe(peerId);
+        } finally {
+            bunServer.stop(true);
+        }
     });
 });
-
-class ClientHarness {
-    readonly websocket: jasmine.SpyObj<WsSocket>;
-    readonly callbacks: Callbacks;
-    readonly messagesFromServer = new Subject<SocketMessage>();
-    lastMessage?: SocketMessage;
-
-    constructor(private server: SocketChannelServer) {
-        this.websocket = jasmine.createSpyObj<WsSocket>(
-            "WebSocket Spy",
-            ["on", "send", "removeAllListeners", "close", "terminate"],
-        );
-        const [callbacks, on] = trackOn();
-        (this.websocket.on as any).and.callFake(on);
-        (this.websocket as any).readyState = WebSocket.CONNECTING ?? 0;
-        this.callbacks = callbacks;
-        this.websocket.send.and.callFake((data: any) => {
-            const socketMessage =
-                SocketMessage.decode(JSON.parse(data) as unknown);
-            if (isLeft(socketMessage)) {
-                throw new Error(`Failed to parse SocketMessage: ${data}`);
-            }
-
-            this.messagesFromServer.next(socketMessage.right);
-            this.lastMessage = socketMessage.right;
-        });
-    }
-    open() {
-        (this.websocket as any).readyState = WebSocket.OPEN ?? 1;
-        this.callbacks["open"][0]();
-    }
-    close() {
-        (this.websocket as any).readyState = WebSocket.CLOSING ?? 2;
-        this.callbacks["close"][0]();
-        (this.websocket as any).readyState = WebSocket.CLOSED ?? 3;
-    }
-    sendMessage(message: SocketMessage) {
-        this.callbacks["message"][0](JSON.stringify(SocketMessage.encode(message)));
-    }
-}

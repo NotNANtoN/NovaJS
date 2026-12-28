@@ -1,6 +1,4 @@
 import 'jasmine';
-import express from 'express';
-import { Server } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -90,7 +88,9 @@ import { ShipComponent } from './ship_plugin';
 import { Stat } from './stat';
 import { SystemIdResource } from './system_id_resource';
 import { TargetComponent } from './target_component';
+import { BunServer } from '../server/bun_runtime';
 import { arenaAdminForWorld, parseDebugAction } from '../server/debug_routes';
+import { HttpApp } from '../server/http_app';
 import { PlayerStore } from '../server/player_store';
 import { setupRoutes } from '../server/setupRoutes';
 
@@ -476,7 +476,7 @@ describe('Admin Arena Reset Controls (/debug/action)', () => {
     let directory: string;
     let playerStore: PlayerStore;
     let gameData: MockGameData;
-    let server: Server | undefined;
+    let server: BunServer | undefined;
     let baseUrl: string;
     let rootWorld: World;
     let ffaController: ConquestMatchController;
@@ -642,7 +642,7 @@ describe('Admin Arena Reset Controls (/debug/action)', () => {
         storyRoomHolder.components.set(SystemComponent, storyRoom);
         rootWorld.entities.set('story:nova:130', storyRoomHolder);
 
-        const app = express();
+        const app = new HttpApp();
         setupRoutes(
             gameData,
             app,
@@ -658,17 +658,13 @@ describe('Admin Arena Reset Controls (/debug/action)', () => {
                 log: () => undefined,
             },
         );
-        await new Promise<void>(resolve => {
-            server = app.listen(0, '127.0.0.1', () => resolve());
-        });
-        const addr = server!.address();
-        if (!addr || typeof addr === 'string') throw new Error('No port');
-        baseUrl = `http://127.0.0.1:${addr.port}`;
+        server = app.listen(0, { hostname: '127.0.0.1' });
+        baseUrl = `http://127.0.0.1:${server.port}`;
     });
 
     afterEach(async () => {
         if (server) {
-            await new Promise<void>((resolve, reject) => server!.close(e => e ? reject(e) : resolve()));
+            server.stop(true);
             server = undefined;
         }
         await playerStore.flush();

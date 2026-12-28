@@ -8,7 +8,6 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import WebSocket from 'ws';
 
 const CHROME_CANDIDATES = [
     join(process.env.HOME ?? '', '.cache/puppeteer/chrome/mac_arm-134.0.6998.35'
@@ -104,18 +103,18 @@ export class CdpSession {
     }
 
     static async connect(wsUrl) {
-        const ws = new WebSocket(wsUrl, { maxPayload: 512 * 1024 * 1024 });
+        const ws = new WebSocket(wsUrl);
         await new Promise((resolve, reject) => {
-            ws.once('open', resolve);
-            ws.once('error', reject);
+            ws.addEventListener('open', () => resolve(), { once: true });
+            ws.addEventListener('error', err => reject(err), { once: true });
         });
         const session = new CdpSession(ws);
-        ws.on('message', data => session.#onMessage(data));
+        ws.addEventListener('message', event => session.#onMessage(event.data));
         return session;
     }
 
     #onMessage(data) {
-        const message = JSON.parse(data.toString());
+        const message = JSON.parse(typeof data === 'string' ? data : data.toString());
         if (message.id !== undefined) {
             const pending = this.#pending.get(message.id);
             if (!pending) {

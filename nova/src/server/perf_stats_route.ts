@@ -1,4 +1,3 @@
-import express, { Express, NextFunction, Request, Response } from 'express';
 import { isLeft } from 'nova_ecs/either';
 import { constants as fsConstants } from 'node:fs';
 import * as fs from 'node:fs/promises';
@@ -12,6 +11,12 @@ import {
     PerfSample,
     PerfSampleType,
 } from '../common/perf_stats';
+import {
+    emptyResponse,
+    HttpApp,
+    HttpBodyError,
+    readJsonBody,
+} from './http_app';
 import { extractClientIp } from './http_limiter';
 
 /**
@@ -347,62 +352,51 @@ export interface PerfStatsRouteOptions {
 }
 
 /**
- * Registers `POST /perf_stats`. Must be mounted BEFORE any global JSON body
- * parser and BEFORE the `/` catch-all.
+ * Registers `POST /perf_stats`. Must be mounted BEFORE the `/` catch-all.
  * Answers 204 (stored), 400 (invalid payload), 413 (body > 16 KB), or
  * 429 (rate-limited).
  */
 export function registerPerfStatsRoute(
-    app: Express,
+    app: HttpApp,
     options: PerfStatsRouteOptions,
 ): void {
     const limiter = options.limiter ?? new PerfStatsRateLimiter();
     const now = options.now ?? (() => new Date());
 
-    app.post(
-        PERF_STATS_PATH,
-        (req: Request, res: Response, next: NextFunction) => {
-            const ts = now().getTime();
-            const ip = extractClientIp(req);
-            if (!limiter.allowAny(ts) || !limiter.allowIp(ip, ts)) {
-                res.status(429).end();
-                return;
-            }
-            next();
-        },
-        express.json({
-            limit: PERF_STATS_MAX_BODY_BYTES,
-            type: ['application/json', 'text/plain'],
-            strict: true,
-        }),
-        (req: Request, res: Response) => {
-            const decoded = PerfSampleType.decode(req.body);
-            if (isLeft(decoded)) {
-                res.status(400).end();
-                return;
-            }
-            const sample = decoded.right;
-            const at = now();
-            if (!limiter.allowSession(sample.sid, at.getTime())) {
-                res.status(429).end();
-                return;
-            }
-            res.status(204).end();
-            try {
-                options.sink.write(perfStatsRecord(sample, at));
-            } catch {
-                // Sink failures drop the sample without affecting the response.
-            }
-        },
-        (err: { status?: number; type?: string }, _req: Request, res: Response, _next: NextFunction) => {
-            const status = err?.type === 'entity.too.large'
-                ? 413
-                : err?.status && err.status >= 400 && err.status < 500
-                    ? err.status
-                    : 400;
-            res.status(status).end();
-        },
-    );
+    app.post(PERF_STATS_PATH, async ctx => {
+        const ts = now().getTime();
+        const ip = extractClientIp(ctx);
+        if (!limiter.allowAny(ts) || !limiter.allowIp(ip, ts)) {
+            return emptyResponse(429);
+        }
+
+        let body: unknown;
+        try {
+            body = await readJsonBody(ctx.req, PERF_STATS_MAX_BODY_BYTES, {
+                strict: true,
+                allowedContentTypes: ['application/json', 'text/plain'],
+            });
+        } catch (error) {
+            const status = error instanceof HttpBodyError ? error.status : 400;
+            return emptyResponse(status);
+        }
+
+        const decoded = PerfSampleType.decode(body);
+        if (isLeft(decoded)) {
+            return emptyResponse(400);
+        }
+        const sample = decoded.right;
+        const at = now();
+        if (!limiter.allowSession(sample.sid, at.getTime())) {
+            return emptyResponse(429);
+        }
+        try {
+            options.sink.write(perfStatsRecord(sample, at));
+        } catch {
+            // Sink failures drop the sample without affecting the response.
+        }
+        return emptyResponse(204);
+    });
 }
 
 /**
@@ -410,7 +404,7 @@ export function registerPerfStatsRoute(
  * (with no sink created) when disabled so the `/` catch-all never answers it.
  */
 export function installPerfStats(
-    app: Express,
+    app: HttpApp,
     options: {
         enabled: boolean;
         env: Record<string, string | undefined>;
@@ -421,15 +415,11 @@ export function installPerfStats(
     },
 ): string {
     if (isProductionEnv(options.env)) {
-        app.post(PERF_STATS_PATH, (_req: Request, res: Response) => {
-            res.status(404).end();
-        });
+        app.post(PERF_STATS_PATH, () => emptyResponse(404));
         return 'off (production: no /perf_stats route)';
     }
     if (!options.enabled) {
-        app.post(PERF_STATS_PATH, (_req: Request, res: Response) => {
-            res.status(404).end();
-        });
+        app.post(PERF_STATS_PATH, () => emptyResponse(404));
         return parsePerfStatsMode(options.env.NOVA_PERF_STATS) === 'off'
             ? 'off (NOVA_PERF_STATS=off)'
             : 'off (disabled by caller)';

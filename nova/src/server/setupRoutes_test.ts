@@ -1,6 +1,4 @@
 import 'jasmine';
-import express from 'express';
-import { Server } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,6 +10,8 @@ import { getDefaultMissionData } from 'novadatainterface/MissionData';
 import { combatLedger } from '../nova_plugin/combat_resources';
 import { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
 import { createInitialPlayerState } from '../nova_plugin/player_state';
+import { BunServer } from './bun_runtime';
+import { HttpApp } from './http_app';
 import { PlayerStore } from './player_store';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -51,7 +51,7 @@ describe('game-data cache policy', () => {
 
 describe('HTTP wire compression and immutable bundle caching', () => {
     let directory: string;
-    let server: Server;
+    let server: BunServer;
     let baseUrl: string;
     let bundleVersion: number;
     const sampleJs = 'export const payload = ' + JSON.stringify('nova-js-wire-bytes-'.repeat(400)) + ';\n';
@@ -71,22 +71,15 @@ describe('HTTP wire compression and immutable bundle caching', () => {
         const fsMod = await import('node:fs');
         bundleVersion = Math.floor(fsMod.statSync(bundlePath).mtimeMs);
 
-        const app = express();
+        const app = new HttpApp();
         const gameData = new MockGameData();
         setupRoutes(gameData, app, htmlPath, bundlePath, mapPath, '/dev/null');
-        await new Promise<void>(resolve => {
-            server = app.listen(0, '127.0.0.1', () => resolve());
-        });
-        const address = server.address();
-        if (!address || typeof address === 'string') {
-            throw new Error('Test server did not bind a TCP port');
-        }
-        baseUrl = `http://127.0.0.1:${address.port}`;
+        server = app.listen(0, { hostname: '127.0.0.1' });
+        baseUrl = `http://127.0.0.1:${server.port}`;
     });
 
     afterEach(async () => {
-        await new Promise<void>((resolve, reject) =>
-            server.close(error => error ? reject(error) : resolve()));
+        server.stop(true);
         await rm(directory, { recursive: true, force: true });
     });
 
@@ -140,7 +133,7 @@ describe('HTTP wire compression and immutable bundle caching', () => {
 describe('/player/state', () => {
     let directory: string;
     let playerStore: PlayerStore;
-    let server: Server;
+    let server: BunServer;
     let baseUrl: string;
     let gameData: MockGameData;
 
@@ -148,7 +141,7 @@ describe('/player/state', () => {
         directory = await mkdtemp(join(tmpdir(), 'novajs-routes-'));
         playerStore = new PlayerStore(join(directory, 'players.json'));
         await playerStore.ready;
-        const app = express();
+        const app = new HttpApp();
         gameData = new MockGameData();
         setupRoutes(
             gameData,
@@ -160,19 +153,12 @@ describe('/player/state', () => {
             undefined,
             playerStore,
         );
-        await new Promise<void>(resolve => {
-            server = app.listen(0, '127.0.0.1', () => resolve());
-        });
-        const address = server.address();
-        if (!address || typeof address === 'string') {
-            throw new Error('Test server did not bind a TCP port');
-        }
-        baseUrl = `http://127.0.0.1:${address.port}`;
+        server = app.listen(0, { hostname: '127.0.0.1' });
+        baseUrl = `http://127.0.0.1:${server.port}`;
     });
 
     afterEach(async () => {
-        await new Promise<void>((resolve, reject) =>
-            server.close(error => error ? reject(error) : resolve()));
+        server.stop(true);
         await playerStore.flush();
         await rm(directory, { recursive: true, force: true });
     });
