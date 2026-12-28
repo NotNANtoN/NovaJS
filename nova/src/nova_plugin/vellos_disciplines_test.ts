@@ -1074,6 +1074,20 @@ describe('Vell-os Earth Conclave psychic upgrade disciplines', () => {
             shipId: 'nova:174',
         };
         expect(isPurchaseAvailable(dartAmmo, earth, arrowState, new Map())).toBeFalse();
+
+        // Server-authority defense: a physical Shuttle spoofing state.shipId = 'nova:175' (Javelin)
+        // cannot bypass nova:226 gating in CombatLedger.transact.
+        const shuttleSession = await createLedgerSession(gameData, 'nova:128', 5_000_000);
+        await expectAsync(
+            shuttleSession.ledger.transact(shuttleSession.token, {
+                action: 'buy',
+                planet: 'nova:128',
+                item: VELLOS_DART_AMMO_OUTFIT_ID,
+                revision: shuttleSession.authority.balance.revision,
+                state: { ...shuttleSession.authority.state, shipId: 'nova:175' },
+            }),
+        ).toBeRejectedWithError(/Only Vell-os psychic projections/);
+        expect(shuttleSession.authority.balance.ammo[VELLOS_DART_AMMO_OUTFIT_ID] ?? 0).toBe(0);
     });
 
     it('batch Shift+click buy/sell (quantity > 1) on Dart Projection Focus syncs and clears nova:226 in Outfitter', async () => {

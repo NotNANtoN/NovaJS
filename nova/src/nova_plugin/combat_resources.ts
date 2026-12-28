@@ -1675,6 +1675,7 @@ export class CombatLedger {
         const sanitizedState = toPersistentPlayerState(request.state) as PlayerState;
         const authoritativeGameMode = normalizeRealmMode(authority.state.gameMode);
         sanitizedState.gameMode = authoritativeGameMode;
+        sanitizedState.shipId = authority.balance.shipId;
         const sanitizedOutfits = 'outfits' in request
             ? request.outfits?.map(([id, count]): [string, number] => [id, count]) : undefined;
         const requestItem = 'item' in request ? request.item : undefined;

@@ -227,7 +227,7 @@ export function getVellosOutfitPurchaseRejection(params: {
             params.installedDetails,
         );
     }
-    if (isVellosPsychicDisciplineId(params.outfitId)) {
+    if (isVellosPsychicDisciplineId(params.outfitId) || isVellosDartAmmoOutfitId(params.outfitId)) {
         return PHYSICAL_HULL_DISCIPLINE_REJECTION_MSG;
     }
     return undefined;
