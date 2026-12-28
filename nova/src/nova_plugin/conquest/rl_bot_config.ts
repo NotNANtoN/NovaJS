@@ -33,11 +33,11 @@ export type BotAiModel = ConquestBotAiModel;
 
 /**
  * Default share of `ffa_mega` roster bots controlled by RL in `'auto'` mode when using
- * fractional hash rollout (`3/4` = unified + v4 + v3, `1/4` heuristic).
+ * fractional hash rollout (`7/8` = unified `RL-UNI`, `1/8` = heuristic baseline).
  * For canonical `ffa-0..ffa-15` IDs with default settings, `defaultFfaMegaBotAiModel`
- * assigns an exact **5 unified / 4 v4 / 3 v3 / 4 heuristic** split (~31% unified RL-UNI).
+ * assigns an exact **14 unified / 2 heuristic** split (87.5% `RL-UNI`).
  */
-export const DEFAULT_FFA_MEGA_RL_FRACTION = 0.75;
+export const DEFAULT_FFA_MEGA_RL_FRACTION = 0.875;
 
 function readEnvRlMode(): FfaMegaRlMode {
     const raw = typeof process !== 'undefined' ? process.env?.NOVA_FFA_MEGA_RL_MODE : undefined;
@@ -170,9 +170,9 @@ export function resolveBotAiModel(
         return 'heuristic';
     }
     if (globalFfaMegaRlFraction >= 1) {
-        return 'v4';
+        return 'unified';
     }
-    // Exact balanced 4-way split (5 unified / 4 v4 / 3 v3 / 4 heuristic) for canonical ffa-0..15 IDs
+    // Exact 14 unified / 2 heuristic split for canonical ffa-0..15 IDs
     // when no custom NOVA_FFA_MEGA_RL_FRACTION override is active.
     if (!globalFfaMegaRlFractionIsCustom && botId !== undefined && /^ffa-\d+$/.test(botId)) {
         return defaultFfaMegaBotAiModel(botId);
@@ -182,11 +182,7 @@ export function resolveBotAiModel(
         if (bucket >= globalFfaMegaRlFraction) {
             return 'heuristic';
         }
-        // Split active RL share across unified (5/12), v4 (4/12), and v3 (3/12)
-        const rel = bucket / globalFfaMegaRlFraction;
-        if (rel < 5 / 12) return 'unified';
-        if (rel < 9 / 12) return 'v4';
-        return 'v3';
+        return 'unified';
     }
     return 'heuristic';
 }

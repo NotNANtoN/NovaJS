@@ -428,28 +428,27 @@ export const ConquestBotAiModelCodec = t.union([
 export type ConquestBotAiModel = t.TypeOf<typeof ConquestBotAiModelCodec>;
 
 /**
- * Default deterministic 4-way `ffa_mega` bot split (16 canonical bots `ffa-0..15`):
- *   - `'unified'`   (5 bots = 31.25% ≈ 30%: ffa-0, 3, 6, 9, 12 — Unified Pure-BitNet single brain)
- *   - `'v4'`        (4 bots = 25.0%: ffa-1, 5, 10, 14 — 3-Brain Champion Stack C5+Miner+Macro)
- *   - `'v3'`        (3 bots = 18.75%: ffa-2, 7, 13 — older RL-v3 ResNet stack)
- *   - `'heuristic'` (4 bots = 25.0%: ffa-4, 8, 11, 15 — classic heuristic bots)
+ * Default deterministic `ffa_mega` bot split (16 canonical bots `ffa-0..15`):
+ *   - `'unified'`   (14 bots = 87.5%: ffa-0..6, 8..14 — Unified Pure-BitNet single brain `RL-UNI`)
+ *   - `'heuristic'` (2 bots = 12.5%: ffa-7, ffa-15 — classic heuristic baseline bots)
+ * Legacy `'v4'` and `'v3'` stacks remain selectable via explicit model overrides for tests/benchmarks.
  */
 const CANONICAL_FFA_MEGA_MODELS: readonly ConquestBotAiModel[] = [
     'unified',   // ffa-0
-    'v4',        // ffa-1
-    'v3',        // ffa-2
+    'unified',   // ffa-1
+    'unified',   // ffa-2
     'unified',   // ffa-3
-    'heuristic', // ffa-4
-    'v4',        // ffa-5
+    'unified',   // ffa-4
+    'unified',   // ffa-5
     'unified',   // ffa-6
-    'v3',        // ffa-7
-    'heuristic', // ffa-8
+    'heuristic', // ffa-7
+    'unified',   // ffa-8
     'unified',   // ffa-9
-    'v4',        // ffa-10
-    'heuristic', // ffa-11
+    'unified',   // ffa-10
+    'unified',   // ffa-11
     'unified',   // ffa-12
-    'v3',        // ffa-13
-    'v4',        // ffa-14
+    'unified',   // ffa-13
+    'unified',   // ffa-14
     'heuristic', // ffa-15
 ];
 

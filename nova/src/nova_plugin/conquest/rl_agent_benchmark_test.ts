@@ -89,6 +89,7 @@ import {
     resolveBotAiBackend,
     resolveBotAiModel,
     setBotIdAiBackendOverride,
+    setBotIdAiModelOverride,
     setFfaMegaRlFraction,
     setFfaMegaRlMode,
     shouldUseUnifiedBrain,
@@ -109,12 +110,10 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
         resetFfaMegaRlFractionToDefault();
     });
 
-    it('uses exact 4-way unified/v4/v3/heuristic split (5/4/3/4) by default in ffa_mega and loads all stacks', () => {
+    it('uses exact 14 unified / 2 heuristic split by default in ffa_mega and loads legacy stacks on override', () => {
         setFfaMegaRlMode('auto');
         resetFfaMegaRlFractionToDefault();
         let unifiedCount = 0;
-        let v4Count = 0;
-        let v3Count = 0;
         let heurCount = 0;
         for (let i = 0; i < 16; i++) {
             const id = `ffa-${i}`;
@@ -125,19 +124,8 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
                 expect(getUnifiedBrainWeightsForBot(undefined, id, 'ffa_mega')?.arch).toBe('unified_ffa_w1a1_v1');
                 expect(getDogfightWeightsForBot(undefined, id, 'ffa_mega')).toBeUndefined();
                 expect(getMacroWeightsForBot(undefined, id, 'ffa_mega')).toBeUndefined();
-            } else if (m === 'v4') {
-                v4Count++;
-                expect(shouldUseUnifiedBrain(undefined, id, 'ffa_mega')).toBeFalse();
-                expect(getUnifiedBrainWeightsForBot(undefined, id, 'ffa_mega')).toBeUndefined();
-                expect(getDogfightWeightsForBot(undefined, id, 'ffa_mega')?.arch).toBe('bitnet_w1a1_v1');
-                expect(getMacroWeightsForBot(undefined, id, 'ffa_mega')?.arch).toBe('res_silu_rmsnorm');
-            } else if (m === 'v3') {
-                v3Count++;
-                expect(shouldUseUnifiedBrain(undefined, id, 'ffa_mega')).toBeFalse();
-                expect(getUnifiedBrainWeightsForBot(undefined, id, 'ffa_mega')).toBeUndefined();
-                expect(getDogfightWeightsForBot(undefined, id, 'ffa_mega')?.arch).toBe('res_silu_rmsnorm');
-                expect(getMacroWeightsForBot(undefined, id, 'ffa_mega')?.arch).toBe('res_silu_rmsnorm');
             } else {
+                expect(m).toBe('heuristic');
                 heurCount++;
                 expect(shouldUseUnifiedBrain(undefined, id, 'ffa_mega')).toBeFalse();
                 expect(getUnifiedBrainWeightsForBot(undefined, id, 'ffa_mega')).toBeUndefined();
@@ -145,10 +133,22 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
                 expect(getMacroWeightsForBot(undefined, id, 'ffa_mega')).toBeUndefined();
             }
         }
-        expect(unifiedCount).toBe(5);
-        expect(v4Count).toBe(4);
-        expect(v3Count).toBe(3);
-        expect(heurCount).toBe(4);
+        expect(unifiedCount).toBe(14);
+        expect(heurCount).toBe(2);
+
+        // Explicit overrides still load legacy v4 and v3 stacks cleanly
+        setBotIdAiModelOverride('ffa-1', 'v4');
+        expect(shouldUseUnifiedBrain(undefined, 'ffa-1', 'ffa_mega')).toBeFalse();
+        expect(getUnifiedBrainWeightsForBot(undefined, 'ffa-1', 'ffa_mega')).toBeUndefined();
+        expect(getDogfightWeightsForBot(undefined, 'ffa-1', 'ffa_mega')?.arch).toBe('bitnet_w1a1_v1');
+        expect(getMacroWeightsForBot(undefined, 'ffa-1', 'ffa_mega')?.arch).toBe('res_silu_rmsnorm');
+
+        setBotIdAiModelOverride('ffa-2', 'v3');
+        expect(shouldUseUnifiedBrain(undefined, 'ffa-2', 'ffa_mega')).toBeFalse();
+        expect(getUnifiedBrainWeightsForBot(undefined, 'ffa-2', 'ffa_mega')).toBeUndefined();
+        expect(getDogfightWeightsForBot(undefined, 'ffa-2', 'ffa_mega')?.arch).toBe('res_silu_rmsnorm');
+        expect(getMacroWeightsForBot(undefined, 'ffa-2', 'ffa_mega')?.arch).toBe('res_silu_rmsnorm');
+
         // Non-ffa_mega realms stay heuristic
         expect(resolveBotAiModel(undefined, 'ffa-0', 'corridor')).toBe('heuristic');
         expect(shouldUseUnifiedBrain(undefined, 'ffa-0', 'corridor')).toBeFalse();
@@ -171,7 +171,7 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
         // Fraction 0 disables RL cleanly
         setFfaMegaRlFraction(0);
         expect(resolveBotAiBackend(undefined, 'ffa-bot-0', 'ffa_mega')).toBe('heuristic');
-        expect(DEFAULT_FFA_MEGA_RL_FRACTION).toBeCloseTo(0.75, 5);
+        expect(DEFAULT_FFA_MEGA_RL_FRACTION).toBeCloseTo(0.875, 5);
     });
 
     it('ships compact zero-dependency pure-JS/WASM weights for unified + legacy 3-brain stacks', () => {
