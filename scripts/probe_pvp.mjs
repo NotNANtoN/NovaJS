@@ -7,9 +7,9 @@
  * Chrome profiles are what make this a real test — each gets its own persistent
  * player token, so the server sees two distinct pilots rather than one.
  *
- * Usage: node scripts/probe_pvp.mjs [--url http://localhost:8200] [--headful]
+ * Usage: bun scripts/probe_pvp.mjs [--url http://localhost:8200] [--headful]
  *        bun scripts/probe_pvp.mjs --serve   (start dist/server.js itself)
- *        node scripts/probe_pvp.mjs --serve --latency-ms 25 --jitter-ms 10
+ *        bun scripts/probe_pvp.mjs --serve --latency-ms 25 --jitter-ms 10
  */
 import { spawn } from 'node:child_process';
 import { startLagProxy } from './lag_proxy.mjs';

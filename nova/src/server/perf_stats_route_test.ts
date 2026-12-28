@@ -98,6 +98,24 @@ describe('perf_stats_route', () => {
                 body: JSON.stringify({ padding: 'x'.repeat(20_000) }),
             });
             expect(tooLarge.status).toBe(413);
+
+            // Streamed chunked upload without Content-Length must also enforce the 16 KB cap.
+            const stream = new ReadableStream({
+                start(controller) {
+                    controller.enqueue(new TextEncoder().encode('{"padding":"'));
+                    for (let i = 0; i < 20; i++) {
+                        controller.enqueue(new TextEncoder().encode('x'.repeat(1024)));
+                    }
+                    controller.enqueue(new TextEncoder().encode('"}'));
+                    controller.close();
+                },
+            });
+            const chunkedTooLarge = await fetch(`${baseUrl}${PERF_STATS_PATH}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: stream,
+            });
+            expect(chunkedTooLarge.status).toBe(413);
         });
     });
 

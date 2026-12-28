@@ -330,7 +330,8 @@ export function setupHttpLimiter(
         let responseBytes = 0;
         if (ctx.method !== 'HEAD' && response.status !== 204 && response.status !== 304) {
             const contentLengthHeader = response.headers.get('content-length');
-            const parsedLength = contentLengthHeader !== null ? Number(contentLengthHeader) : NaN;
+            const trimmedLength = contentLengthHeader?.trim() ?? '';
+            const parsedLength = /^\d+$/.test(trimmedLength) ? Number(trimmedLength) : NaN;
             if (Number.isSafeInteger(parsedLength) && parsedLength >= 0) {
                 responseBytes = parsedLength;
             } else if (response.body !== null) {

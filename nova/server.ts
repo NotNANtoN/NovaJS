@@ -139,8 +139,12 @@ async function shutdown(signal: 'SIGINT' | 'SIGTERM') {
     } catch (error) {
         console.error(`Failed to flush player/arena data during ${signal}`, error);
     } finally {
-        bunServer?.stop(true);
-        novaParseWorker?.terminate();
+        try {
+            bunServer?.stop(true);
+        } catch {}
+        try {
+            novaParseWorker?.terminate();
+        } catch {}
         if (timeout !== undefined) {
             clearTimeout(timeout);
         }

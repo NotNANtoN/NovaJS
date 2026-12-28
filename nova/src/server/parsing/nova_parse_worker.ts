@@ -1,4 +1,4 @@
-import { ALL_NOVA_DATA_TYPES, NovaDataType } from 'novadatainterface/NovaDataInterface';
+import { ALL_NOVA_DATA_TYPES, NovaDataType, NovaIDNotFoundError } from 'novadatainterface/NovaDataInterface';
 import { NovaParse } from 'novaparse/NovaParse';
 
 export type NovaParseWorkerRequest =
@@ -64,7 +64,9 @@ async function handleRequest(request: NovaParseWorkerRequest): Promise<void> {
             id: request.id,
             ok: false,
             error: error instanceof Error ? error.message : String(error),
-            errorName: error instanceof Error ? error.name : undefined,
+            errorName: error instanceof NovaIDNotFoundError
+                ? 'NovaIDNotFoundError'
+                : (error instanceof Error ? error.name : undefined),
         }, []);
     }
 }

@@ -17,6 +17,8 @@ import type {
 export interface WorkerLike {
     onmessage: ((event: MessageEvent<NovaParseWorkerResponse>) => void) | null;
     onerror: ((event: Event | ErrorEvent) => void) | null;
+    onclose?: ((event: Event) => void) | null;
+    addEventListener?: (type: string, listener: (event: Event) => void) => void;
     postMessage(message: NovaParseWorkerRequest, transfer?: Transferable[]): void;
     terminate(): void;
 }
@@ -61,8 +63,16 @@ export class NovaParseWorkerClient implements GameDataInterface {
             const detail = 'message' in event && typeof event.message === 'string'
                 ? event.message
                 : 'NovaParse worker error';
-            this.failAllPending(new Error(detail));
+            this.markClosed(new Error(detail));
         };
+        const handleClose = () => {
+            this.markClosed(new Error('NovaParse worker exited unexpectedly'));
+        };
+        if (typeof this.worker.addEventListener === 'function') {
+            this.worker.addEventListener('close', handleClose);
+        } else {
+            this.worker.onclose = handleClose;
+        }
 
         const data = {} as { [K in NovaDataType]: Gettable<NovaDataTypeMap[K]> };
         for (const dataType of ALL_NOVA_DATA_TYPES) {
@@ -123,6 +133,14 @@ export class NovaParseWorkerClient implements GameDataInterface {
                 reject(error instanceof Error ? error : new Error(String(error)));
             }
         });
+    }
+
+    private markClosed(error: Error): void {
+        if (this.terminated) {
+            return;
+        }
+        this.terminated = true;
+        this.failAllPending(error);
     }
 
     private failAllPending(error: Error): void {

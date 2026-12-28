@@ -91,6 +91,48 @@ function compressBuffer(
     });
 }
 
+function stripWeakPrefix(tag: string): string {
+    const trimmed = tag.trim();
+    return trimmed.startsWith('W/') ? trimmed.slice(2) : trimmed;
+}
+
+/**
+ * RFC 9110 §13.1.2 weak comparison for `If-None-Match` (`*`, comma-separated
+ * lists, and `W/` weak ETag prefixes).
+ */
+export function ifNoneMatchMatches(
+    headerValue: string | null | undefined,
+    currentEtag: string,
+): boolean {
+    if (!headerValue) {
+        return false;
+    }
+    const trimmed = headerValue.trim();
+    if (!trimmed) {
+        return false;
+    }
+    if (trimmed === '*') {
+        return true;
+    }
+    const target = stripWeakPrefix(currentEtag);
+    // Split on commas outside double quotes (ETags are opaque quoted strings).
+    let inQuotes = false;
+    let start = 0;
+    for (let i = 0; i <= trimmed.length; i++) {
+        const ch = trimmed[i];
+        if (ch === '"') {
+            inQuotes = !inQuotes;
+        } else if ((!inQuotes && ch === ',') || i === trimmed.length) {
+            const candidate = trimmed.slice(start, i).trim();
+            if (candidate && stripWeakPrefix(candidate) === target) {
+                return true;
+            }
+            start = i + 1;
+        }
+    }
+    return false;
+}
+
 function appendVaryHeader(headers: Headers, value: string): void {
     const existing = headers.get('vary');
     if (!existing) {
@@ -147,6 +189,10 @@ class GameDataServer {
     private readonly compressedFileCache = new Map<string, Promise<CachedCompressedAsset>>();
     private readonly compressedFileMtime = new Map<string, number>();
     private preloadedBuffers?: Promise<{ json: Buffer; gzip: Buffer; br: Buffer; etag: string }>;
+    private cachedIdsBuffers?: {
+        idsRef: object;
+        promise: Promise<{ json: Buffer; gzip: Buffer; br: Buffer; etag: string }>;
+    };
     private cachedIndexHtml?: { htmlMtimeMs: number; bundleMtimeMs: number; html: string };
     private cachedIdsRef?: object;
     private cachedIdSets = new Map<string, Set<string>>();
@@ -197,7 +243,7 @@ class GameDataServer {
         headers.set('ETag', options.etag);
         headers.set('Vary', 'Accept-Encoding');
 
-        if (ctx.req.headers.get('if-none-match') === options.etag) {
+        if (ifNoneMatchMatches(ctx.req.headers.get('if-none-match'), options.etag)) {
             return new Response(null, { status: 304, headers });
         }
 
@@ -239,6 +285,31 @@ class GameDataServer {
         } catch {
             return textResponse('Not found', 404);
         }
+    }
+
+    private async getIdsBuffers(): Promise<{ json: Buffer; gzip: Buffer; br: Buffer; etag: string }> {
+        const ids = await this.gameData.ids;
+        const cached = this.cachedIdsBuffers;
+        if (cached && cached.idsRef === ids) {
+            return cached.promise;
+        }
+        const promise = (async () => {
+            const json = Buffer.from(JSON.stringify(ids), 'utf8');
+            const [gzipBuf, brBuf] = await Promise.all([
+                compressBuffer(json, 'gzip', false),
+                compressBuffer(json, 'br', false),
+            ]);
+            const hash = crypto.createHash('md5').update(json).digest('hex');
+            const etag = `W/"${json.length.toString(16)}-${hash.slice(0, 16)}"`;
+            return { json, gzip: gzipBuf, br: brBuf, etag };
+        })();
+        this.cachedIdsBuffers = { idsRef: ids, promise };
+        void promise.catch(() => {
+            if (this.cachedIdsBuffers?.promise === promise) {
+                this.cachedIdsBuffers = undefined;
+            }
+        });
+        return promise;
     }
 
     private getPreloadedBuffers(): Promise<{ json: Buffer; gzip: Buffer; br: Buffer; etag: string }> {
@@ -437,9 +508,17 @@ class GameDataServer {
         this.app.get(path.posix.join(dataPath, ':name/:item.json'), ctx => this.requestFulfiller(ctx));
         this.app.get(path.posix.join(dataPath, ':name/:item.mp3'), ctx => this.requestFulfiller(ctx));
         this.app.get(path.posix.join(dataPath, ':name/:item'), ctx => this.requestFulfiller(ctx));
-        this.app.get(idsPath + '.json', async () => jsonResponse(await this.gameData.ids, 200, {
-            'Cache-Control': REVALIDATE_METADATA_CACHE,
-        }));
+        this.app.get(idsPath + '.json', async ctx => {
+            const { json, gzip: gzipBuf, br: brBuf, etag } = await this.getIdsBuffers();
+            return this.sendNegotiatedBuffers(ctx, {
+                raw: json,
+                gzip: gzipBuf,
+                br: brBuf,
+                etag,
+                contentType: 'application/json; charset=utf-8',
+                cacheControl: REVALIDATE_METADATA_CACHE,
+            });
+        });
 
         if (this.novaDataPath) {
             this.app.get('/music/Nova%20Music.mp3', async () => {
@@ -906,7 +985,7 @@ class GameDataServer {
             this.gameData,
             this.playerStore,
             this.debug,
-            this.playerStore ? PLAYER_JSON_MAX_BYTES : 64 * 1024,
+            64 * 1024,
         );
 
         const chunksDir = path.join(path.dirname(this.bundlePath), 'chunks');

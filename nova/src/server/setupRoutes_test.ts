@@ -17,11 +17,13 @@ import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import { mkdir, writeFile } from 'node:fs/promises';
 import {
     gameDataCacheControl,
+    ifNoneMatchMatches,
     IMMUTABLE_ASSET_CACHE,
     negotiateEncoding,
     REVALIDATE_METADATA_CACHE,
     setupRoutes,
 } from './setupRoutes';
+import { clearServerLogs, getServerLogs } from './server_log_buffer';
 
 describe('game-data cache policy', () => {
     it('revalidates stable JSON metadata URLs', () => {
@@ -127,6 +129,51 @@ describe('HTTP wire compression and immutable bundle caching', () => {
 
         const badChunk = await getRaw('/chunks/..%2Fsecret.js', { 'Accept-Encoding': 'br' });
         expect(badChunk.status).toBe(400);
+
+        // /gameData/ids.json must emit ETag + Cache-Control and support HEAD + RFC 9110 weak/multi If-None-Match 304
+        const idsRes = await getRaw('/gameData/ids.json', { 'Accept-Encoding': 'br' });
+        expect(idsRes.status).toBe(200);
+        expect(idsRes.headers['cache-control']).toBe(REVALIDATE_METADATA_CACHE);
+        expect(typeof idsRes.headers['etag']).toBe('string');
+        const idsEtag = String(idsRes.headers['etag']);
+        const headIds = await fetch(`${baseUrl}/gameData/ids.json`, { method: 'HEAD' });
+        expect(headIds.status).toBe(200);
+        expect(headIds.headers.get('etag')).toBe(idsEtag);
+        expect(await headIds.text()).toBe('');
+
+        const weakTag = idsEtag.startsWith('W/') ? idsEtag.slice(2) : `W/${idsEtag}`;
+        expect((await getRaw('/gameData/ids.json', { 'If-None-Match': idsEtag })).status).toBe(304);
+        expect((await getRaw('/gameData/ids.json', { 'If-None-Match': weakTag })).status).toBe(304);
+        expect((await getRaw('/gameData/ids.json', { 'If-None-Match': `"other", ${weakTag}` })).status).toBe(304);
+        expect((await getRaw('/gameData/ids.json', { 'If-None-Match': '*' })).status).toBe(304);
+        expect(ifNoneMatchMatches('"other"', idsEtag)).toBeFalse();
+    });
+
+    it('rejects path traversal on /settings/* and malformed percent-encoding, and logs unhandled 500s via access wrapper', async () => {
+        expect((await fetch(`${baseUrl}/settings/..%2Fbrowser_bundle.js`)).status).toBe(404);
+        expect((await fetch(`${baseUrl}/settings/%2Fetc%2Fpasswd`)).status).toBe(404);
+        expect((await fetch(`${baseUrl}/settings/foo%00bar.json`)).status).toBe(404);
+        expect((await fetch(`${baseUrl}/gameData/data/Ship/%ZZ.json`)).status).toBe(400);
+
+        // Verify unhandled route exceptions flow through setupRoutes' access logger & recordServerLog
+        clearServerLogs();
+        const brokenGameData = {
+            data: new MockGameData().data,
+            get ids(): Promise<never> {
+                return Promise.reject(new Error('simulated ids failure'));
+            },
+        };
+        const crashApp = new HttpApp();
+        setupRoutes(brokenGameData, crashApp, '/dev/null', '/dev/null', '/dev/null', '/dev/null');
+        const crashServer = crashApp.listen(0, { hostname: '127.0.0.1' });
+        try {
+            const res = await fetch(`http://127.0.0.1:${crashServer.port}/gameData/ids.json`);
+            expect(res.status).toBe(500);
+            const entries = getServerLogs(20);
+            expect(entries.some(e => e.level === 'error' && e.source === 'http' && e.message.includes('/gameData/ids.json') && e.message.includes('500'))).toBeTrue();
+        } finally {
+            crashServer.stop(true);
+        }
     });
 });
 

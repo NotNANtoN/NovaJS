@@ -64,7 +64,7 @@ async function runWorker(iterator) {
                 banner: {
                     js: 'import { createRequire as __createRequire } from "node:module"; import { fileURLToPath as __fileURLToPath } from "node:url"; import { dirname as __dirnameFunc } from "node:path"; const require = __createRequire(import.meta.url); const __filename = __fileURLToPath(import.meta.url); const __dirname = __dirnameFunc(__filename);',
                 },
-                external: ['jasmine', 'sharp'],
+                external: ['jasmine', 'sharp', 'esbuild'],
                 outfile: output,
                 tsconfig: path.join(root, 'tsconfig.json'),
                 logLevel: 'error',

@@ -6,6 +6,7 @@ import {
     BunWebSocketHandler,
     serveBun,
 } from './bun_runtime';
+import { redactSensitiveTokens } from './server_log_buffer';
 
 export interface HttpContext {
     readonly req: Request;
@@ -265,7 +266,11 @@ export class HttpApp {
                 if (error instanceof HttpBodyError) {
                     return textResponse(error.message, error.status);
                 }
-                throw error;
+                console.error(
+                    `[HTTP ERROR] ${ctx.method} ${redactSensitiveTokens(ctx.url.pathname + ctx.url.search)}`,
+                    error,
+                );
+                return textResponse('Internal Server Error', 500);
             }
         };
 
@@ -482,7 +487,9 @@ export async function readLimitedBytes(
             if (value) {
                 total += value.byteLength;
                 if (total > maxBytes) {
-                    await reader.cancel();
+                    try {
+                        await reader.cancel();
+                    } catch {}
                     throw new HttpBodyError(413, 'Payload too large');
                 }
                 chunks.push(value);

@@ -177,4 +177,6 @@ export type NovaDataInterfaceWithMission =
         Junk: Gettable<JunkData>,
     };
 
-export class NovaIDNotFoundError extends Error { }
+export class NovaIDNotFoundError extends Error {
+    override readonly name = 'NovaIDNotFoundError';
+}

@@ -33,6 +33,8 @@ export interface ServerWebSocketLike {
 export interface SocketChannelServerWebSocketHandler {
     maxPayloadLength: number;
     idleTimeout: number;
+    backpressureLimit: number;
+    closeOnBackpressureLimit: boolean;
     perMessageDeflate: boolean;
     open: (ws: ServerWebSocketLike) => void;
     message: (ws: ServerWebSocketLike, message: string | Buffer) => void;
@@ -88,6 +90,8 @@ export class SocketChannelServer implements ChannelServer {
         this.websocketHandler = {
             maxPayloadLength: WS_MAX_PAYLOAD_BYTES,
             idleTimeout: Math.min(960, Math.max(120, Math.ceil((this.timeout * 3) / 1000))),
+            backpressureLimit: WS_MAX_PAYLOAD_BYTES,
+            closeOnBackpressureLimit: true,
             perMessageDeflate: false,
             open: (ws) => this.handleOpen(ws),
             message: (ws, data) => this.handleMessage(ws, data),
