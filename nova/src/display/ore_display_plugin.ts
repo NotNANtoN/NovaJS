@@ -28,6 +28,7 @@ import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { getFreeSpace, PlayerStateComponent } from '../nova_plugin/player_state';
 import { SoundEvent } from '../nova_plugin/sound_event';
 import { AnimationGraphicComponent, ObjectDrawSystem } from './animation_graphic_plugin';
+import { isPointInViewport, ViewportBoundsResource } from './viewport_culling';
 import { OreShapeKind, renderOre3DToCanvas } from './ore_3d_mesh';
 
 export type { OreShapeKind };
@@ -599,8 +600,9 @@ const OreDisplayUpdateSystem = new System({
         Optional(MovementStateComponent),
         Optional(PlatformResource),
         Emit,
+        Optional(ViewportBoundsResource),
     ] as const,
-    step(ore, graphic, time, entityUuid, store, localCollectors, oreMovement, platform, emit) {
+    step(ore, graphic, time, entityUuid, store, localCollectors, oreMovement, platform, emit, viewport) {
         if (graphic.managed.disposed) {
             return;
         }
@@ -701,6 +703,15 @@ const OreDisplayUpdateSystem = new System({
         }
 
         graphic.container.visible = true;
+        if (oreMovement && viewport?.valid && !isPointInViewport(viewport, oreMovement.position.x, oreMovement.position.y, 120)) {
+            if (graphic.container.renderable) {
+                graphic.container.renderable = false;
+            }
+            return;
+        }
+        if (!graphic.container.renderable) {
+            graphic.container.renderable = true;
+        }
         graphic.container.scale.set(1);
         graphic.container.alpha = 1;
 

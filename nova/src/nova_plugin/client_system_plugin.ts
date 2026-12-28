@@ -24,6 +24,10 @@ import {
     SHARED_CORE_SYSTEM_PLUGINS,
     SHARED_INTERACTION_SYSTEM_PLUGINS,
 } from "./shared_system_plugins";
+import {
+    NpcWeaponFuelRechargeSystem,
+    ServerFireIntentSystem,
+} from "./weapon_plugin";
 
 /**
  * Browser-trimmed counterpart to `SystemPlugin`.
@@ -53,6 +57,10 @@ export const ClientSystemPlugin: Plugin = {
         }
 
         addSystemPlugins(world, SHARED_CORE_SYSTEM_PLUGINS);
+        // Strip server-authoritative weapon systems from browser worlds so
+        // clients never iterate all replicated entities for no-op platform guards.
+        world.removeSystem(ServerFireIntentSystem);
+        world.removeSystem(NpcWeaponFuelRechargeSystem);
         world.addPlugin(BayFighterAIPlugin);
         addSystemPlugins(world, SHARED_INTERACTION_SYSTEM_PLUGINS);
 

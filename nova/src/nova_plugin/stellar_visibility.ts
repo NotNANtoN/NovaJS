@@ -35,5 +35,9 @@ export function targetableStellars<T>(
     planetId: (row: T) => string,
     state: DestroyedState,
 ): T[] {
+    if ((!state || !state.destroyedStellars || state.destroyedStellars.length === 0)
+        && Array.isArray(rows)) {
+        return rows as T[];
+    }
     return [...rows].filter(row => isStellarTargetable(state, planetId(row)));
 }

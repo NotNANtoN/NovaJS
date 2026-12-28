@@ -1653,14 +1653,20 @@ class StatusBar {
         const prevScaleX = shipContainer.scale.x;
         const prevScaleY = shipContainer.scale.y;
         const prevAlpha = shipContainer.alpha;
+        const prevVisible = shipContainer.visible;
+        const prevRenderable = shipContainer.renderable;
         shipContainer.position.set(width / 2, height / 2);
         shipContainer.scale.set(1, 1);
         shipContainer.alpha = 1;
+        shipContainer.visible = true;
+        shipContainer.renderable = true;
         const renderTexture = this.targetRenderTexture;
         this.renderer.render({ container: shipContainer, target: renderTexture, clear: true });
         shipContainer.position.set(prevX, prevY);
         shipContainer.scale.set(prevScaleX, prevScaleY);
         shipContainer.alpha = prevAlpha;
+        shipContainer.visible = prevVisible;
+        shipContainer.renderable = prevRenderable;
         this.targetSprite.rotation = 0;
         this.targetSprite.texture = renderTexture;
         this.layoutTargetSprite(width, height, hasSubtitle);
@@ -1892,6 +1898,10 @@ const RadarTime = new Component<{
     lastTargetUuid?: string;
     lastNavTargetUuid?: string;
 }>('RadarTime');
+const radarContactsScratch: Array<readonly [
+    string, MovementState, ShipData, string | undefined, boolean?, boolean?,
+]> = [];
+
 const DrawRadar = new System({
     name: 'DrawRadar',
     args: [Optional(RadarTime), TimeResource, StatusBarResource, MovementStateComponent,
@@ -1908,27 +1918,35 @@ const DrawRadar = new System({
     step(radarTime, { time }, statusBar, { position }, ships, allPlanets, entity,
         playerUuid, _selector, systemId, gameData, playerTarget, planetTarget,
         localState, realmMode, localProtection) {
-        // Stellars this pilot destroyed are gone from their radar only.
-        const planets = targetableStellars(allPlanets, row => row[2].id, localState);
-        const interference = gameData.data.System.getCached(systemId)?.interference ?? 0;
-        const inMegaSystem = isFfaMegaRealmMode(realmMode)
-            || Boolean(localState && isFfaMegaMode(localState));
         if (!radarTime) {
             radarTime = { lastTime: 0 };
             entity.components.set(RadarTime, radarTime);
         }
-        const contacts: Array<readonly [
-            string, MovementState, ShipData, string | undefined, boolean?, boolean?,
-        ]> = [];
+        const targetUuid = playerTarget?.target;
+        const navTargetUuid = planetTarget?.target;
+        const targetChanged = radarTime.lastTargetUuid !== targetUuid
+            || radarTime.lastNavTargetUuid !== navTargetUuid;
+        const elapsed = time - radarTime.lastTime;
+        const minPeriod = Math.min(50, statusBar.radarPeriod);
+        if (!targetChanged && elapsed >= 0 && elapsed < minPeriod) {
+            return;
+        }
+
+        const hasTarget = Boolean(targetUuid || navTargetUuid);
+        const hasPortAlert = Boolean(
+            localProtection?.portAggroPlanetIds?.length || localProtection?.portWarnPlanetId,
+        );
         let lockingPlayer = false;
         let hasPlayerPeer = false;
-        for (const [uuid, movement, shipData, target, cloak, peerPlayer, escort] of ships) {
+        radarContactsScratch.length = 0;
+        for (let i = 0; i < ships.length; i++) {
+            const [uuid, movement, shipData, target, cloak, peerPlayer, escort] = ships[i]!;
             if (cloak?.cloaked && cloak.alpha < 0.5 && uuid !== playerUuid) {
                 continue;
             }
             const isPeer = Boolean(peerPlayer && uuid !== playerUuid);
             const isEscort = Boolean(escort && escort.ownerUuid === playerUuid);
-            contacts.push([uuid, movement, shipData, target?.target, isPeer, isEscort]);
+            radarContactsScratch.push([uuid, movement, shipData, target?.target, isPeer, isEscort]);
             if (uuid !== playerUuid && target?.target === playerUuid) {
                 lockingPlayer = true;
             }
@@ -1936,24 +1954,21 @@ const DrawRadar = new System({
                 hasPlayerPeer = true;
             }
         }
-        const targetUuid = playerTarget?.target;
-        const navTargetUuid = planetTarget?.target;
-        const hasTarget = Boolean(targetUuid || navTargetUuid);
-        const targetChanged = radarTime.lastTargetUuid !== targetUuid
-            || radarTime.lastNavTargetUuid !== navTargetUuid;
 
-        const hasPortAlert = Boolean(
-            localProtection?.portAggroPlanetIds?.length || localProtection?.portWarnPlanetId,
-        );
         const activePeriod = (lockingPlayer || hasPlayerPeer || hasTarget || hasPortAlert)
             ? 50
             : statusBar.radarPeriod;
 
-        if (targetChanged || time - radarTime.lastTime >= activePeriod) {
+        if (targetChanged || elapsed >= activePeriod || elapsed < 0) {
+            // Stellars this pilot destroyed are gone from their radar only.
+            const planets = targetableStellars(allPlanets, row => row[2].id, localState);
+            const interference = gameData.data.System.getCached(systemId)?.interference ?? 0;
+            const inMegaSystem = isFfaMegaRealmMode(realmMode)
+                || Boolean(localState && isFfaMegaMode(localState));
             statusBar.drawRadar(
                 position,
                 playerUuid,
-                contacts,
+                radarContactsScratch,
                 planets,
                 time,
                 interference,

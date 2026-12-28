@@ -103,30 +103,42 @@ export function isSpaceportOpen(world: World): boolean {
     return false;
 }
 
-const SpaceportProvider = new System({
-    name: "SpaceportProvider",
-    args: [
-        GetEntity,
-        PlanetComponent,
-        Optional(SpaceportComponent),
-        GameDataResource,
-        ControlsSubject,
-        Stage,
-        Optional(TrackedSpaceportsResource),
-        Optional(RealmModeResource),
-    ] as const,
-    step(entity, planet, existing, gameData, controls, stage, tracked, realmMode) {
-        if (existing || planet.canLand === false) {
-            return;
-        }
-        const spaceport = new Spaceport(
-            gameData as GameData, planet, controls, isFfaMegaRealmMode(realmMode));
-        spaceport.container.zIndex = STAGE_Z.MODALS;
-        stage.addChild(spaceport.container);
-        tracked?.add(spaceport);
-        entity.components.set(SpaceportComponent, spaceport);
-    },
-});
+/**
+ * Lazily instantiates and caches a planet's Spaceport UI on first landing
+ * instead of eagerly allocating thousands of closed PIXI nodes for every
+ * landable stellar in the system on entry.
+ */
+export function getOrCreateSpaceport(
+    world: World,
+    planetEntity: Entity | undefined,
+): Spaceport | undefined {
+    if (!planetEntity) {
+        return undefined;
+    }
+    const existing = planetEntity.components.get(SpaceportComponent);
+    if (existing) {
+        return existing;
+    }
+    const planet = planetEntity.components.get(PlanetComponent);
+    if (!planet || planet.canLand === false) {
+        return undefined;
+    }
+    const gameData = world.resources.get(GameDataResource);
+    const controls = world.resources.get(ControlsSubject);
+    const stage = world.resources.get(Stage);
+    if (!gameData || !controls || !stage) {
+        return undefined;
+    }
+    const tracked = world.resources.get(TrackedSpaceportsResource);
+    const realmMode = world.resources.get(RealmModeResource);
+    const spaceport = new Spaceport(
+        gameData as GameData, planet, controls, isFfaMegaRealmMode(realmMode));
+    spaceport.container.zIndex = STAGE_Z.MODALS;
+    spaceport.setMountParent(stage);
+    tracked?.add(spaceport);
+    planetEntity.components.set(SpaceportComponent, spaceport);
+    return spaceport;
+}
 
 const SpaceportCleanupSystem = new System({
     name: 'SpaceportCleanup',
@@ -246,8 +258,9 @@ export const LandSystem = new System({
         const playerStore = world.resources.get(PlayerStoreResource);
         const playerState = playerStateRaw;
         const missionRuntime = missionRuntimeRaw;
-        const spaceport = runQuery(SpaceportQuery, uuid)[0]?.[0];
         const planetEntity = entities.get(uuid);
+        const spaceport = runQuery(SpaceportQuery, uuid)[0]?.[0]
+            ?? getOrCreateSpaceport(world, planetEntity);
         const planetMovement = planetEntity?.components.get(MovementStateComponent);
         const landedPlanet = planetEntity?.components.get(PlanetDataComponent);
         if (!spaceport) {
@@ -498,7 +511,6 @@ export const SpaceportPlugin: Plugin = {
     build(world) {
         world.resources.set(TrackedSpaceportsResource, new Set());
         world.resources.set(TrackedRecoveryDialogsResource, new Set());
-        world.addSystem(SpaceportProvider);
         world.addSystem(SpaceportCleanupSystem);
         world.addSystem(LandSystem);
         world.addSystem(SpaceportResizeSystem);
@@ -518,7 +530,6 @@ export const SpaceportPlugin: Plugin = {
             }
             tracked.clear();
         }
-        world.removeSystem(SpaceportProvider);
         world.removeSystem(SpaceportCleanupSystem);
         world.removeSystem(LandSystem);
         world.removeSystem(SpaceportResizeSystem);

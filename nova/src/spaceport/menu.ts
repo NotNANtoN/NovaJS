@@ -11,8 +11,9 @@ type Buttons = {
 
 export abstract class Menu<T> {
     container = new PIXI.Container();
-    readonly buildPromise: Promise<void>;
+    private _buildPromise?: Promise<void>;
     built = false;
+    private mountParent?: PIXI.Container;
     protected controls: MenuControls;
     private results = new Subject<T>();
     private awaitingResult = false;
@@ -21,7 +22,8 @@ export abstract class Menu<T> {
 
     constructor(protected gameData: GameData,
         private background: string,
-        controlEvents: Observable<ControlEvent>) {
+        controlEvents: Observable<ControlEvent>,
+        options?: { lazyBuild?: boolean }) {
         this.controls = new MenuControls(controlEvents);
 
         const backgroundSprite = this.gameData.spriteFromPict(this.background);
@@ -32,7 +34,56 @@ export abstract class Menu<T> {
         backgroundSprite.anchor.y = 0.5;
         this.container.visible = false;
         this.container.addChild(backgroundSprite);
-        this.buildPromise = this.doBuild();
+        if (!options?.lazyBuild) {
+            this._buildPromise = this.doBuild();
+        }
+    }
+
+    get buildPromise(): Promise<void> {
+        if (!this._buildPromise) {
+            this._buildPromise = this.doBuild();
+        }
+        return this._buildPromise;
+    }
+
+    set buildPromise(value: Promise<void>) {
+        this._buildPromise = value;
+    }
+
+    /**
+     * Associates a stage/parent container so this modal is mounted only while
+     * open and detached while hidden, preventing PixiJS from keeping thousands
+     * of closed dialog nodes on `app.stage` during spaceflight.
+     */
+    setMountParent(parent: PIXI.Container | undefined): void {
+        this.mountParent = parent;
+        if (!parent || parent.destroyed) {
+            if (!this.container.destroyed) {
+                this.container.removeFromParent();
+            }
+            return;
+        }
+        if (this.container.visible && !this.container.destroyed) {
+            if (this.container.parent !== parent) {
+                parent.addChild(this.container);
+            }
+        } else if (!this.container.destroyed) {
+            this.container.removeFromParent();
+        }
+    }
+
+    protected mountToStage(): void {
+        if (this.mountParent && !this.mountParent.destroyed && !this.container.destroyed) {
+            if (this.container.parent !== this.mountParent) {
+                this.mountParent.addChild(this.container);
+            }
+        }
+    }
+
+    protected unmountFromStage(): void {
+        if (this.mountParent && !this.container.destroyed) {
+            this.container.removeFromParent();
+        }
     }
 
     private async doBuild() {
@@ -65,9 +116,11 @@ export abstract class Menu<T> {
         if (this.pendingDone) {
             this.pendingDone = false;
             this.container.visible = false;
+            this.unmountFromStage();
             this.controls.unbind();
             return this.input;
         }
+        this.mountToStage();
         this.container.visible = true;
         this.controls.bind();
         this.awaitingResult = true;
@@ -77,6 +130,7 @@ export abstract class Menu<T> {
             this.awaitingResult = false;
             this.pendingDone = false;
             this.container.visible = false;
+            this.unmountFromStage();
             this.controls.unbind();
         }
     }
@@ -98,6 +152,7 @@ export abstract class Menu<T> {
         this.controls.unbind();
         this.awaitingResult = false;
         this.pendingDone = false;
+        this.mountParent = undefined;
         this.container.parent?.removeChild(this.container);
         if (!this.container.destroyed) {
             this.container.destroy({ children: true });

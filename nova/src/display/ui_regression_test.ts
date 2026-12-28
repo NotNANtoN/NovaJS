@@ -75,7 +75,7 @@ import {
 import { ScreenSize } from './screen_size_plugin';
 import { SmallMap } from './small_map_plugin';
 import { Space } from './space_resource';
-import { SpaceportComponent, SpaceportPlugin } from './spaceport_plugin';
+import { getOrCreateSpaceport, SpaceportComponent, SpaceportPlugin } from './spaceport_plugin';
 import { STAGE_Z } from './stage_layers';
 import { Stage } from './stage_resource';
 import { resolvePlanetTargetPict, StatusBar, StatusBarPlugin, StatusBarResource } from './status_bar';
@@ -148,8 +148,8 @@ describe('FlightCursor modal blocking & post-jump cursor reset', () => {
         world.entities.set('p2', ent2);
         world.step();
 
-        const sp1 = ent1.components.get(SpaceportComponent)!;
-        const sp2 = ent2.components.get(SpaceportComponent)!;
+        const sp1 = getOrCreateSpaceport(world, ent1)!;
+        const sp2 = getOrCreateSpaceport(world, ent2)!;
         expect(isFlightCursorBlocked(world, stage)).toBeFalse();
 
         // Planet #1 hidden, planet #2 visible — must still report blocked!

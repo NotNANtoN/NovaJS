@@ -822,12 +822,19 @@ export class MegaSystemMap {
         return this.doneButton;
     }
 
+    private mountParent?: PIXI.Container;
+
     get visible(): boolean {
         return this.container.visible;
     }
 
     show(): void {
         if (this.container.visible) return;
+        if (this.mountParent && !this.mountParent.destroyed && !this.container.destroyed) {
+            if (this.container.parent !== this.mountParent) {
+                this.mountParent.addChild(this.container);
+            }
+        }
         this.container.visible = true;
         lastMegaMapDrawAt.delete(this);
         this.ensureStarSprite();
@@ -842,6 +849,9 @@ export class MegaSystemMap {
     hide(): void {
         if (!this.container.visible) return;
         this.container.visible = false;
+        if (this.mountParent && !this.container.destroyed) {
+            this.container.removeFromParent();
+        }
         this.hoverWorldPos = undefined;
         domModalManager.close(this.modalId);
     }
@@ -852,12 +862,19 @@ export class MegaSystemMap {
     }
 
     attachTo(parent: PIXI.Container): void {
-        if (!this.managed.disposed && this.container.parent !== parent) {
-            parent.addChild(this.container);
+        if (this.managed.disposed) return;
+        this.mountParent = parent;
+        if (this.container.visible) {
+            if (this.container.parent !== parent) {
+                parent.addChild(this.container);
+            }
+        } else {
+            this.container.removeFromParent();
         }
     }
 
     dispose(): void {
+        this.mountParent = undefined;
         domModalManager.close(this.modalId);
         this.frameLoadSeq++;
         for (const sprite of this.planetSprites) {

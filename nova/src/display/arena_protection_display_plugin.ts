@@ -36,6 +36,11 @@ import {
 } from './comm_status_bar_plugin';
 import { Space } from './space_resource';
 import { getTexturesFromFramesCached, texturesFromFrames } from './textures_from_frames';
+import {
+    isPointInViewport,
+    isSegmentInViewport,
+    ViewportBoundsResource,
+} from './viewport_culling';
 
 export const PORT_SENTRY_COUNT = 4;
 const PORT_SENTRY_ORBIT_SPEED_RAD_PER_SEC = 0.16;
@@ -695,6 +700,7 @@ interface PortDefenseDisplayState {
     scratchInhabitedPorts: CachedInhabitedPortEntry[];
     scratchShipEntries: CachedProtectedShipEntry[];
     scratchShipPosByUuid: Map<string, { x: number; y: number }>;
+    scratchJammedShips: Array<{ x: number; y: number; seed: number }>;
 }
 
 const PortDefenseDisplayResource =
@@ -1517,8 +1523,9 @@ const PortDefenseBeamDisplaySystem = new System({
         Optional(PortDefenseDisplayResource),
         Optional(CommStatusBarResource),
         Optional(GameDataResource),
+        Optional(ViewportBoundsResource),
     ] as const,
-    step(_singleton, space, time, ships, localPlayers, planets, emit, realmMode, state, commBar, gameData) {
+    step(_singleton, space, time, ships, localPlayers, planets, emit, realmMode, state, commBar, gameData, viewport) {
         if (!state) return;
         const now = time.time;
         const playerRow = localPlayers[0];
@@ -1665,13 +1672,17 @@ const PortDefenseBeamDisplaySystem = new System({
             }
         }
 
-        // 3. Draw orbiting sentry platforms & perimeter sweeps/cones for nearby inhabited Arena ports
+        // 3. Draw orbiting sentry platforms & perimeter sweeps/cones for nearby visible inhabited Arena ports
         state.activeSpriteKeys.clear();
         const cullSq = PORT_SENTRY_CULL_RADIUS ** 2;
+        const portViewportPad = ARENA_PORT_DEFENSE_ORBIT_RADIUS + 200;
         let hasUnculledPort = false;
         for (let p = 0; p < inhabitedPorts.length; p++) {
             const port = inhabitedPorts[p]!;
-            if (!localPos || wrappedDistSq(port.x, port.y, localPos.x, localPos.y) <= cullSq) {
+            if (
+                (!localPos || wrappedDistSq(port.x, port.y, localPos.x, localPos.y) <= cullSq)
+                && isPointInViewport(viewport, port.x, port.y, portViewportPad)
+            ) {
                 hasUnculledPort = true;
                 break;
             }
@@ -1712,7 +1723,10 @@ const PortDefenseBeamDisplaySystem = new System({
 
             for (let p = 0; p < inhabitedPorts.length; p++) {
                 const port = inhabitedPorts[p]!;
-                if (localPos && wrappedDistSq(port.x, port.y, localPos.x, localPos.y) > cullSq) {
+                if (
+                    (localPos && wrappedDistSq(port.x, port.y, localPos.x, localPos.y) > cullSq)
+                    || !isPointInViewport(viewport, port.x, port.y, portViewportPad)
+                ) {
                     continue;
                 }
                 const resolved = resolvePortSentryAlertState({
@@ -1945,16 +1959,44 @@ const PortDefenseBeamDisplaySystem = new System({
         }
 
         // 4. Render active faction attack beams, EMP bolts, and 1s hull EMP static overlay
-        const jammedShips: Array<{ x: number; y: number; seed: number }> = [];
+        const jammedShips = state.scratchJammedShips;
+        jammedShips.length = 0;
         for (let i = 0; i < shipEntries.length; i++) {
             const ship = shipEntries[i]!;
-            if ((ship.prot.weaponsJammedSec ?? 0) > 0) {
+            if (
+                (ship.prot.weaponsJammedSec ?? 0) > 0
+                && isPointInViewport(viewport, ship.x, ship.y, 100)
+            ) {
                 jammedShips.push({ x: ship.x, y: ship.y, seed: i * 1.9 + 0.4 });
             }
         }
 
-        if (state.beams.length === 0 && jammedShips.length === 0) {
-            if (state.beamSpritePool) {
+        // Advance active beams and check if any beam is visible within viewport
+        let write = 0;
+        let hasVisibleBeam = false;
+        for (let i = 0; i < state.beams.length; i++) {
+            const beam = state.beams[i]!;
+            if (now >= beam.expiresAt) {
+                continue;
+            }
+            state.beams[write++] = beam;
+            const liveTargetPos = shipPosByUuid.get(beam.targetUuid);
+            if (liveTargetPos) {
+                const jumpDx = liveTargetPos.x - beam.toX;
+                const jumpDy = liveTargetPos.y - beam.toY;
+                if (jumpDx * jumpDx + jumpDy * jumpDy <= 250 * 250) {
+                    beam.toX = liveTargetPos.x;
+                    beam.toY = liveTargetPos.y;
+                }
+            }
+            if (!hasVisibleBeam && isSegmentInViewport(viewport, beam.fromX, beam.fromY, beam.toX, beam.toY, 120)) {
+                hasVisibleBeam = true;
+            }
+        }
+        state.beams.length = write;
+
+        if (!hasVisibleBeam && jammedShips.length === 0) {
+            if (state.beamSpritePool && state.beamSpritePool.container.visible) {
                 state.beamSpritePool.beginFrame();
                 state.beamSpritePool.container.visible = false;
             }
@@ -1983,21 +2025,10 @@ const PortDefenseBeamDisplaySystem = new System({
         bg.clear();
         bg.visible = true;
 
-        let write = 0;
         for (let i = 0; i < state.beams.length; i++) {
             const beam = state.beams[i]!;
-            if (now >= beam.expiresAt) {
+            if (!isSegmentInViewport(viewport, beam.fromX, beam.fromY, beam.toX, beam.toY, 120)) {
                 continue;
-            }
-            state.beams[write++] = beam;
-            const liveTargetPos = shipPosByUuid.get(beam.targetUuid);
-            if (liveTargetPos) {
-                const jumpDx = liveTargetPos.x - beam.toX;
-                const jumpDy = liveTargetPos.y - beam.toY;
-                if (jumpDx * jumpDx + jumpDy * jumpDy <= 250 * 250) {
-                    beam.toX = liveTargetPos.x;
-                    beam.toY = liveTargetPos.y;
-                }
             }
             const life = 1 - Math.max(0, Math.min(1, (now - beam.startedAt) / PORT_BEAM_LIFETIME_MS));
             if (beam.emp) {
@@ -2006,7 +2037,6 @@ const PortDefenseBeamDisplaySystem = new System({
                 drawFactionAttackBeam(fxPool, bg, beam, life, now, gameData);
             }
         }
-        state.beams.length = write;
 
         for (let i = 0; i < jammedShips.length; i++) {
             const j = jammedShips[i]!;
@@ -2028,6 +2058,7 @@ export const ArenaProtectionDisplayPlugin: Plugin = {
             scratchInhabitedPorts: [],
             scratchShipEntries: [],
             scratchShipPosByUuid: new Map<string, { x: number; y: number }>(),
+            scratchJammedShips: [],
         });
         world.addSystem(PortDefenseBeamDisplaySystem);
         if (

@@ -57,6 +57,7 @@ export function isTextEntryTarget(target: EventTarget | null | undefined): boole
 function containsTarget(element: HTMLElement, target: EventTarget | null): boolean {
     if (!target) return false;
     if (element === target) return true;
+    if (typeof Node !== 'undefined' && !(target instanceof Node)) return false;
     return typeof element.contains === 'function' && element.contains(target as Node);
 }
 

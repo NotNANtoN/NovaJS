@@ -1011,8 +1011,9 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
 
     constructor(gameData: GameData, private systemId: string,
         controlEvents: Observable<ControlEvent>,
-        private exploredSystems?: readonly string[]) {
-        super(gameData, "nova:8509", controlEvents);
+        private exploredSystems?: readonly string[],
+        options?: { lazyBuild?: boolean }) {
+        super(gameData, "nova:8509", controlEvents, options);
         this.container.label = "StarMap";
         this.panelHeading = addMaskedText(
             this.container,
@@ -1248,13 +1249,14 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
     }
 
     attachTo(parent: PIXI.Container): void {
-        if (!this.managed.disposed && this.container.parent !== parent) {
-            parent.addChild(this.container);
+        if (!this.managed.disposed) {
+            this.setMountParent(parent);
         }
     }
 
     dispose(): void {
         domModalManager.close(this.modalId);
+        this.setMountParent(undefined);
         this.systemGraph?.dispose();
         this.managed.dispose();
     }

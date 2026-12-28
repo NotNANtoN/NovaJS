@@ -26,6 +26,11 @@ import { AsteroidTumbleSystem, OreTumbleSystem } from "../nova_plugin/asteroid_p
 import { AnimationGraphic } from "./animation_graphic";
 import { FireLogSpawnSystem } from '../nova_plugin/weapon_plugin';
 import { Space } from "./space_resource";
+import {
+    isPointInViewport,
+    ViewportBounds,
+    ViewportBoundsResource,
+} from "./viewport_culling";
 
 export const AnimationGraphicComponent = new Component<AnimationGraphic>('AnimationGraphic');
 export const AnimationGraphicLoadedComponent = new Component<AnimationGraphic>('AnimationGraphicLoaded');
@@ -206,19 +211,54 @@ export const AnimationGraphicProvider = Provide({
 
 export const ObjectDrawSystem = new System({
     name: "ObjectDrawSystem",
-    args: [MovementStateComponent, AnimationGraphicComponent, Optional(CloakStateComponent), Optional(PlayerShipSelector), Optional(ExplosionDataComponent)] as const,
-    step: (movementState, graphic, cloakState, playerShip, explosionData) => {
+    args: [
+        MovementStateComponent,
+        AnimationGraphicComponent,
+        Optional(CloakStateComponent),
+        Optional(PlayerShipSelector),
+        Optional(ExplosionDataComponent),
+        Optional(ViewportBoundsResource),
+        GetEntity,
+    ] as const,
+    step: (
+        movementState,
+        graphic,
+        cloakState,
+        playerShip,
+        explosionData,
+        viewport?: ViewportBounds,
+        entity?: { components: { has(c: unknown): boolean } },
+    ) => {
         if (graphic.managed.disposed) {
             // Cleanup already destroyed this graphic (entity deleted); a
             // straggler step must not touch the freed Pixi transform.
             return;
         }
+        const isPlayerShip = Boolean(playerShip) || Boolean(entity?.components.has(PlayerShipSelector));
+        const posX = movementState.position.x;
+        const posY = movementState.position.y;
+        graphic.container.position.x = posX;
+        graphic.container.position.y = posY;
+
+        if (!isPlayerShip && viewport?.valid) {
+            const cullRadius = graphic.built
+                ? Math.max(graphic.size.x, graphic.size.y) * 0.65 + 160
+                : 280;
+            if (!isPointInViewport(viewport, posX, posY, cullRadius)) {
+                if (graphic.container.renderable) {
+                    graphic.container.renderable = false;
+                }
+                return;
+            }
+        }
+        if (!graphic.container.renderable) {
+            graphic.container.renderable = true;
+        }
+
         if (explosionData) {
             // Explosions step their frame via `graphic.progress` in ExplosionSystem.
             // Setting `graphic.rotation` here would overwrite `sprite.frame` back to 0!
             graphic.container.alpha = 1;
-            graphic.container.position.x = movementState.position.x;
-            graphic.container.position.y = movementState.position.y;
             return;
         }
         if (movementState.turning < 0) {
@@ -233,7 +273,7 @@ export const ObjectDrawSystem = new System({
             (1 - (Math.random() * 0.2));
 
         if (cloakState) {
-            if (playerShip) {
+            if (isPlayerShip) {
                 // The player's own ship is rendered as a semi-transparent ghost hull
                 graphic.container.alpha = Math.max(0.2, cloakState.alpha);
             } else {
@@ -249,8 +289,6 @@ export const ObjectDrawSystem = new System({
             graphic.container.alpha = 1;
         }
 
-        graphic.container.position.x = movementState.position.x;
-        graphic.container.position.y = movementState.position.y;
         graphic.rotation = movementState.rotation.angle;
     },
     after: [MovementSystem, RemoteMovementPresentationSystem, FireLogSpawnSystem, AsteroidTumbleSystem, OreTumbleSystem],

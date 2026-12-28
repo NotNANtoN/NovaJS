@@ -553,9 +553,28 @@ export class RadialMenu {
     private lastDrawnCenterY = Number.NaN;
     private lastDrawnViewW = 0;
     private lastDrawnViewH = 0;
+    private mountParent?: PIXI.Container;
+
+    setMountParent(parent: PIXI.Container | undefined) {
+        this.mountParent = parent;
+        if (!parent || parent.destroyed) {
+            if (!this.container.destroyed) {
+                this.container.removeFromParent();
+            }
+            return;
+        }
+        if (this.container.visible && !this.container.destroyed) {
+            if (this.container.parent !== parent) {
+                parent.addChild(this.container);
+            }
+        } else if (!this.container.destroyed) {
+            this.container.removeFromParent();
+        }
+    }
 
     dispose() {
         this.disposed = true;
+        this.mountParent = undefined;
         domModalManager.close(RADIAL_MENU_MODAL_ID);
         if (!this.consoleSprite.destroyed) {
             this.consoleSprite.texture = PIXI.Texture.EMPTY;
@@ -596,6 +615,11 @@ export class RadialMenu {
             width: viewportWidth ?? Math.max(1, centerX * 2),
             height: viewportHeight ?? Math.max(1, centerY * 2),
         };
+        if (this.mountParent && !this.mountParent.destroyed && !this.container.destroyed) {
+            if (this.container.parent !== this.mountParent) {
+                this.mountParent.addChild(this.container);
+            }
+        }
         this.container.position.set(0, 0);
         this.container.visible = true;
         // Start clean with no stale bay hover carried over from prior openings.
@@ -613,6 +637,9 @@ export class RadialMenu {
 
     hide() {
         this.container.visible = false;
+        if (this.mountParent && !this.container.destroyed) {
+            this.container.removeFromParent();
+        }
         this.selectedIndex = -1;
         this.lastDrawnIndex = -2;
         domModalManager.close(RADIAL_MENU_MODAL_ID);
@@ -872,7 +899,7 @@ export const RadialMenuPlugin: Plugin = {
             throw new Error("Expected Stage resource in world");
         }
         const menu = new RadialMenu();
-        stage.addChild(menu.container);
+        menu.setMountParent(stage);
         world.resources.set(RadialMenuResource, menu);
         world.addSystem(RadialMenuSystem);
         world.addSystem(RadialGamepadSystem);

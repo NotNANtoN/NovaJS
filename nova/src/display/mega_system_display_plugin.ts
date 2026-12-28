@@ -19,6 +19,7 @@ import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { isFfaMegaRealmMode, RealmModeResource } from '../nova_plugin/realm';
 import { Space } from './space_resource';
+import { isPointInViewport, ViewportBoundsResource } from './viewport_culling';
 import {
     COMM_COLOR_HAZARD,
     COMM_COLOR_WARNING,
@@ -317,8 +318,9 @@ const MegaSystemDisplaySystem = new System({
         MegaSystemDisplayResource,
         Optional(RealmModeResource),
         Optional(CommStatusBarResource),
+        Optional(ViewportBoundsResource),
     ] as const,
-    step(_singleton, space, time, players, comets, state, realmMode, commBar) {
+    step(_singleton, space, time, players, comets, state, realmMode, commBar, viewport) {
         const playerRow = players[0];
         const inMega = isFfaMegaRealmMode(realmMode)
             || Boolean(playerRow && isFfaMegaMode(playerRow[2]));
@@ -342,45 +344,40 @@ const MegaSystemDisplaySystem = new System({
             state.starTurbulenceB = built.starTurbulenceB;
             space.addChild(built.container);
         }
-        state.starContainer.visible = true;
         const twoPi = Math.PI * 2;
         const t = time.time;
-        if (state.starAtmosphere && !state.starAtmosphere.destroyed) {
-            const atmoScale = 1 + 0.045 * Math.sin(t / 1_150) + 0.02 * Math.sin(t / 470);
-            state.starAtmosphere.width = MEGA_STAR_CORONA_RADIUS * 2.45 * atmoScale;
-            state.starAtmosphere.height = MEGA_STAR_CORONA_RADIUS * 2.45 * atmoScale;
-            state.starAtmosphere.alpha = 0.68 + 0.10 * Math.sin(t / 830);
-        }
-        if (state.starSprite && state.starSprite.visible && !state.starSprite.destroyed) {
-            state.starSprite.rotation = (t * 0.000016) % twoPi;
-        }
-        if (state.starTurbulenceA && state.starTurbulenceA.visible && !state.starTurbulenceA.destroyed) {
-            const sx = 1.11 + 0.032 * Math.sin(t / 710);
-            const sy = 1.11 + 0.032 * Math.cos(t / 890);
-            state.starTurbulenceA.width = MEGA_STAR_SPRITE_SIZE * sx;
-            state.starTurbulenceA.height = MEGA_STAR_SPRITE_SIZE * sy;
-            state.starTurbulenceA.alpha = 0.26 + 0.09 * Math.sin(t / 530);
-            const revA = -(t * 0.000024);
-            state.starTurbulenceA.rotation = ((revA % twoPi) + twoPi) % twoPi;
-        }
-        if (state.starTurbulenceB && state.starTurbulenceB.visible && !state.starTurbulenceB.destroyed) {
-            const sx = 1.03 + 0.028 * Math.cos(t / 610);
-            const sy = 1.03 + 0.028 * Math.sin(t / 790);
-            state.starTurbulenceB.width = MEGA_STAR_SPRITE_SIZE * sx;
-            state.starTurbulenceB.height = MEGA_STAR_SPRITE_SIZE * sy;
-            state.starTurbulenceB.alpha = 0.18 + 0.08 * Math.sin(t / 430 + 1.4);
-            state.starTurbulenceB.rotation = ((t * 0.000037) + 2.1) % twoPi;
+        const starInView = isPointInViewport(viewport, 0, 0, MEGA_STAR_CORONA_RADIUS * 1.4);
+        state.starContainer.visible = starInView;
+        if (starInView) {
+            if (state.starAtmosphere && !state.starAtmosphere.destroyed) {
+                const atmoScale = 1 + 0.045 * Math.sin(t / 1_150) + 0.02 * Math.sin(t / 470);
+                state.starAtmosphere.width = MEGA_STAR_CORONA_RADIUS * 2.45 * atmoScale;
+                state.starAtmosphere.height = MEGA_STAR_CORONA_RADIUS * 2.45 * atmoScale;
+                state.starAtmosphere.alpha = 0.68 + 0.10 * Math.sin(t / 830);
+            }
+            if (state.starSprite && state.starSprite.visible && !state.starSprite.destroyed) {
+                state.starSprite.rotation = (t * 0.000016) % twoPi;
+            }
+            if (state.starTurbulenceA && state.starTurbulenceA.visible && !state.starTurbulenceA.destroyed) {
+                const sx = 1.11 + 0.032 * Math.sin(t / 710);
+                const sy = 1.11 + 0.032 * Math.cos(t / 890);
+                state.starTurbulenceA.width = MEGA_STAR_SPRITE_SIZE * sx;
+                state.starTurbulenceA.height = MEGA_STAR_SPRITE_SIZE * sy;
+                state.starTurbulenceA.alpha = 0.26 + 0.09 * Math.sin(t / 530);
+                const revA = -(t * 0.000024);
+                state.starTurbulenceA.rotation = ((revA % twoPi) + twoPi) % twoPi;
+            }
+            if (state.starTurbulenceB && state.starTurbulenceB.visible && !state.starTurbulenceB.destroyed) {
+                const sx = 1.03 + 0.028 * Math.cos(t / 610);
+                const sy = 1.03 + 0.028 * Math.sin(t / 790);
+                state.starTurbulenceB.width = MEGA_STAR_SPRITE_SIZE * sx;
+                state.starTurbulenceB.height = MEGA_STAR_SPRITE_SIZE * sy;
+                state.starTurbulenceB.alpha = 0.18 + 0.08 * Math.sin(t / 430 + 1.4);
+                state.starTurbulenceB.rotation = ((t * 0.000037) + 2.1) % twoPi;
+            }
         }
 
         // 2. Diegetic Deep-Space Transponder Buoys & Drifting Kuiper Frost/Dust Motes (no dashed lines!)
-        if (!state.perimeterBuoysContainer) {
-            const built = buildPerimeterBuoys();
-            state.perimeterBuoysContainer = built.container;
-            state.perimeterBuoys = built.buoys;
-            space.addChild(built.container);
-        }
-        state.perimeterBuoysContainer.visible = true;
-
         if (!state.kuiperDustGraphics) {
             const dust = new PIXI.Graphics();
             dust.label = 'MegaSystemKuiperFrost';
@@ -390,7 +387,6 @@ const MegaSystemDisplaySystem = new System({
             state.kuiperMotes = buildKuiperMotes();
         }
         const dust = state.kuiperDustGraphics;
-        dust.visible = true;
 
         let warningText: string | undefined;
         let warningDanger = false;
@@ -419,17 +415,48 @@ const MegaSystemDisplaySystem = new System({
         }
         state.perimeterAlertMode = ringMode;
 
-        // Subtle asynchronous blinking transponder beacons on every navigation buoy
-        const buoys = state.perimeterBuoys ?? [];
-        const blinkSpeed = ringMode === 'danger' ? 190 : ringMode === 'warning' ? 420 : 880;
-        const haloBoost = ringMode === 'danger' ? 0.95 : ringMode === 'warning' ? 0.72 : 0.48;
-        for (let i = 0; i < buoys.length; i++) {
-            const buoy = buoys[i]!;
-            const pulse = 0.5 + 0.5 * Math.sin(t / blinkSpeed + buoy.phase);
-            buoy.beacon.alpha = 0.25 + 0.75 * pulse;
-            buoy.halo.alpha = (0.12 + 0.68 * pulse) * haloBoost;
-            const haloScale = 0.85 + 0.35 * pulse;
-            buoy.halo.scale.set(haloScale);
+        // Subtle asynchronous blinking transponder beacons on visible navigation buoys only
+        // (lazily created only once the pilot approaches the outer perimeter)
+        const nearPerimeterBuoys = !viewport?.valid
+            || !playerRow
+            || playerDist >= MEGA_SAFE_RADIUS - 1_600;
+        if (!nearPerimeterBuoys) {
+            if (state.perimeterBuoysContainer) {
+                state.perimeterBuoysContainer.visible = false;
+            }
+        } else {
+            if (!state.perimeterBuoysContainer) {
+                const built = buildPerimeterBuoys();
+                state.perimeterBuoysContainer = built.container;
+                state.perimeterBuoys = built.buoys;
+                space.addChild(built.container);
+            }
+            const buoys = state.perimeterBuoys ?? [];
+            const blinkSpeed = ringMode === 'danger' ? 190 : ringMode === 'warning' ? 420 : 880;
+            const haloBoost = ringMode === 'danger' ? 0.95 : ringMode === 'warning' ? 0.72 : 0.48;
+            let anyBuoyVisible = false;
+            for (let i = 0; i < buoys.length; i++) {
+                const buoy = buoys[i]!;
+                const visible = isPointInViewport(
+                    viewport,
+                    buoy.container.position.x,
+                    buoy.container.position.y,
+                    80,
+                );
+                if (buoy.container.visible !== visible) {
+                    buoy.container.visible = visible;
+                }
+                if (!visible) {
+                    continue;
+                }
+                anyBuoyVisible = true;
+                const pulse = 0.5 + 0.5 * Math.sin(t / blinkSpeed + buoy.phase);
+                buoy.beacon.alpha = 0.25 + 0.75 * pulse;
+                buoy.halo.alpha = (0.12 + 0.68 * pulse) * haloBoost;
+                const haloScale = 0.85 + 0.35 * pulse;
+                buoy.halo.scale.set(haloScale);
+            }
+            state.perimeterBuoysContainer.visible = anyBuoyVisible;
         }
 
         // Render drifting Kuiper frost motes softly — skip entirely far from the rim (0 clear/rebuild cost!)
@@ -469,7 +496,8 @@ const MegaSystemDisplaySystem = new System({
         // 3. Streaking icy comet coma & dust tails (oriented opposite velocity vector)
         let hasActiveComet = false;
         for (let i = 0; i < comets.length; i++) {
-            if (comets[i]![0].isComet) {
+            const [ast, mov] = comets[i]!;
+            if (ast.isComet && isPointInViewport(viewport, mov.position.x, mov.position.y, 240)) {
                 hasActiveComet = true;
                 break;
             }
@@ -495,7 +523,7 @@ const MegaSystemDisplaySystem = new System({
         state.hadCometTails = true;
         for (let i = 0; i < comets.length; i++) {
             const [ast, mov] = comets[i]!;
-            if (!ast.isComet) continue;
+            if (!ast.isComet || !isPointInViewport(viewport, mov.position.x, mov.position.y, 240)) continue;
             const speed = Math.hypot(mov.velocity.x, mov.velocity.y);
             const backX = speed > 1 ? -mov.velocity.x / speed : -1;
             const backY = speed > 1 ? -mov.velocity.y / speed : 0;

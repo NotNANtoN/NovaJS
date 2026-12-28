@@ -1,6 +1,6 @@
 import { Optional } from "nova_ecs/optional";
 import { Plugin } from "nova_ecs/plugin";
-import { MovementStateComponent } from "nova_ecs/plugins/movement_plugin";
+import { MovementStateComponent, MovementSystem } from "nova_ecs/plugins/movement_plugin";
 import { TimeResource } from "nova_ecs/plugins/time_plugin";
 import { System } from "nova_ecs/system";
 import { SingletonComponent } from "nova_ecs/world";
@@ -23,6 +23,7 @@ import { LandingStateComponent } from "../nova_plugin/planet_plugin";
 import {
     AnimationGraphicComponent,
     AnimationGraphicPlugin,
+    ObjectDrawSystem,
 } from "./animation_graphic_plugin";
 import { BeamDisplayPlugin } from "./beam_display_plugin";
 import { ExplosionPlugin } from "./explosion_plugin";
@@ -60,6 +61,11 @@ import { MegaSystemDisplayPlugin } from "./mega_system_display_plugin";
 import { SolarHeatDisplayPlugin } from "./solar_heat_display_plugin";
 import { OreDisplayPlugin } from "./ore_display_plugin";
 import { PlanetaryHarvestDisplayPlugin } from "./planetary_harvest_display_plugin";
+import {
+    createViewportBounds,
+    updateViewportBounds,
+    ViewportBoundsResource,
+} from "./viewport_culling";
 
 interface CameraJuiceState {
     lookX: number;
@@ -117,6 +123,8 @@ const PlayerCameraShakeSystem = new System({
 
 const CenterShipSystem = new System({
     name: 'CenterShipPlugin',
+    after: [MovementSystem],
+    before: [ObjectDrawSystem],
     args: [
         Space,
         MovementStateComponent,
@@ -127,8 +135,9 @@ const CenterShipSystem = new System({
         Optional(ScreenSize),
         Optional(JumpStateComponent),
         Optional(LandingStateComponent),
+        Optional(ViewportBoundsResource),
     ] as const,
-    step(space, movementState, statusBar, _player, time, camera, screenSize, jump, landing) {
+    step(space, movementState, statusBar, _player, time, camera, screenSize, jump, landing, viewport) {
         const dt = Math.min(0.1, Math.max(0, time.delta_s));
         // Disable look-ahead during hyperspace departure/arrival and landing descent so view stays centered.
         const isJumping = Boolean(jump && (jump.phase === 'departing' || jump.phase === 'arriving'));
@@ -176,6 +185,9 @@ const CenterShipSystem = new System({
             + (viewW - (statusBar?.width ?? 0)) / 2;
         space.position.y = -movementState.position.y - camera.lookY + shakeY
             + viewH / 2;
+        if (viewport) {
+            updateViewportBounds(viewport, space.position.x, space.position.y, viewW, viewH);
+        }
     }
 });
 
@@ -365,6 +377,7 @@ export const Display: Plugin = {
             jumpFlashW: 0,
             jumpFlashH: 0,
         });
+        world.resources.set(ViewportBoundsResource, createViewportBounds());
         await world.addPlugin(ScreenSizePlugin);
         await world.addPlugin(starfieldPlugin);
         await world.addPlugin(ChatFeedPlugin);
@@ -458,6 +471,7 @@ export const Display: Plugin = {
             stage.destroy({ children: true });
         }
 
+        world.resources.delete(ViewportBoundsResource);
         world.resources.delete(DisplayOverlayCacheResource);
         world.resources.delete(CameraJuiceResource);
         world.resources.delete(Stage);

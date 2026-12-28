@@ -131,7 +131,13 @@ export const StarmapPlugin: Plugin = {
             throw new Error('Expected SystemIdResource to exist');
         }
 
-        const starmap = new Starmap(gameData as GameData, systemId, controls);
+        const starmap = new Starmap(
+            gameData as GameData,
+            systemId,
+            controls,
+            undefined,
+            { lazyBuild: true },
+        );
         starmap.container.zIndex = STAGE_Z.MODALS;
         starmap.onRouteSelected = route => {
             world.resources.get(JumpRoutePreviewCallbackResource)?.(route);

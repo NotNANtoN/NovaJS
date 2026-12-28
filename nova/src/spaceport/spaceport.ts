@@ -1352,6 +1352,7 @@ export class Spaceport extends Menu<Entity> {
         this.pendingContractCompletions = undefined;
         if (this.container && !this.container.destroyed) {
             this.container.visible = false;
+            this.unmountFromStage();
         }
         this.suspendControls();
         for (const dialog of [this.outfitter, this.shipyard, this.missionBbs, this.bar, this.hangar,
@@ -1375,6 +1376,7 @@ export class Spaceport extends Menu<Entity> {
             this.hangar.setPlanetData(this.data);
         }
         this.clearPendingDone();
+        this.mountToStage();
         this.container.visible = true;
 
         try {
@@ -1560,9 +1562,11 @@ export class Spaceport extends Menu<Entity> {
         } catch (error) {
             this.clearPendingDone();
             this.container.visible = false;
+            this.unmountFromStage();
             this.controls.unbind();
             throw error;
         } finally {
+            this.unmountFromStage();
             this.stopLandedRepairTicker();
             this.landedRepairOpenedAt = undefined;
             this.stopAmbientSound();

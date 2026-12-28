@@ -387,7 +387,7 @@ describe('spaceport landing recovery', () => {
         const { PlanetComponent } = await import('../nova_plugin/planet_plugin');
         const { ArmorComponent, ShieldComponent } = await import('../nova_plugin/health_plugin');
         const { Stat } = await import('../nova_plugin/stat');
-        const { SpaceportComponent, SpaceportPlugin } = await import('./spaceport_plugin');
+        const { getOrCreateSpaceport, SpaceportPlugin } = await import('./spaceport_plugin');
 
         const data = new MockGameData();
         const planet = {
@@ -422,7 +422,7 @@ describe('spaceport landing recovery', () => {
         world.entities.set('port-entity', planetEntity);
         world.step();
 
-        const spaceport = planetEntity.components.get(SpaceportComponent)!;
+        const spaceport = getOrCreateSpaceport(world, planetEntity)!;
         expect(spaceport).toBeDefined();
         await spaceport.buildPromise;
         (spaceport as any).presentServiceMissionOffers = async () => {};
@@ -457,7 +457,7 @@ describe('spaceport landing recovery', () => {
             const planetEntity2 = new Entity('port-entity-2').addComponent(PlanetComponent, planet);
             world.entities.set('port-entity-2', planetEntity2);
             world.step();
-            const spaceport2 = planetEntity2.components.get(SpaceportComponent)!;
+            const spaceport2 = getOrCreateSpaceport(world, planetEntity2)!;
             await spaceport2.buildPromise;
             (spaceport2 as any).presentServiceMissionOffers = async () => {};
             void spaceport2.show(ship, [], true);

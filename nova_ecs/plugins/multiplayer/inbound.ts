@@ -152,6 +152,9 @@ export function createInboundMultiplayerSystem(session: MultiplayerSession) {
         movementTimestamp,
     } = session;
 
+    let scratchEntityMapA = new Map<string, { entity: Entity; data: { owner: string } }>();
+    let scratchEntityMapB = new Map<string, { entity: Entity; data: { owner: string } }>();
+
     return new System({
         name: 'InboundMultiplayer',
         args: [MultiplayerQuery, Entities, Comms,
@@ -391,11 +394,24 @@ export function createInboundMultiplayerSystem(session: MultiplayerSession) {
                 );
             }
 
-            const entityMap = new Map<string, { entity: Entity; data: { owner: string } }>();
+            const entityMap = scratchEntityMapA;
+            const prevEntityMap = scratchEntityMapB;
+            entityMap.clear();
             for (let i = 0; i < query.length; i++) {
                 const row = query[i];
-                entityMap.set(row[0], { entity: row[1], data: row[2] });
+                const uuid = row[0];
+                let entry = prevEntityMap.get(uuid);
+                if (entry) {
+                    entry.entity = row[1];
+                    entry.data = row[2];
+                } else {
+                    entry = { entity: row[1], data: row[2] };
+                }
+                entityMap.set(uuid, entry);
             }
+            prevEntityMap.clear();
+            scratchEntityMapA = prevEntityMap;
+            scratchEntityMapB = entityMap;
             let cachedEntityUuids: Set<string> | undefined;
             const getEntityUuids = () => cachedEntityUuids ??= new Set(entityMap.keys());
             function interestedEntityUuids(peer: string): Set<string> {

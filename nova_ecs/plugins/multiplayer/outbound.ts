@@ -69,6 +69,12 @@ export function createOutboundMultiplayerSystem(session: MultiplayerSession) {
         markMovement,
     } = session;
 
+    let scratchEntityMapA = new Map<string, { entity: Entity; data: { owner: string } }>();
+    let scratchEntityMapB = new Map<string, { entity: Entity; data: { owner: string } }>();
+    const scratchOwnedEntities = new Set<Entity>();
+    const scratchPlayerCentresX: number[] = [];
+    const scratchPlayerCentresY: number[] = [];
+
     return new System({
         name: 'OutboundMultiplayer',
         args: [MultiplayerQuery, Entities, Comms,
@@ -85,20 +91,34 @@ export function createOutboundMultiplayerSystem(session: MultiplayerSession) {
                 ? Math.max(time.time, wallClockNow())
                 : time.time;
 
-            const encodedDeltaCache = new Map<EntityDelta, Record<string, unknown>>();
+            let encodedDeltaCache: Map<EntityDelta, Record<string, unknown>> | undefined;
             function sendMessage(message: Message,
                 destination?: string | Set<string>) {
+                encodedDeltaCache ??= new Map();
                 communicator.sendMessage(
                     encodeMessageFast(message, localTime, encodedDeltaCache),
                     destination,
                 );
             }
 
-            const entityMap = new Map<string, { entity: Entity; data: { owner: string } }>();
+            const entityMap = scratchEntityMapA;
+            const prevEntityMap = scratchEntityMapB;
+            entityMap.clear();
             for (let i = 0; i < query.length; i++) {
                 const row = query[i];
-                entityMap.set(row[0], { entity: row[1], data: row[2] });
+                const uuid = row[0];
+                let entry = prevEntityMap.get(uuid);
+                if (entry) {
+                    entry.entity = row[1];
+                    entry.data = row[2];
+                } else {
+                    entry = { entity: row[1], data: row[2] };
+                }
+                entityMap.set(uuid, entry);
             }
+            prevEntityMap.clear();
+            scratchEntityMapA = prevEntityMap;
+            scratchEntityMapB = entityMap;
 
             function encodeReplicatedEntity(
                 entity: Entity,
@@ -120,22 +140,23 @@ export function createOutboundMultiplayerSystem(session: MultiplayerSession) {
             // Entities removed by us in the current step.
             const remove: string[] = [];
             for (const [uuid, prevOwner] of prevEntities) {
-                if (!entityMap.has(uuid) && !removed.has(uuid)) {
-                    clearMovementLifecycle(uuid);
-                    if (prevOwner === comms.uuid || isAdmin) {
-                        remove.push(uuid);
+                if (!entityMap.has(uuid)) {
+                    if (!removed.has(uuid)) {
+                        clearMovementLifecycle(uuid);
+                        if (prevOwner === comms.uuid || isAdmin) {
+                            remove.push(uuid);
+                        }
                     }
+                    prevEntities.delete(uuid);
                 }
             }
             // Update the set of last seen entities in-place.
-            const nextLastEntities = new Map<string, string>();
             for (const [uuid, val] of entityMap) {
-                nextLastEntities.set(uuid, val.entity.components.get(MultiplayerData)!.owner);
+                prevEntities.set(uuid, val.entity.components.get(MultiplayerData)!.owner);
             }
             for (const [uuid, owner] of added) {
-                nextLastEntities.set(uuid, owner);
+                prevEntities.set(uuid, owner);
             }
-            comms.lastEntities = nextLastEntities;
 
             // A client can send more than one packet before this world steps.
             // Serialize relayed full states after all packets are applied so
@@ -181,10 +202,13 @@ export function createOutboundMultiplayerSystem(session: MultiplayerSession) {
             }
 
             // Get deltas and create drafts
-            const ownedEntities = new Set<Entity>();
+            scratchOwnedEntities.clear();
+            const ownedEntities = scratchOwnedEntities;
             const inputs = new Map<string, MovementCommand[]>();
-            const playerCentresX: number[] = [];
-            const playerCentresY: number[] = [];
+            scratchPlayerCentresX.length = 0;
+            scratchPlayerCentresY.length = 0;
+            const playerCentresX = scratchPlayerCentresX;
+            const playerCentresY = scratchPlayerCentresY;
             if (isAdmin) {
                 for (const { entity, data: multiplayerData } of entityMap.values()) {
                     if (multiplayerData.owner !== comms.uuid) {
@@ -398,6 +422,7 @@ export function createOutboundMultiplayerSystem(session: MultiplayerSession) {
             }
             // Also release entities removed outside the multiplayer system.
             deltaMaker.untrackExcept(ownedEntities);
+            ownedEntities.clear();
 
             const inputAcksByOwner = new DefaultMap<string, Map<string, InputAck>>(
                 () => new Map());

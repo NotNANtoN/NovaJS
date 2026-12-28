@@ -470,12 +470,12 @@ export const PilotDialogsPlugin: Plugin = {
 
         const shipInfo = new ShipInfo(gameData as GameData, controls);
         shipInfo.container.zIndex = STAGE_Z.MODALS;
-        stage.addChild(shipInfo.container);
+        shipInfo.setMountParent(stage);
         world.resources.set(ShipInfoResource, shipInfo);
 
         const missionLog = new MissionInfo(gameData as GameData, controls);
         missionLog.container.zIndex = STAGE_Z.MODALS;
-        stage.addChild(missionLog.container);
+        missionLog.setMountParent(stage);
         world.resources.set(MissionLogResource, missionLog);
 
         // Pilot status names the system the pilot is flying in, which the
@@ -489,27 +489,27 @@ export const PilotDialogsPlugin: Plugin = {
 
         const comms = new Comms(gameData as GameData, controls);
         comms.container.zIndex = STAGE_Z.MODALS;
-        stage.addChild(comms.container);
+        comms.setMountParent(stage);
         world.resources.set(CommsResource, comms);
 
         const playerChatDialog = new PlayerChatDialog(gameData as GameData, controls);
         playerChatDialog.container.zIndex = STAGE_Z.MODALS;
-        stage.addChild(playerChatDialog.container);
+        playerChatDialog.setMountParent(stage);
 
         const playerDirectoryDialog = new PlayerDirectoryDialog(gameData as GameData, controls);
         playerDirectoryDialog.container.zIndex = STAGE_Z.MODALS;
-        stage.addChild(playerDirectoryDialog.container);
+        playerDirectoryDialog.setMountParent(stage);
         world.resources.set(PlayerDirectoryDialogResource, playerDirectoryDialog);
 
         const boardingDialog = new BoardingDialog(gameData as GameData, controls);
         boardingDialog.container.zIndex = STAGE_Z.MODALS;
-        stage.addChild(boardingDialog.container);
+        boardingDialog.setMountParent(stage);
         world.resources.set(BoardingDialogResource, boardingDialog);
         world.resources.set(PlayerChatDialogResource, playerChatDialog);
 
         const missionOffer = new MissionOfferDialog(gameData as GameData, controls);
         missionOffer.container.zIndex = STAGE_Z.MODALS;
-        stage.addChild(missionOffer.container);
+        missionOffer.setMountParent(stage);
         world.resources.set(FlightMissionOfferResource, missionOffer);
 
         // Hailing needs the government cache. Plugin build order is not

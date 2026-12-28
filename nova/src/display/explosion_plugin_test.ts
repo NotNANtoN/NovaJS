@@ -132,7 +132,7 @@ describe('explosion presentation cadence', () => {
         } as unknown as AnimationGraphic;
 
         const movement = explosion.components.get(MovementStateComponent)!;
-        ObjectDrawSystem.step(movement, graphic, undefined, undefined, explosionData);
+        ObjectDrawSystem.step(movement, graphic, undefined, undefined, explosionData, undefined, explosion);
 
         expect(rotationSetCount).toBe(0);
         expect(graphic.container.position.x).toBe(50);

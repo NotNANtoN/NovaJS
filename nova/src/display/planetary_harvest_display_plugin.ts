@@ -34,6 +34,7 @@ import {
 } from './comm_status_bar_plugin';
 import { oreVisualSpec } from './ore_display_plugin';
 import { Space } from './space_resource';
+import { isSegmentInViewport, ViewportBoundsResource } from './viewport_culling';
 
 const ActiveHarvestBeamsQuery = new Query([
     HarvestBeamStateComponent,
@@ -134,8 +135,9 @@ const HarvestBeamRenderSystem = new System({
         Entities,
         TimeResource,
         HarvestDisplayResource,
+        Optional(ViewportBoundsResource),
     ] as const,
-    step(_singleton, beams, planets, entities, time, display) {
+    step(_singleton, beams, planets, entities, time, display, viewport) {
         const g = display.beamLayer;
         if (g.destroyed) {
             return;
@@ -143,12 +145,13 @@ const HarvestBeamRenderSystem = new System({
         if (beams.length === 0) {
             if (display.hadBeams) {
                 g.clear();
+                g.visible = false;
                 display.hadBeams = false;
             }
             return;
         }
 
-        g.clear();
+        let cleared = false;
         let drewAny = false;
         const tSec = time.time * 0.001;
 
@@ -176,6 +179,14 @@ const HarvestBeamRenderSystem = new System({
             const sy = shipMov.position.y;
             const px = planetPos.x;
             const py = planetPos.y;
+            if (!isSegmentInViewport(viewport, px, py, sx, sy, 100)) {
+                continue;
+            }
+            if (!cleared) {
+                g.clear();
+                g.visible = true;
+                cleared = true;
+            }
             const spec = oreVisualSpec(beam.commodity, beam.rarity);
             const pulse = 0.65 + 0.35 * Math.sin(tSec * 7.0);
 
@@ -203,6 +214,10 @@ const HarvestBeamRenderSystem = new System({
             drewAny = true;
         }
 
+        if (!drewAny && display.hadBeams) {
+            g.clear();
+            g.visible = false;
+        }
         display.hadBeams = drewAny;
     },
 });

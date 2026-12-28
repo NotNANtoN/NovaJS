@@ -328,8 +328,13 @@ export function reconcilePredictionAndStateHashes(
     // Choose, per owned ship, between input prediction and the
     // owner-authored pose path. This runs before MovementSystem.
     const peers = communicator.peers.current.value;
-    const serverPresent = [...admins].some(admin =>
-        admin !== commsUuid && peers.has(admin));
+    let serverPresent = false;
+    for (const admin of admins) {
+        if (admin !== commsUuid && peers.has(admin)) {
+            serverPresent = true;
+            break;
+        }
+    }
     for (const [uuid, { entity, data }] of entityMap) {
         const want = options.inputPrediction === true
             && serverPresent
@@ -356,7 +361,7 @@ export function reconcilePredictionAndStateHashes(
             startPrediction(uuid, entity);
         }
     }
-    for (const uuid of [...predictions.keys()]) {
+    for (const uuid of predictions.keys()) {
         if (!entityMap.has(uuid)) stopPrediction(uuid);
     }
 
