@@ -620,20 +620,34 @@ class GameDataServer {
                     : undefined;
                 const token = body?.token;
                 const decoded = decodePlayerState(body?.state);
+                const validActions = [
+                    'open', 'close', 'buy', 'sell', 'ship', 'refuel', 'recover', 'sync', 'grant', 'sell_hangar', 'hire_escort',
+                    'fleet_buy_ship', 'fleet_sell_ship', 'fleet_swap_flagship', 'fleet_buy_outfit', 'fleet_sell_outfit', 'fleet_refill_ammo',
+                ];
+                const validResolveActions = [
+                    'open', 'close', 'buy', 'sell', 'ship', 'refuel', 'grant', 'sell_hangar', 'hire_escort',
+                    'fleet_buy_ship', 'fleet_sell_ship', 'fleet_swap_flagship', 'fleet_buy_outfit', 'fleet_sell_outfit', 'fleet_refill_ammo',
+                ];
+                const itemRequiredActions = [
+                    'sell_hangar', 'hire_escort', 'fleet_buy_ship', 'fleet_sell_ship', 'fleet_swap_flagship',
+                    'fleet_buy_outfit', 'fleet_sell_outfit', 'fleet_refill_ammo',
+                ];
                 if (
                     typeof token !== 'string' || decoded._tag === 'Left'
                     || typeof body?.planet !== 'string'
                     || !Number.isSafeInteger(body?.revision)
-                    || !['open', 'close', 'buy', 'sell', 'ship', 'refuel', 'recover', 'sync', 'grant', 'sell_hangar', 'hire_escort'].includes(body?.action)
+                    || !validActions.includes(body?.action)
                     || body?.item !== undefined && typeof body.item !== 'string'
+                    || body?.escortId !== undefined && typeof body.escortId !== 'string'
                     || body?.quantity !== undefined && (!Number.isSafeInteger(body.quantity) || body.quantity <= 0)
-                    || (body?.action === 'buy' || body?.action === 'sell')
+                    || (body?.action === 'buy' || body?.action === 'sell' || body?.action === 'fleet_buy_outfit' || body?.action === 'fleet_sell_outfit')
                         && body?.quantity !== undefined
                         && body.quantity > MAX_SHOP_BATCH_QUANTITY
-                    || (body?.action === 'sell_hangar' || body?.action === 'hire_escort') && typeof body?.item !== 'string'
+                    || itemRequiredActions.includes(body?.action) && typeof body?.item !== 'string'
+                    || (body?.action === 'fleet_buy_outfit' || body?.action === 'fleet_sell_outfit') && typeof body?.escortId !== 'string'
                     || body?.action === 'grant' && (typeof body?.item !== 'string' || !isShipGrantSource(body?.source))
                     || body?.source !== undefined && !isShipGrantSource(body?.source)
-                    || body?.resolveAction !== undefined && !['open', 'close', 'buy', 'sell', 'ship', 'refuel', 'grant', 'sell_hangar', 'hire_escort'].includes(body.resolveAction)
+                    || body?.resolveAction !== undefined && !validResolveActions.includes(body.resolveAction)
                 ) {
                     return textResponse('Invalid combat transaction', 400);
                 }
@@ -643,6 +657,7 @@ class GameDataServer {
                         planet: body.planet,
                         revision: body.revision,
                         item: body.item,
+                        escortId: body.escortId,
                         quantity: body.quantity,
                         outfits: body.outfits,
                         resolveAction: body.resolveAction,

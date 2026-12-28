@@ -202,11 +202,31 @@ export function createMissionGoalProgress(
  * with EscortPlugin so that a hired wing survives a session; the plugin reads
  * the shape from here to keep the two from drifting apart.
  */
-export const EscortContractData = t.type({
-    id: t.string,
-    shipId: t.string,
-    dailyPay: t.number,
-});
+export const EscortContractData = t.intersection([
+    t.type({
+        id: t.string,
+        shipId: t.string,
+        dailyPay: t.number,
+    }),
+    t.partial({
+        /** Per-escort installed outfits & ammo counts (defaults to stock hull outfits when omitted). */
+        outfits: t.record(t.string, CombatCount),
+        /** Persisted shield/armor/ionization so escorts never get free dock-undock full heals. */
+        shield: CombatBalance,
+        armor: CombatBalance,
+        ionization: CombatBalance,
+        maxShield: CombatBalance,
+        maxArmor: CombatBalance,
+        /** Optional custom vessel name / callsign (preserved across flagship swaps). */
+        shipName: t.string,
+        /** Safe hub planet ID where this escort is docked (e.g. after surviving flagship loss). */
+        dockedAtPlanetId: t.string,
+        /** Wall-clock timestamp (ms) when this escort docked at an inhabited port for gradual repair. */
+        dockedAtMs: CombatBalance,
+        /** True for owned Fleet Hangar vessels (0 daily pay, sellable); false/omitted for bar mercenaries. */
+        owned: t.boolean,
+    }),
+]);
 export type EscortContract = t.TypeOf<typeof EscortContractData>;
 
 export const CronPhase = t.union([

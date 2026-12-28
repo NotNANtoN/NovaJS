@@ -39,6 +39,7 @@ import { DestructionStartedComponent } from '../destruction_state';
 import {
     ESCORT_DEFEND_LEASH,
     EscortOrderComponent,
+    EscortRetreatComponent,
     EscortRlControlledComponent,
     EscortRosterComponent,
     FollowEscortOwner,
@@ -168,6 +169,11 @@ export const RlEscortAiSystem = new System({
             return;
         }
         const owner = entities.get(escort.ownerUuid);
+        if (entity.components.has(EscortRetreatComponent)) {
+            entity.components.delete(EscortRlControlledComponent);
+            stateMap.delete(escortUuid);
+            return;
+        }
         const ownerContracts = owner?.components.get(EscortRosterComponent)?.contracts
             ?? owner?.components.get(PlayerStateComponent)?.escorts;
         if (!owner || !ownerContracts?.some(c => c.id === escort.contractId)) {

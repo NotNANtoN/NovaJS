@@ -1,5 +1,7 @@
 import * as t from 'io-ts';
 import { GameDataInterface } from 'novadatainterface/GameDataInterface';
+import { OutfitData } from 'novadatainterface/OutfitData';
+import { ShipData } from 'novadatainterface/ShipData';
 import { AmmoType, ammoOutfitIds } from 'novadatainterface/WeaponData';
 import { Component } from 'nova_ecs/component';
 import { BOUNDARY } from 'nova_ecs/datatypes/position';
@@ -29,7 +31,7 @@ import {
     ShieldComponent,
 } from './health_plugin';
 import { NcbOperation, parseSetExpression } from './ncb';
-import { OutfitsState, OutfitsStateComponent } from './outfit_plugin';
+import { applyOutfitPhysics, OutfitsState, OutfitsStateComponent } from './outfit_plugin';
 import { makePlayerData, StoredPlayerData } from './player_data_projection';
 import {
     type ActiveMission,
@@ -43,9 +45,11 @@ import {
     PlayerStoreResource, toPersistentPlayerState,
 } from './player_state';
 import {
+    applyEscortGradualRepair,
     barEscortHireTerms,
     type CargoBearingShip,
     type CargoModifyingOutfit,
+    cloneEscortOutfits,
     cloneEscorts,
     computeFleetCargoCapacitySync,
     escortsEqual,
@@ -53,7 +57,9 @@ import {
     loadFleetCargoCapacity,
     MAX_BAR_ESCORT_CANDIDATES,
     MAXIMUM_ESCORTS,
+    resolveEscortOutfitsRecord,
     selectBarEscortShips,
+    trimExcessNonMissionCargo,
 } from './escort_terms';
 import {
     cargoHoldsEqual,
@@ -1213,16 +1219,18 @@ export type ShipGrantSource = { kind: 'mission' | 'outfit'; id: string };
 export const MAX_SHOP_BATCH_QUANTITY = 10_000;
 
 export type CombatShopAction =
-    | 'open' | 'close' | 'refuel' | 'buy' | 'sell' | 'ship' | 'recover' | 'sync' | 'grant' | 'sell_hangar' | 'hire_escort';
+    | 'open' | 'close' | 'refuel' | 'buy' | 'sell' | 'ship' | 'recover' | 'sync' | 'grant' | 'sell_hangar' | 'hire_escort'
+    | 'fleet_buy_ship' | 'fleet_sell_ship' | 'fleet_swap_flagship' | 'fleet_buy_outfit' | 'fleet_sell_outfit' | 'fleet_refill_ammo';
 
 type CombatShopRequestBase = { planet: string; revision: number; state: PlayerState };
 type FenceShopRequest =
-    | (CombatShopRequestBase & { action: 'recover'; item?: string; quantity?: number; resolveAction?: CombatShopAction })
-    | (CombatShopRequestBase & { action: 'sync'; item?: string; quantity?: number; resolveAction?: CombatShopAction });
+    | (CombatShopRequestBase & { action: 'recover'; item?: string; escortId?: string; quantity?: number; resolveAction?: CombatShopAction })
+    | (CombatShopRequestBase & { action: 'sync'; item?: string; escortId?: string; quantity?: number; resolveAction?: CombatShopAction });
 type TransactShopRequest =
     | (CombatShopRequestBase & { action: 'open' | 'close' | 'refuel'; outfits?: Array<[string, number]> })
     | (CombatShopRequestBase & { action: 'buy' | 'sell'; item: string; quantity?: number; outfits?: Array<[string, number]> })
-    | (CombatShopRequestBase & { action: 'ship' | 'hire_escort'; item: string; outfits?: Array<[string, number]> })
+    | (CombatShopRequestBase & { action: 'ship' | 'hire_escort' | 'fleet_buy_ship' | 'fleet_sell_ship' | 'fleet_swap_flagship' | 'fleet_refill_ammo'; item: string; outfits?: Array<[string, number]> })
+    | (CombatShopRequestBase & { action: 'fleet_buy_outfit' | 'fleet_sell_outfit'; item: string; escortId: string; quantity?: number; outfits?: Array<[string, number]> })
     | (CombatShopRequestBase & { action: 'sell_hangar'; item: string; quantity?: number })
     | (CombatShopRequestBase & { action: 'grant'; item: string; source: ShipGrantSource; outfits?: Array<[string, number]> });
 
@@ -1233,7 +1241,9 @@ function normalizeReceiptQuantity(
     quantity: number | undefined,
 ): number | undefined {
     if (quantity === undefined) return undefined;
-    if ((action === 'buy' || action === 'sell') && quantity === 1) return undefined;
+    if ((action === 'buy' || action === 'sell' || action === 'fleet_buy_outfit' || action === 'fleet_sell_outfit') && quantity === 1) {
+        return undefined;
+    }
     return quantity;
 }
 
@@ -1243,8 +1253,14 @@ function makeReceiptKey(
     planet: string,
     item: string | undefined,
     quantity: number | undefined,
+    escortId?: string,
 ): string {
     const normalizedQty = normalizeReceiptQuantity(action, quantity);
+    if (escortId !== undefined) {
+        return normalizedQty === undefined
+            ? JSON.stringify([revision, action, planet, item, escortId])
+            : JSON.stringify([revision, action, planet, item, escortId, normalizedQty]);
+    }
     return normalizedQty === undefined
         ? JSON.stringify([revision, action, planet, item])
         : JSON.stringify([revision, action, planet, item, normalizedQty]);
@@ -1619,8 +1635,8 @@ export class CombatLedger {
         if (request.action === 'recover' || request.action === 'sync') {
             const fenceQty = normalizeReceiptQuantity(request.resolveAction, request.quantity);
             const fenceKey = fenceQty === undefined
-                ? JSON.stringify([request.revision, request.action, request.planet, request.item, request.resolveAction])
-                : JSON.stringify([request.revision, request.action, request.planet, request.item, request.resolveAction, fenceQty]);
+                ? JSON.stringify([request.revision, request.action, request.planet, request.item, request.escortId, request.resolveAction])
+                : JSON.stringify([request.revision, request.action, request.planet, request.item, request.escortId, request.resolveAction, fenceQty]);
             const receipt = authority.receipts.get(fenceKey);
             if (receipt) {
                 return {
@@ -1633,7 +1649,7 @@ export class CombatLedger {
             assert(!authority.landed || authority.landed === request.planet, 'Landed elsewhere');
             if (request.action === 'recover') authority.clearLandingState();
             const resolved = request.resolveAction !== undefined && authority.receipts.has(
-                makeReceiptKey(request.revision, request.resolveAction, request.planet, request.item, request.quantity));
+                makeReceiptKey(request.revision, request.resolveAction, request.planet, request.item, request.quantity, request.escortId));
             const wasRoundReset = authority.roundResetRevision !== undefined
                 && request.revision < authority.roundResetRevision;
             authority.commit();
@@ -1679,8 +1695,9 @@ export class CombatLedger {
         const sanitizedOutfits = 'outfits' in request
             ? request.outfits?.map(([id, count]): [string, number] => [id, count]) : undefined;
         const requestItem = 'item' in request ? request.item : undefined;
+        const requestEscortId = 'escortId' in request ? request.escortId : undefined;
         const requestQuantity = 'quantity' in request ? request.quantity : undefined;
-        const key = makeReceiptKey(request.revision, request.action, request.planet, requestItem, requestQuantity);
+        const key = makeReceiptKey(request.revision, request.action, request.planet, requestItem, requestQuantity, requestEscortId);
         const previous = authority.receipts.get(key);
         if (previous) {
             return {
@@ -1701,7 +1718,7 @@ export class CombatLedger {
         const rawPlanet = await this.gameData.data.Planet.get(request.planet);
         const planet = isMegaMode ? applyMegaHubPlanetOverrides(rawPlanet) : rawPlanet;
         const hull = await this.gameData.data.Ship.get(authority.balance.shipId);
-        const shipItem = (request.action === 'ship' || request.action === 'grant') && request.item
+        const shipItem = (request.action === 'ship' || request.action === 'grant' || request.action === 'fleet_buy_ship') && request.item
             ? await this.gameData.data.Ship.get(request.item) : undefined;
 
         const conquest = isArenaMode(authoritativeGameMode);
@@ -1731,7 +1748,8 @@ export class CombatLedger {
             assert(grant, 'Ship not granted by source');
         }
 
-        const outfit = (request.action === 'buy' || request.action === 'sell') && request.item
+        const outfit = (request.action === 'buy' || request.action === 'sell'
+            || request.action === 'fleet_buy_outfit' || request.action === 'fleet_sell_outfit') && request.item
             ? await this.gameData.data.Outfit.get(request.item) : undefined;
         const inventory = new Map<string, number>();
         if (sanitizedOutfits !== undefined) {
@@ -1778,7 +1796,7 @@ export class CombatLedger {
             )
             : undefined;
 
-        const preloadedOutfits = new Map<string, { physics?: { freeCargo?: number } }>();
+        const preloadedOutfits = new Map<string, OutfitData>();
         if (outfit) {
             preloadedOutfits.set(outfit.id, outfit);
         }
@@ -1786,7 +1804,7 @@ export class CombatLedger {
             preloadedOutfits.set(data.id, data);
         }
         const outfitIdsToPreload = new Set<string>();
-        if (conquest || request.action === 'hire_escort' || sanitizedOutfits === undefined) {
+        if (conquest || request.action === 'hire_escort' || request.action.startsWith('fleet_') || sanitizedOutfits === undefined) {
             for (const id of authority.installedOutfits.keys()) {
                 if (!preloadedOutfits.has(id)) outfitIdsToPreload.add(id);
             }
@@ -1801,9 +1819,46 @@ export class CombatLedger {
                 if (!preloadedOutfits.has(id)) outfitIdsToPreload.add(id);
             }
         }
+        const preloadedEscortShips = new Map<string, ShipData>();
+        if (hireEscortShip) {
+            preloadedEscortShips.set(hireEscortShip.id, hireEscortShip);
+        }
+        if (shipItem) {
+            preloadedEscortShips.set(shipItem.id, shipItem);
+        }
+        const escortShipIdsToPreload = new Set<string>();
+        for (const contract of authority.state.escorts ?? []) {
+            if (!preloadedEscortShips.has(contract.shipId)) escortShipIdsToPreload.add(contract.shipId);
+            if (contract.outfits) {
+                for (const id of Object.keys(contract.outfits)) {
+                    if (!preloadedOutfits.has(id)) outfitIdsToPreload.add(id);
+                }
+            }
+        }
+        for (const contract of sanitizedState.escorts ?? []) {
+            if (!preloadedEscortShips.has(contract.shipId)) escortShipIdsToPreload.add(contract.shipId);
+            if (contract.outfits) {
+                for (const id of Object.keys(contract.outfits)) {
+                    if (!preloadedOutfits.has(id)) outfitIdsToPreload.add(id);
+                }
+            }
+        }
+        if (escortShipIdsToPreload.size > 0) {
+            await Promise.all(
+                [...escortShipIdsToPreload].map(async id => {
+                    const data = await this.gameData.data.Ship.get(id).catch(() => undefined);
+                    if (data) {
+                        preloadedEscortShips.set(id, data);
+                        for (const oid of Object.keys(data.outfits)) {
+                            if (!preloadedOutfits.has(oid)) outfitIdsToPreload.add(oid);
+                        }
+                    }
+                }),
+            );
+        }
         if (outfitIdsToPreload.size > 0) {
             // Preload outfit definitions before the atomic transaction fence so
-            // post-action fleet cargo capacity is exact and synchronous.
+            // post-action fleet cargo capacity and escort physics are synchronous.
             await Promise.all(
                 [...outfitIdsToPreload].map(async id => {
                     const data = await this.gameData.data.Outfit.get(id).catch(() => undefined);
@@ -1811,28 +1866,56 @@ export class CombatLedger {
                 }),
             );
         }
+        // For fleet_refill_ammo, also preload mounted weapons' ammo outfits so refill is synchronous & atomic.
+        const preloadedRefillAmmoOutfits = new Map<string, OutfitData>();
+        if (request.action === 'fleet_refill_ammo') {
+            const targetContract = (authority.state.escorts ?? sanitizedState.escorts ?? [])
+                .find(c => c.id === request.item);
+            const targetShip = targetContract ? preloadedEscortShips.get(targetContract.shipId) : undefined;
+            const escortOutfitsRec = targetContract
+                ? resolveEscortOutfitsRecord(targetContract, targetShip)
+                : {};
+            const weaponIds = new Set<string>();
+            for (const [oid, count] of Object.entries(escortOutfitsRec)) {
+                if (count <= 0) continue;
+                const od = preloadedOutfits.get(oid);
+                if (!od?.weapons) continue;
+                for (const [wid, wCount] of Object.entries(od.weapons)) {
+                    if (wCount > 0) weaponIds.add(wid);
+                }
+            }
+            const weapons = await Promise.all([...weaponIds].map(wid =>
+                this.gameData.data.Weapon.get(wid).catch(() => undefined),
+            ));
+            const ammoToLoad = new Set<string>();
+            for (const w of weapons) {
+                if (!w) continue;
+                for (const aid of ammoOutfitIds(w.ammoType)) {
+                    ammoToLoad.add(aid);
+                }
+            }
+            await Promise.all([...ammoToLoad].map(async aid => {
+                const od = preloadedOutfits.get(aid)
+                    ?? await this.gameData.data.Outfit.get(aid).catch(() => undefined);
+                if (od) {
+                    preloadedOutfits.set(aid, od);
+                    preloadedRefillAmmoOutfits.set(aid, od);
+                }
+            }));
+        }
+        // Compute contribute for fleet_buy_ship / fleet_buy_outfit / fleet_refill_ammo availability checks.
+        const fleetContribute = (request.action === 'fleet_buy_ship'
+            || request.action === 'fleet_buy_outfit'
+            || request.action === 'fleet_refill_ammo') && !contribute
+            ? await loadPlayerContribute(this.gameData, {
+                shipId: authority.balance.shipId,
+                outfits: new Map(effectiveShopInventory.map(([id, count]) => [id, { count }])),
+                activeRanks: sanitizedState.activeRanks ?? [],
+                activeCrons: activeCronIds({ crons: sanitizedState.crons ?? [] }),
+            })
+            : contribute;
 
-        const preloadedEscortShips = new Map<string, CargoBearingShip>();
-        if (hireEscortShip) {
-            preloadedEscortShips.set(hireEscortShip.id, hireEscortShip);
-        }
-        const escortShipIdsToPreload = new Set<string>();
-        for (const contract of authority.state.escorts ?? []) {
-            if (!preloadedEscortShips.has(contract.shipId)) escortShipIdsToPreload.add(contract.shipId);
-        }
-        for (const contract of sanitizedState.escorts ?? []) {
-            if (!preloadedEscortShips.has(contract.shipId)) escortShipIdsToPreload.add(contract.shipId);
-        }
-        if (escortShipIdsToPreload.size > 0) {
-            await Promise.all(
-                [...escortShipIdsToPreload].map(async id => {
-                    const data = await this.gameData.data.Ship.get(id).catch(() => undefined);
-                    if (data) preloadedEscortShips.set(id, data);
-                }),
-            );
-        }
-
-        const outfitHealthCaps = (request.action === 'open' || request.action === 'close')
+        const outfitHealthCaps = (request.action === 'open' || request.action === 'close' || request.action === 'fleet_swap_flagship')
             && (conquest || sanitizedOutfits !== undefined)
             ? await this.loadHealthCaps(hull, conquest ? authority.authoritativeOutfitEntries() : inventory.entries())
             : undefined;
@@ -2040,12 +2123,44 @@ export class CombatLedger {
                 }
                 const debit = authority.acceptOwnerFuel(sanitizedState);
                 authority.balance.fuel = Math.max(0, authority.balance.fuel - debit);
+                const openWallMs = Date.now();
                 authority.landed = planet.id;
                 authority.clearPortHostilityExcept(planet.id);
-                authority.landedAt = Date.now();
+                authority.landedAt = openWallMs;
                 authority.landedCanRepair = megaResolvedRoles?.get(planet.id)?.inhabited ?? isInhabitedStellar(planet);
                 authority.landedHullReplaced = false;
                 authority.bayResetEpoch++;
+                // Anchor every accompanying escort (and refresh any escort already docked at
+                // this planet after retreating) so repairs proceed strictly gradually at 25%/s
+                // — zero free dock-undock full heals!
+                for (const escort of activeEscorts) {
+                    const esShip = preloadedEscortShips.get(escort.shipId);
+                    const esOutfitsRec = resolveEscortOutfitsRecord(escort, esShip);
+                    const esLoaded: Array<readonly [OutfitData, number]> = [];
+                    for (const [oid, count] of Object.entries(esOutfitsRec)) {
+                        const od = preloadedOutfits.get(oid);
+                        if (od && count > 0) esLoaded.push([od, count]);
+                    }
+                    const esPhys = esShip
+                        ? (esLoaded.length > 0 ? applyOutfitPhysics(esShip.physics, esLoaded) : esShip.physics)
+                        : undefined;
+                    if (!escort.dockedAtPlanetId) {
+                        escort.dockedAtPlanetId = planet.id;
+                        escort.dockedAtMs = openWallMs;
+                        if (esPhys) {
+                            escort.maxShield = Math.max(0, escort.maxShield ?? esPhys.shield);
+                            escort.maxArmor = Math.max(0, escort.maxArmor ?? esPhys.armor);
+                        }
+                        escortsChanged = true;
+                    } else if (sameResourceId(escort.dockedAtPlanetId, planet.id)) {
+                        if (authority.landedCanRepair && escort.dockedAtMs !== undefined && esPhys) {
+                            const elapsedSec = Math.max(0, (openWallMs - escort.dockedAtMs) / 1000);
+                            applyEscortGradualRepair(escort, esPhys.shield, esPhys.armor, elapsedSec);
+                        }
+                        escort.dockedAtMs = openWallMs;
+                        escortsChanged = true;
+                    }
+                }
                 authority.landedMaxShield = Math.max(
                     0,
                     authority.maxShield ?? outfitHealthCaps?.shield ?? hull.physics?.shield ?? 0,
@@ -2236,6 +2351,31 @@ export class CombatLedger {
                             ...(authority.ionization !== undefined ? { ionization: authority.ionization } : {}),
                             complete: false,
                         };
+                    }
+                }
+                const closeWallMs = Date.now();
+                for (const escort of activeEscorts) {
+                    if (escort.dockedAtPlanetId && sameResourceId(escort.dockedAtPlanetId, planet.id)) {
+                        const esShip = preloadedEscortShips.get(escort.shipId);
+                        const esOutfitsRec = resolveEscortOutfitsRecord(escort, esShip);
+                        const esLoaded: Array<readonly [OutfitData, number]> = [];
+                        for (const [oid, count] of Object.entries(esOutfitsRec)) {
+                            const od = preloadedOutfits.get(oid);
+                            if (od && count > 0) esLoaded.push([od, count]);
+                        }
+                        const esPhys = esShip
+                            ? (esLoaded.length > 0 ? applyOutfitPhysics(esShip.physics, esLoaded) : esShip.physics)
+                            : undefined;
+                        if (canRepairOnClose && esPhys) {
+                            const elapsedSec = Math.max(
+                                0,
+                                (closeWallMs - (escort.dockedAtMs ?? authority.landedAt ?? closeWallMs)) / 1000,
+                            );
+                            applyEscortGradualRepair(escort, esPhys.shield, esPhys.armor, elapsedSec);
+                        }
+                        delete escort.dockedAtPlanetId;
+                        delete escort.dockedAtMs;
+                        escortsChanged = true;
                     }
                 }
                 if (outfitHealthCaps) {
@@ -2498,11 +2638,398 @@ export class CombatLedger {
                 const terms = barEscortHireTerms(hireEscortShip);
                 assert(credits >= terms.hirePrice, 'Insufficient credits');
                 credits -= terms.hirePrice;
+                const hireShipPhys = hireEscortShip.physics;
                 activeEscorts.push({
                     id: `${hireEscortShip.id}:${Date.now()}:${authority.balance.revision}`,
                     shipId: hireEscortShip.id,
                     dailyPay: terms.dailyPay,
+                    outfits: cloneEscortOutfits(hireEscortShip.outfits),
+                    shield: Math.max(0, hireShipPhys.shield),
+                    armor: Math.max(0, hireShipPhys.armor),
+                    ionization: 0,
+                    maxShield: Math.max(0, hireShipPhys.shield),
+                    maxArmor: Math.max(0, hireShipPhys.armor),
+                    dockedAtPlanetId: planet.id,
+                    dockedAtMs: Date.now(),
+                    owned: false,
                 });
+                escortsChanged = true;
+                break;
+            }
+            case 'fleet_buy_ship': {
+                requireLanded();
+                assert(shipItem, 'Invalid fleet ship');
+                assert(!isVellosHullId(shipItem.id), 'Vell-os psychic projections cannot be purchased as fleet escorts');
+                assert(hasSpaceportService(planet, 'shipyard')
+                    && isPurchaseAvailable(
+                        shipItem,
+                        planet,
+                        sanitizedState,
+                        conquest ? authority.installedOutfits : inventory,
+                        fleetContribute,
+                    ), 'Ship unavailable at this shipyard');
+                assert(activeEscorts.length < MAXIMUM_ESCORTS, 'Escort fleet is full');
+                const shipDiscount = conquest
+                    ? computeShipHangarDiscount(shipItem, authoritativeHangar, planet.id, 0)
+                    : undefined;
+                const price = Math.max(0, shipDiscount ? shipDiscount.discountedPrice : Math.floor(shipItem.cost));
+                assert(credits >= price, 'Insufficient credits');
+                credits -= price;
+                if (shipDiscount) {
+                    const consumed = removePlanetHangarTons(
+                        authoritativeHangar,
+                        planet.id,
+                        shipDiscount.material,
+                        shipDiscount.tonsRequired,
+                    );
+                    assert(consumed === shipDiscount.tonsRequired, 'Insufficient hangar materials');
+                    appliedDiscount = shipDiscount;
+                    hangarChanged = true;
+                }
+                const esLoaded: Array<readonly [OutfitData, number]> = [];
+                for (const [oid, count] of Object.entries(shipItem.outfits)) {
+                    const od = preloadedOutfits.get(oid);
+                    if (od && count > 0) esLoaded.push([od, count]);
+                }
+                const esPhys = esLoaded.length > 0
+                    ? applyOutfitPhysics(shipItem.physics, esLoaded)
+                    : shipItem.physics;
+                const nowMs = Date.now();
+                activeEscorts.push({
+                    id: `fleet:${shipItem.id}:${nowMs}:${authority.balance.revision}`,
+                    shipId: shipItem.id,
+                    dailyPay: 0,
+                    outfits: cloneEscortOutfits(shipItem.outfits),
+                    shield: Math.max(0, esPhys.shield),
+                    armor: Math.max(0, esPhys.armor),
+                    ionization: 0,
+                    maxShield: Math.max(0, esPhys.shield),
+                    maxArmor: Math.max(0, esPhys.armor),
+                    shipName: shipItem.name,
+                    dockedAtPlanetId: planet.id,
+                    dockedAtMs: nowMs,
+                    owned: true,
+                });
+                escortsChanged = true;
+                break;
+            }
+            case 'fleet_sell_ship': {
+                requireLanded();
+                const idx = activeEscorts.findIndex(c => c.id === request.item);
+                assert(idx >= 0, 'Escort not found in fleet');
+                const target = activeEscorts[idx]!;
+                assert(
+                    !target.dockedAtPlanetId || sameResourceId(target.dockedAtPlanetId, planet.id),
+                    'Escort must be docked at this spaceport to sell or dismiss',
+                );
+                if (target.owned) {
+                    const targetShip = preloadedEscortShips.get(target.shipId);
+                    const refund = targetShip ? Math.floor(Math.max(0, targetShip.cost) * 0.8) : 0;
+                    credits += refund;
+                }
+                activeEscorts.splice(idx, 1);
+                escortsChanged = true;
+                break;
+            }
+            case 'fleet_swap_flagship': {
+                requireLanded();
+                const idx = activeEscorts.findIndex(c => c.id === request.item);
+                assert(idx >= 0, 'Escort not found in fleet');
+                const target = activeEscorts[idx]!;
+                assert(
+                    !target.dockedAtPlanetId || sameResourceId(target.dockedAtPlanetId, planet.id),
+                    'Escort must be docked at this spaceport to swap flagships',
+                );
+                const targetShip = preloadedEscortShips.get(target.shipId);
+                assert(targetShip, 'Escort ship catalog data unavailable');
+                const nowMs = Date.now();
+                const canRepairHere = authority.landedCanRepair !== false;
+
+                // 1. Settle gradual landed repair on the current flagship up to nowMs (zero free heals!)
+                const curMaxShield = Math.max(0, outfitHealthCaps?.shield ?? authority.landedMaxShield ?? hull.physics.shield);
+                const curMaxArmor = Math.max(0, outfitHealthCaps?.armor ?? authority.landedMaxArmor ?? hull.physics.armor);
+                const curMaxIon = Math.max(0, outfitHealthCaps?.ionization ?? authority.landedMaxIonization ?? hull.physics.ionization);
+                const flagElapsed = canRepairHere && !authority.landedHullReplaced && authority.landedAt !== undefined
+                    ? Math.max(0, (nowMs - authority.landedAt) / 1000)
+                    : 0;
+                const flagRepaired = computeLandedRepairedHealth({
+                    shield: authority.shield ?? curMaxShield,
+                    maxShield: curMaxShield,
+                    armor: authority.armor ?? curMaxArmor,
+                    maxArmor: curMaxArmor,
+                    ionization: authority.ionization ?? 0,
+                    maxIonization: curMaxIon,
+                    elapsedSec: flagElapsed,
+                });
+
+                // 2. Settle gradual landed repair on the target escort up to nowMs (zero free heals!)
+                const targetOutfitsRec = resolveEscortOutfitsRecord(target, targetShip);
+                const targetLoaded: Array<readonly [OutfitData, number]> = [];
+                for (const [oid, count] of Object.entries(targetOutfitsRec)) {
+                    const od = preloadedOutfits.get(oid);
+                    if (od && count > 0) targetLoaded.push([od, count]);
+                }
+                const targetPhys = targetLoaded.length > 0
+                    ? applyOutfitPhysics(targetShip.physics, targetLoaded)
+                    : targetShip.physics;
+                const esElapsed = canRepairHere
+                    ? Math.max(0, (nowMs - (target.dockedAtMs ?? authority.landedAt ?? nowMs)) / 1000)
+                    : 0;
+                applyEscortGradualRepair(target, targetPhys.shield, targetPhys.armor, esElapsed);
+
+                // 3. Preserve permanent pilot Vell-os licenses on the pilot; pack old flagship outfits into escort record.
+                const carriedVellos: Array<[string, number]> = conquest
+                    ? [...authority.installedOutfits.entries()].filter(
+                        ([id, count]) => id.startsWith('conquest:vellos_') && count > 0,
+                    )
+                    : [];
+                const oldFlagshipOutfits: Record<string, number> = {};
+                const oldSourceEntries: ReadonlyArray<readonly [string, number]> = conquest
+                    ? authority.authoritativeOutfitEntries()
+                    : [...inventory.entries()];
+                for (const [oid, count] of oldSourceEntries) {
+                    if (count > 0 && !oid.startsWith('conquest:vellos_')) {
+                        oldFlagshipOutfits[oid] = Math.floor(count);
+                    }
+                }
+
+                // 4. Move old flagship into escort slot (unless Vell-os psychic projection, which dissipates).
+                if (isVellosHullId(hull.id)) {
+                    activeEscorts.splice(idx, 1);
+                } else {
+                    activeEscorts[idx] = {
+                        id: `fleet:${hull.id}:${nowMs}:${authority.balance.revision}`,
+                        shipId: hull.id,
+                        dailyPay: 0,
+                        outfits: oldFlagshipOutfits,
+                        shield: flagRepaired.shield,
+                        armor: flagRepaired.armor,
+                        ionization: flagRepaired.ionization,
+                        maxShield: curMaxShield,
+                        maxArmor: curMaxArmor,
+                        shipName: sanitizedState.shipName || hull.name,
+                        dockedAtPlanetId: planet.id,
+                        dockedAtMs: nowMs,
+                        owned: true,
+                    };
+                }
+
+                // 5. Promote target escort to active flagship with its EXACT outfits, ammo, and health!
+                authority.balance.shipId = targetShip.id;
+                authority.resetInstalledOutfits(targetOutfitsRec);
+                for (const [id, count] of carriedVellos) {
+                    authority.installedOutfits.set(id, count);
+                }
+                for (const id of ammoIds) {
+                    authority.balance.ammo[id] = Math.max(0, Math.floor(targetOutfitsRec[id] ?? 0));
+                }
+                authority.balance.fuel = clampFuel(authority.balance.fuel, targetShip.fuelCapacity);
+                authority.bayResetEpoch++;
+                const newMaxShield = Math.max(0, targetPhys.shield);
+                const newMaxArmor = Math.max(0, targetPhys.armor);
+                const newMaxIon = Math.max(0, targetPhys.ionization);
+                const nextShield = target.shield !== undefined ? Math.min(newMaxShield, Math.max(0, target.shield)) : newMaxShield;
+                const nextArmor = target.armor !== undefined ? Math.min(newMaxArmor, Math.max(1, target.armor)) : newMaxArmor;
+                const nextIon = target.ionization !== undefined ? Math.min(newMaxIon, Math.max(0, target.ionization)) : 0;
+                const isNewFull = (newMaxShield <= 0 || nextShield >= newMaxShield - 1e-6)
+                    && (newMaxArmor <= 0 || nextArmor >= newMaxArmor - 1e-6)
+                    && nextIon <= 1e-6;
+                if (isNewFull) {
+                    delete authority.shield;
+                    delete authority.armor;
+                    delete authority.ionization;
+                    authority.clearPendingHealthProjection();
+                } else {
+                    authority.shield = nextShield;
+                    authority.armor = nextArmor;
+                    authority.ionization = nextIon;
+                    authority.armPendingHealthProjection();
+                }
+                authority.maxShield = newMaxShield;
+                authority.maxArmor = newMaxArmor;
+                authority.maxIonization = newMaxIon;
+                authority.landedAt = nowMs;
+                authority.landedMaxShield = newMaxShield;
+                authority.landedMaxArmor = newMaxArmor;
+                authority.landedMaxIonization = newMaxIon;
+                authority.landedHullReplaced = false;
+                repairedHealth = {
+                    shield: nextShield,
+                    armor: nextArmor,
+                    ionization: nextIon,
+                    complete: isNewFull,
+                };
+                if (target.shipName) {
+                    sanitizedState.shipName = target.shipName;
+                }
+                escortsChanged = true;
+                break;
+            }
+            case 'fleet_buy_outfit':
+            case 'fleet_sell_outfit': {
+                requireLanded();
+                assert(outfit, 'Invalid escort outfit');
+                assert(
+                    planet.hasOutfitter !== false
+                    && (hasSpaceportService(planet, 'outfitter')
+                        || (!isMegaMode && conquest && Boolean(planet.inhabited))),
+                    'No outfitter',
+                );
+                const qty = request.quantity ?? 1;
+                assert(
+                    Number.isSafeInteger(qty) && qty >= 1 && qty <= MAX_SHOP_BATCH_QUANTITY,
+                    'Invalid quantity',
+                );
+                const target = activeEscorts.find(c => c.id === request.escortId);
+                assert(target, 'Escort not found in fleet');
+                assert(
+                    !target.dockedAtPlanetId || sameResourceId(target.dockedAtPlanetId, planet.id),
+                    'Escort must be docked at this spaceport to modify outfits',
+                );
+                const targetShip = preloadedEscortShips.get(target.shipId);
+                assert(targetShip, 'Escort ship catalog data unavailable');
+                const esOutfits = resolveEscortOutfitsRecord(target, targetShip);
+                const esInstalled: Array<readonly [OutfitData, number]> = [];
+                for (const [oid, count] of Object.entries(esOutfits)) {
+                    const od = preloadedOutfits.get(oid);
+                    if (od && count > 0) esInstalled.push([od, count]);
+                }
+                const held = esOutfits[outfit.id] ?? 0;
+                const isAmmoOutfit = ammoIds.has(outfit.id);
+                if (request.action === 'fleet_buy_outfit') {
+                    assert(
+                        !outfit.id.startsWith('conquest:vellos_') && outfit.id !== 'nova:188',
+                        'Pilot-only licenses and escape pods cannot be installed on escorts',
+                    );
+                    assert(
+                        !isVellosHullId(targetShip.id),
+                        'Vell-os psychic projections cannot mount physical ship hardware',
+                    );
+                    const flags = outfit.flags ?? 0;
+                    assert((flags & 0x0010) === 0, 'Cannot install one-time mission outfit on escort');
+                    assert(qty === 1 || !isCloakOutfitData(outfit), 'Cannot bulk purchase cloaking device');
+                    const outfitDiscount = conquest
+                        ? computeOutfitHangarDiscount(outfit, authoritativeHangar, planet.id, { isAmmo: isAmmoOutfit })
+                        : undefined;
+                    assert(qty === 1 || !outfitDiscount, 'Cannot bulk purchase discounted outfit');
+                    const esInvMap = new Map<string, number>(Object.entries(esOutfits));
+                    assert(
+                        isPurchaseAvailable(outfit, planet, sanitizedState, esInvMap, fleetContribute)
+                        && !(outfit.max > 0 && held + qty > outfit.max),
+                        isAmmoOutfit ? 'Ammo unavailable' : 'Outfit unavailable',
+                    );
+                    assert(
+                        !(isCloakOutfitData(outfit)
+                            && esInstalled.some(([data, count]) => count > 0 && isCloakOutfitData(data))),
+                        'A cloaking device is already installed on this escort',
+                    );
+                    const usedMass = esInstalled.reduce((sum, [data, count]) => sum + (data.physics.freeMass ?? 0) * count, 0);
+                    const unitMass = outfit.physics.freeMass ?? 0;
+                    const mounts = (mask: number) => esInstalled.reduce((sum, [data, count]) => sum + (((data.flags ?? 0) & mask) !== 0 ? count : 0), 0);
+                    assert(
+                        (unitMass <= 0 || unitMass * qty <= Math.max(0, targetShip.physics.freeMass - usedMass))
+                        && !((flags & 1) !== 0 && mounts(1) + qty > targetShip.maxGuns)
+                        && !((flags & 2) !== 0 && mounts(2) + qty > targetShip.maxTurrets),
+                        'No outfit capacity on escort',
+                    );
+                    const unitPrice = outfitDiscount
+                        ? outfitDiscount.discountedPrice
+                        : effectiveArenaOutfitPrice(outfit, conquest);
+                    const totalPrice = unitPrice * qty;
+                    assert(Number.isSafeInteger(totalPrice) && credits >= totalPrice, 'Insufficient credits');
+                    credits -= totalPrice;
+                    if (outfitDiscount) {
+                        const consumed = removePlanetHangarTons(
+                            authoritativeHangar,
+                            planet.id,
+                            outfitDiscount.material,
+                            outfitDiscount.tonsRequired,
+                        );
+                        assert(consumed === outfitDiscount.tonsRequired, 'Insufficient hangar materials');
+                        appliedDiscount = outfitDiscount;
+                        hangarChanged = true;
+                    }
+                    esOutfits[outfit.id] = held + qty;
+                } else {
+                    assert(held >= qty && ((outfit.flags ?? 0) & 0x0008) === 0, 'Cannot sell outfit from escort');
+                    const totalRefund = effectiveArenaOutfitSellRefund(outfit, conquest) * qty;
+                    assert(Number.isSafeInteger(totalRefund), 'Invalid refund');
+                    if (held - qty <= 0) {
+                        delete esOutfits[outfit.id];
+                    } else {
+                        esOutfits[outfit.id] = held - qty;
+                    }
+                    credits += totalRefund;
+                }
+                target.outfits = esOutfits;
+                // Recompute escort maxShield/maxArmor without ever granting a free heal.
+                const nextLoaded: Array<readonly [OutfitData, number]> = [];
+                for (const [oid, count] of Object.entries(esOutfits)) {
+                    const od = preloadedOutfits.get(oid);
+                    if (od && count > 0) nextLoaded.push([od, count]);
+                }
+                const nextPhys = nextLoaded.length > 0
+                    ? applyOutfitPhysics(targetShip.physics, nextLoaded)
+                    : targetShip.physics;
+                target.maxShield = Math.max(0, nextPhys.shield);
+                target.maxArmor = Math.max(0, nextPhys.armor);
+                if (target.shield !== undefined) {
+                    target.shield = Math.min(target.maxShield, target.shield);
+                }
+                if (target.armor !== undefined) {
+                    target.armor = Math.min(target.maxArmor, target.armor);
+                }
+                escortsChanged = true;
+                break;
+            }
+            case 'fleet_refill_ammo': {
+                requireLanded();
+                assert(
+                    planet.hasOutfitter !== false
+                    && (hasSpaceportService(planet, 'outfitter')
+                        || (!isMegaMode && conquest && Boolean(planet.inhabited))),
+                    'No outfitter',
+                );
+                const target = activeEscorts.find(c => c.id === request.item);
+                assert(target, 'Escort not found in fleet');
+                assert(
+                    !target.dockedAtPlanetId || sameResourceId(target.dockedAtPlanetId, planet.id),
+                    'Escort must be docked at this spaceport to refill ammo',
+                );
+                const targetShip = preloadedEscortShips.get(target.shipId);
+                assert(targetShip, 'Escort ship catalog data unavailable');
+                const esOutfits = resolveEscortOutfitsRecord(target, targetShip);
+                const esInvMap = new Map<string, number>(Object.entries(esOutfits));
+                let usedMass = 0;
+                for (const [oid, count] of Object.entries(esOutfits)) {
+                    const od = preloadedOutfits.get(oid);
+                    if (od && count > 0) {
+                        usedMass += (od.physics.freeMass ?? 0) * count;
+                    }
+                }
+                let freeMass = Math.max(0, targetShip.physics.freeMass - usedMass);
+                let boughtTotal = 0;
+                for (const [ammoId, ammoOutfit] of preloadedRefillAmmoOutfits) {
+                    const max = ammoOutfit.max ?? 1;
+                    const held = Math.max(0, esOutfits[ammoId] ?? 0);
+                    if (max <= 0 || held >= max) continue;
+                    if (!isPurchaseAvailable(ammoOutfit, planet, sanitizedState, esInvMap, fleetContribute)) {
+                        continue;
+                    }
+                    const unitPrice = effectiveArenaOutfitPrice(ammoOutfit, conquest);
+                    const unitMass = ammoOutfit.physics.freeMass ?? 0;
+                    const maxByCredits = unitPrice > 0 ? Math.floor(credits / unitPrice) : max - held;
+                    const maxByMass = unitMass > 0 ? Math.floor(freeMass / unitMass) : max - held;
+                    const buyQty = Math.min(max - held, maxByCredits, maxByMass);
+                    if (buyQty <= 0) continue;
+                    credits -= unitPrice * buyQty;
+                    freeMass = Math.max(0, freeMass - unitMass * buyQty);
+                    esOutfits[ammoId] = held + buyQty;
+                    esInvMap.set(ammoId, held + buyQty);
+                    boughtTotal += buyQty;
+                }
+                assert(boughtTotal > 0, 'No refillable ammo needed, available, or affordable for this escort');
+                target.outfits = esOutfits;
                 escortsChanged = true;
                 break;
             }
@@ -2545,10 +3072,14 @@ export class CombatLedger {
         }
 
         let authCargoCapacity: number | undefined;
-        const postHull = (request.action === 'ship' || request.action === 'grant') && shipItem
-            ? shipItem
-            : hull;
-        const isHullSwapAction = request.action === 'ship' || request.action === 'grant';
+        const swappedNewHull = request.action === 'fleet_swap_flagship'
+            ? preloadedEscortShips.get(authority.balance.shipId)
+            : undefined;
+        const postHull = swappedNewHull
+            ?? ((request.action === 'ship' || request.action === 'grant') && shipItem ? shipItem : hull);
+        const isHullSwapAction = request.action === 'ship'
+            || request.action === 'grant'
+            || request.action === 'fleet_swap_flagship';
         const shouldComputeCargoCapacity = conquest
             || escortsChanged
             || serverHasNewerEscorts
@@ -2556,9 +3087,9 @@ export class CombatLedger {
             || (activeEscorts.length > 0 && sanitizedOutfits !== undefined);
         if (shouldComputeCargoCapacity) {
             let cargoOutfits: Iterable<readonly [string, number]>;
-            if (conquest) {
-                // Arena cargo capacity is strictly derived from server-authoritative
-                // installedOutfits + ammo; client-supplied outfits are never trusted.
+            if (conquest || request.action === 'fleet_swap_flagship') {
+                // Arena cargo capacity and flagship swaps are derived strictly from
+                // server-authoritative installedOutfits + ammo.
                 cargoOutfits = authority.authoritativeOutfitEntries();
             } else if (isHullSwapAction && shipItem) {
                 cargoOutfits = Object.entries(shipItem.outfits);
@@ -2574,6 +3105,14 @@ export class CombatLedger {
                 activeEscorts,
                 preloadedEscortShips,
             );
+            if (request.action === 'fleet_sell_ship' || request.action === 'fleet_swap_flagship') {
+                const baseHolds = conquest ? authority.state.holds : sanitizedState.holds;
+                const trimmed = trimExcessNonMissionCargo(baseHolds, authCargoCapacity);
+                if (trimmed.trimmedTons > 0) {
+                    sanitizedState.holds = trimmed.holds;
+                    authoritativeHoldsChanged = true;
+                }
+            }
         }
 
         if (conquest) {
@@ -2782,12 +3321,14 @@ export async function requestShipGrant(state: PlayerState, shipId: string, sourc
 export async function combatShopTransaction(state: PlayerState, planet: string,
     action: CombatShopAction, item?: string,
     outfits?: ReadonlyMap<string, number | { count: number }>,
-    quantity?: number): Promise<CombatShopResult> {
+    quantity?: number,
+    escortId?: string): Promise<CombatShopResult> {
     const normalizedOutfits: Array<[string, number]> | undefined = outfits
         ? [...outfits].map(([id, val]) => [id, typeof val === 'number' ? val : val.count]) : undefined;
     const realm = normalizePlayerIdentityRealm(state.gameMode);
     const request = {
         token: getPersistentPlayerToken(undefined, realm), action, planet, item,
+        ...(escortId !== undefined ? { escortId } : {}),
         ...(quantity !== undefined ? { quantity } : {}),
         outfits: normalizedOutfits,
         revision: state.combatResources?.revision ?? -1, state: toPersistentPlayerState(state),

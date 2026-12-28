@@ -62,21 +62,21 @@ export const SPACEPORT_SERVICES = [
  * on the existing PICT 8500 metal strips (where Trade Center is hidden).
  */
 export const SPACEPORT_ALL_SERVICES = [
-    'shipyard', 'outfitter', 'weapons', 'upgrades', 'hangar', 'tradeCenter', 'bar', 'missionBBS', 'recharge',
+    'shipyard', 'outfitter', 'weapons', 'upgrades', 'hangar', 'fleet', 'tradeCenter', 'bar', 'missionBBS', 'recharge',
 ] as const;
 
 export type SpaceportService = typeof SPACEPORT_ALL_SERVICES[number];
 
-/** Retail's fixed service-to-strip assignment (Story mode). */
+/** Retail's fixed service-to-strip assignment (Story mode + Fleet Command). */
 export const SPACEPORT_SERVICE_COLUMNS = {
     left: ['bar', 'missionBBS', 'tradeCenter'],
-    right: ['shipyard', 'outfitter', 'recharge'],
+    right: ['shipyard', 'outfitter', 'fleet', 'recharge'],
 } as const;
 
 /** Arena (FFA / Conquest) service-to-strip assignment using PICT 8500 strips. */
 export const ARENA_SPACEPORT_SERVICE_COLUMNS = {
     left: ['bar', 'missionBBS', 'hangar', 'upgrades'],
-    right: ['shipyard', 'weapons', 'recharge'],
+    right: ['shipyard', 'weapons', 'fleet', 'recharge'],
 } as const;
 
 export type SpaceportButtonColumn = keyof typeof SPACEPORT_SERVICE_COLUMNS;
@@ -89,6 +89,7 @@ export const SERVICE_COLUMN: Record<
     weapons: 'right',
     upgrades: 'left',
     hangar: 'left',
+    fleet: 'right',
     tradeCenter: 'left',
     bar: 'left',
     missionBBS: 'left',
@@ -102,6 +103,7 @@ export const SERVICE_FLAG = {
     weapons: 'outfitter',
     upgrades: 'outfitter',
     hangar: 'commodity',
+    fleet: 'commodity',
     tradeCenter: 'commodity',
     bar: 'bar',
     missionBBS: 'bar',

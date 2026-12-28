@@ -52,7 +52,7 @@ describe('spaceportButtonColumn', () => {
         expect(SPACEPORT_SERVICE_COLUMNS.left).toEqual([
             'bar', 'missionBBS', 'tradeCenter']);
         expect(SPACEPORT_SERVICE_COLUMNS.right).toEqual([
-            'shipyard', 'outfitter', 'recharge']);
+            'shipyard', 'outfitter', 'fleet', 'recharge']);
         for (const service of SPACEPORT_SERVICE_COLUMNS.left) {
             expect(SERVICE_COLUMN[service]).toBe('left');
         }
@@ -119,19 +119,24 @@ describe('spaceportButtonColumn', () => {
             .toEqual(615);
     });
 
-    it('uses three retail service slots in each column when all are present', () => {
+    it('uses retail service slots plus Fleet Command cleanly in each column when all are present', () => {
         const left = spaceportButtonColumn(SPACEPORT_SERVICE_COLUMNS.left);
         const right = spaceportButtonColumn(SPACEPORT_SERVICE_COLUMNS.right);
 
         expect(left.size).toBe(3);
-        expect(right.size).toBe(3);
+        expect(right.size).toBe(4);
         expect([...left.values()]).toEqual([
             SPACEPORT_LAYOUT.buttons.firstY,
             SPACEPORT_LAYOUT.buttons.firstY + SPACEPORT_LAYOUT.buttons.pitch,
             SPACEPORT_LAYOUT.buttons.firstY
             + 2 * SPACEPORT_LAYOUT.buttons.pitch,
         ]);
-        expect([...right.values()]).toEqual([...left.values()]);
+        expect([...right.values()]).toEqual([
+            SPACEPORT_LAYOUT.buttons.firstY,
+            SPACEPORT_LAYOUT.buttons.firstY + SPACEPORT_LAYOUT.buttons.pitch,
+            SPACEPORT_LAYOUT.buttons.firstY + 2 * SPACEPORT_LAYOUT.buttons.pitch,
+            SPACEPORT_LAYOUT.buttons.firstY + 3 * SPACEPORT_LAYOUT.buttons.pitch,
+        ]);
     });
 
     it('keeps Mission BBS available in Conquest spaceports for War Contracts', async () => {

@@ -106,6 +106,7 @@ import {
 } from '../nova_plugin/mission_plugin';
 import { NcbRuntime } from '../nova_plugin/ncb_runtime';
 import { HangarDialog } from './hangar_dialog';
+import { FleetDialog } from './fleet_dialog';
 import {
     hasSpaceportService,
     OutfitterShopSection,
@@ -196,6 +197,9 @@ export function isSpaceportServiceAvailable(
     if (service === 'hangar') {
         return isArenaMode(playerState) && Boolean(data.inhabited);
     }
+    if (service === 'fleet') {
+        return isInhabitedStellar(data);
+    }
     if (service === 'outfitter') {
         if (isArenaMode(playerState)) {
             return false;
@@ -247,6 +251,7 @@ export class Spaceport extends Menu<Entity> {
     }
     private bar: Bar;
     private hangar: HangarDialog;
+    private fleet: FleetDialog;
     private tradeCenter: TradeCenter;
     private tradeCenterAvailable = false;
     private missionInfo: MissionInfo;
@@ -342,6 +347,9 @@ export class Spaceport extends Menu<Entity> {
             hangar: new Button(
                 gameData, "Hangar", SPACEPORT_LAYOUT.buttons.left.width,
                 buttonSlot('left', 2)),
+            fleet: new Button(
+                gameData, "Fleet", SPACEPORT_LAYOUT.buttons.right.width,
+                buttonSlot('right', 2)),
             shipyard: new Button(
                 gameData, "Shipyard", SPACEPORT_LAYOUT.buttons.right.width,
                 buttonSlot('right', 0)),
@@ -371,6 +379,7 @@ export class Spaceport extends Menu<Entity> {
             weapons: buttons.weapons,
             upgrades: buttons.upgrades,
             hangar: buttons.hangar,
+            fleet: buttons.fleet,
             tradeCenter: buttons.tradeCenter,
             bar: buttons.bar,
             missionBBS: buttons.missionBBS,
@@ -554,8 +563,45 @@ export class Spaceport extends Menu<Entity> {
         this.dialogContainers.add(this.shipyard.container);
         this.dialogContainers.add(this.missionBbs.container);
         this.hangar = new HangarDialog(gameData, controlEvents);
+        this.fleet = new FleetDialog(gameData, controlEvents);
+        this.fleet.onFleetMutated = () => {
+            this.onUpdateShip?.(this.input);
+            this.updateRechargeState();
+        };
+        this.fleet.onFlagshipSwapped = async (result) => {
+            const ps = this.input.components.get(PlayerStateComponent);
+            if (!ps) return;
+            const newShipData = await gameData.data.Ship.get(ps.shipId);
+            const nextOutfits = new Map<string, { count: number }>();
+            if (result.installedOutfits) {
+                for (const [id, count] of Object.entries(result.installedOutfits)) {
+                    if (count > 0) nextOutfits.set(id, { count });
+                }
+            }
+            for (const [id, count] of Object.entries(result.balance.ammo)) {
+                if (count > 0) nextOutfits.set(id, { count });
+            }
+            if (nextOutfits.size === 0) {
+                for (const [id, count] of Object.entries(newShipData.outfits)) {
+                    if (count > 0) nextOutfits.set(id, { count });
+                }
+            }
+            applyShipHullData(this.input, newShipData);
+            this.input.components.set(OutfitsStateComponent, nextOutfits);
+            await rebuildShipOutfitComponents(this.input, nextOutfits, gameData);
+            if (result.repairedHealth) {
+                this.applyServerRepairedHealth(this.input, result.repairedHealth);
+            }
+            this.input.components.set(PlayerStateComponent, ps);
+            this.stopLandedRepairTicker();
+            if (this.data && isInhabitedStellar(this.data) && this.isShipDamaged(this.input)) {
+                this.startLandedRepairTicker(this.input, Date.now());
+            }
+            this.onUpdateShip?.(this.input);
+        };
         this.dialogContainers.add(this.bar.container);
         this.dialogContainers.add(this.hangar.container);
+        this.dialogContainers.add(this.fleet.container);
         this.dialogContainers.add(this.tradeCenter.container);
         this.dialogContainers.add(this.missionInfo.container);
         this.dialogContainers.add(this.landingNoticeDialog.container);
@@ -574,6 +620,25 @@ export class Spaceport extends Menu<Entity> {
                 await this.hangar.show(this.input);
             } catch (error) {
                 reportDialogFailure('hangar', error);
+            } finally {
+                this.setActiveDialog();
+                this.controls.bind();
+                this.onUpdateShip?.(this.input);
+            }
+        };
+
+        const showFleet = async () => {
+            if (this.combatBusy) return;
+            if (!this.data || !isInhabitedStellar(this.data)) {
+                return;
+            }
+            this.controls.unbind();
+            this.fleet.setPlanetData(this.data);
+            this.setActiveDialog(this.fleet.container);
+            try {
+                await this.fleet.show(this.input);
+            } catch (error) {
+                reportDialogFailure('fleet', error);
             } finally {
                 this.setActiveDialog();
                 this.controls.bind();
@@ -643,6 +708,7 @@ export class Spaceport extends Menu<Entity> {
         buttons.missionBBS.click.subscribe(showMissionBbs);
         buttons.bar.click.subscribe(showBar);
         buttons.hangar.click.subscribe(showHangar);
+        buttons.fleet.click.subscribe(showFleet);
         buttons.tradeCenter.click.subscribe(showTradeCenter);
         this.addButtons(buttons);
 
@@ -1031,6 +1097,7 @@ export class Spaceport extends Menu<Entity> {
         this.container.addChild(this.missionBbs.container);
         this.container.addChild(this.bar.container);
         this.container.addChild(this.hangar.container);
+        this.container.addChild(this.fleet.container);
         this.container.addChild(this.tradeCenter.container);
         this.container.addChild(this.missionInfo.container);
         this.container.addChild(this.shipInfo.container);
@@ -1270,6 +1337,7 @@ export class Spaceport extends Menu<Entity> {
             this.missionBbs,
             this.bar,
             this.hangar,
+            this.fleet,
             this.tradeCenter,
             this.missionInfo,
             this.shipInfo,

@@ -42,7 +42,7 @@ import { makeNpc } from './make_npc';
 import { PlatformResource } from './platform_plugin';
 import { TargetComponent } from './target_component';
 import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
-import { DeathEvent, DisabledComponent, LastAttackerComponent } from './death_plugin';
+import { DeathEvent, DisabledComponent, LastAttackerComponent, PlayerDeathComponent } from './damage_events';
 import {
     ARENA_PORT_DEFENSE_ORBIT_RADIUS,
     ArenaProtectionComponent,
@@ -66,23 +66,30 @@ import { ConquestBotComponent, isArenaMode, isBotRogue, isConquestMode, isFfaMod
 import { isArenaRealmMode, RealmModeResource } from './realm';
 import { ControlStateEvent } from './control_state_event';
 import { PlayerShipSelector } from './player_ship_plugin';
-import { ShipComponent, ShipDataComponent } from './ship_plugin';
+import { ShipComponent, ShipDataComponent, ShipPhysicsComponent } from './ship_plugin';
 import { fnv1aPercent } from '../common/hash';
+import { sameResourceId } from '../common/resource_id';
 import { steerTowardPoint, stopShipControls, syncOutfitsStateComponent } from './ship_actions';
 import {
     EscortContract,
     EscortContractData,
     PlayerStateComponent,
 } from './player_state';
-import { CombatAuthorityComponent } from './combat_resources';
-import { OutfitsStateComponent } from './outfit_plugin';
+import { CombatAuthority, CombatAuthorityComponent } from './combat_resources';
+import { ArmorComponent, IonizationComponent, ShieldComponent } from './health_plugin';
+import { applyOutfitPhysics, OutfitsStateComponent } from './outfit_plugin';
+import { PlanetComponent } from './planet_plugin';
+import { Stat } from './stat';
 import { ServerReconciliationResource } from './server_reconciliation';
 import {
+    applyEscortGradualRepair,
     cloneEscorts,
     computeFleetCargoCapacitySync,
+    resolveEscortOutfitsRecord,
     shipBaseCargoCapacity,
     trimExcessNonMissionCargo,
 } from './escort_terms';
+import { OutfitData } from 'novadatainterface/OutfitData';
 
 /**
  * The Bible's shïp/HireRandom definition is exact:
@@ -258,6 +265,246 @@ export const EscortSelectionComponent =
 /** Server-local marker set when the WASM RL escort policy actively drives this escort on the current tick. */
 export const EscortRlControlledComponent =
     new Component<boolean>('EscortRlControlledComponent');
+
+/**
+ * Attached to surviving escorts on flagship destruction so they break off
+ * combat and burn toward the nearest safe hub to dock. If enemies destroy
+ * them before they reach docking range, they are lost permanently.
+ */
+export const EscortRetreatData = t.intersection([
+    t.type({
+        ownerUuid: t.string,
+        contractId: t.string,
+        targetPlanetId: t.string,
+        targetPlanetName: t.string,
+        targetX: t.number,
+        targetY: t.number,
+        startedAt: t.number,
+    }),
+    t.partial({
+        ownerToken: t.string,
+    }),
+]);
+export type EscortRetreatData = t.TypeOf<typeof EscortRetreatData>;
+
+export const EscortRetreatComponent =
+    new Component<EscortRetreatData>('EscortRetreatComponent');
+
+replicationPolicies.register(EscortRetreatComponent, {
+    codec: EscortRetreatData,
+    authority: 'server',
+});
+
+/** Per-world lookup keeping a retreating escort linked to its owner's CombatAuthority even if the owner relocates or lands. */
+export const EscortRetreatAuthoritiesResource =
+    new Resource<Map<string, CombatAuthority>>('EscortRetreatAuthoritiesResource');
+
+export const ESCORT_RETREAT_DOCK_RADIUS = 150;
+export const ESCORT_RETREAT_MAX_DURATION_MS = 300_000;
+
+export interface SafeHubTarget {
+    readonly id: string;
+    readonly name: string;
+    readonly x: number;
+    readonly y: number;
+}
+
+export function findNearestSafeHubForEscort(
+    x: number,
+    y: number,
+    entities: EntityMap,
+    protectionState?: { readonly inhabitedPorts: ReadonlyArray<{ readonly id: string; readonly name?: string; readonly x: number; readonly y: number }> },
+    owner?: Entity,
+): SafeHubTarget | undefined {
+    let best: SafeHubTarget | undefined;
+    let bestDistSq = Infinity;
+    if (protectionState && protectionState.inhabitedPorts.length > 0) {
+        for (const port of protectionState.inhabitedPorts) {
+            const dx = wrappedDelta(x, port.x);
+            const dy = wrappedDelta(y, port.y);
+            const dSq = dx * dx + dy * dy;
+            if (dSq < bestDistSq) {
+                bestDistSq = dSq;
+                best = {
+                    id: port.id,
+                    name: port.name ?? port.id,
+                    x: port.x,
+                    y: port.y,
+                };
+            }
+        }
+    }
+    if (!best) {
+        for (const ent of entities.values()) {
+            const planet = ent.components.get(PlanetComponent);
+            if (!planet || planet.canLand === false || planet.inhabited === false) {
+                continue;
+            }
+            const mov = ent.components.get(MovementStateComponent);
+            if (!mov) continue;
+            const dx = wrappedDelta(x, mov.position.x);
+            const dy = wrappedDelta(y, mov.position.y);
+            const dSq = dx * dx + dy * dy;
+            if (dSq < bestDistSq) {
+                bestDistSq = dSq;
+                best = {
+                    id: planet.id,
+                    name: planet.name ?? planet.id,
+                    x: mov.position.x,
+                    y: mov.position.y,
+                };
+            }
+        }
+    }
+    if (!best && owner) {
+        const ps = owner.components.get(PlayerStateComponent);
+        if (ps?.lastLandedPlanet && ps.lastLandedPosition) {
+            best = {
+                id: ps.lastLandedPlanet,
+                name: ps.lastLandedPlanet,
+                x: ps.lastLandedPosition[0],
+                y: ps.lastLandedPosition[1],
+            };
+        }
+    }
+    return best;
+}
+
+/**
+ * Snapshot a live escort entity's exact current health and outfit/ammo counts
+ * into its persisted contract so docking/undocking or hub-retreat never grants
+ * a free full heal or free ammo refill.
+ */
+export function snapshotLiveEscortStateIntoContract(
+    escortEntity: Entity,
+    contract: EscortContract,
+): void {
+    const shield = escortEntity.components.get(ShieldComponent);
+    if (shield) {
+        contract.shield = Math.max(0, Math.min(shield.max, shield.current));
+        contract.maxShield = Math.max(0, shield.max);
+    }
+    const armor = escortEntity.components.get(ArmorComponent);
+    if (armor) {
+        contract.armor = Math.max(0, Math.min(armor.max, armor.current));
+        contract.maxArmor = Math.max(0, armor.max);
+    }
+    const ion = escortEntity.components.get(IonizationComponent);
+    if (ion) {
+        contract.ionization = Math.max(0, ion.current);
+    }
+    const outfits = escortEntity.components.get(OutfitsStateComponent);
+    if (outfits) {
+        const rec: Record<string, number> = {};
+        for (const [id, entry] of outfits) {
+            if (entry.count > 0) {
+                rec[id] = Math.floor(entry.count);
+            }
+        }
+        contract.outfits = rec;
+    }
+}
+
+function syncLiveEscortStateToOwner(
+    escortEntity: Entity,
+    escort: HiredEscortData,
+    owner: Entity | undefined,
+): void {
+    if (!owner) return;
+    const playerState = owner.components.get(PlayerStateComponent);
+    const psContract = playerState?.escorts?.find(c => c.id === escort.contractId);
+    if (psContract) {
+        snapshotLiveEscortStateIntoContract(escortEntity, psContract);
+    }
+    const authority = owner.components.get(CombatAuthorityComponent);
+    if (authority && !authority.retired) {
+        const authContract = authority.state.escorts?.find(c => c.id === escort.contractId);
+        if (authContract) {
+            snapshotLiveEscortStateIntoContract(escortEntity, authContract);
+        }
+    }
+}
+
+/**
+ * Order all surviving escorts of a destroyed flagship to immediately break off
+ * combat and burn to the nearest safe hub to dock.
+ */
+export function initiateEscortRetreatForOwner(
+    ownerUuid: string,
+    ownerEntity: Entity | undefined,
+    entities: EntityMap,
+    protectionState?: { readonly inhabitedPorts: ReadonlyArray<{ readonly id: string; readonly name?: string; readonly x: number; readonly y: number }> },
+    retreatAuthorities?: Map<string, CombatAuthority>,
+    nowMs = Date.now(),
+): number {
+    const ownerAuth = ownerEntity?.components.get(CombatAuthorityComponent);
+    const activeAuth = ownerAuth && !ownerAuth.retired ? ownerAuth : undefined;
+    let retreatingCount = 0;
+    let firstHubName: string | undefined;
+
+    for (const [escortUuid, ent] of entities) {
+        const hired = ent.components.get(HiredEscortComponent);
+        if (!hired || hired.ownerUuid !== ownerUuid) {
+            continue;
+        }
+        if (
+            ent.components.has(EscortRetreatComponent)
+            || ent.components.has(DestructionStartedComponent)
+            || ent.components.get(DisabledComponent) === true
+        ) {
+            continue;
+        }
+        const mov = ent.components.get(MovementStateComponent);
+        if (!mov) continue;
+        const hub = findNearestSafeHubForEscort(
+            mov.position.x,
+            mov.position.y,
+            entities,
+            protectionState,
+            ownerEntity,
+        );
+        if (!hub) continue;
+        const targetComp = ent.components.get(TargetComponent);
+        if (targetComp) {
+            targetComp.target = undefined;
+        }
+        const weapons = ent.components.get(WeaponsStateComponent);
+        if (weapons) {
+            for (const st of weapons.values()) {
+                st.firing = false;
+            }
+        }
+        ent.components.delete(EscortRlControlledComponent);
+        ent.components.delete(HoldPositionComponent);
+        ent.components.set(EscortRetreatComponent, {
+            ownerUuid,
+            contractId: hired.contractId,
+            targetPlanetId: hub.id,
+            targetPlanetName: hub.name,
+            targetX: hub.x,
+            targetY: hub.y,
+            startedAt: nowMs,
+            ...(activeAuth ? { ownerToken: activeAuth.token } : {}),
+        });
+        if (activeAuth && retreatAuthorities) {
+            retreatAuthorities.set(escortUuid, activeAuth);
+        }
+        if (!firstHubName) firstHubName = hub.name;
+        retreatingCount++;
+    }
+
+    if (retreatingCount > 0 && ownerEntity) {
+        const prevSeq = ownerEntity.components.get(EscortOrderNoticeComponent)?.sequence ?? 0;
+        const hubLabel = firstHubName ?? 'nearest safe hub';
+        ownerEntity.components.set(EscortOrderNoticeComponent, {
+            text: retreatingCount === 1
+                ? `Flagship lost — 1 surviving escort retreating to ${hubLabel}!`
+                : `Flagship lost — ${retreatingCount} surviving escorts retreating to safe hubs!`,
+            sequence: prevSeq + 1,
+        });
+    }
+    return retreatingCount;
+}
 
 export interface EffectiveEscortOrder {
     readonly mode: EscortMode;
@@ -439,10 +686,48 @@ export function makeHiredEscort(
     slot: number,
     ownerMovement: MovementState,
     shape: FormationShape = 'wedge',
+    contract?: EscortContract,
+    loadedOutfits?: ReadonlyArray<readonly [OutfitData, number]>,
 ) {
     const escort = makeNpc(shipData);
     escort.components.set(ShipDataComponent, shipData);
-    syncOutfitsStateComponent(escort, shipData.outfits);
+    const outfitsRecord = contract
+        ? resolveEscortOutfitsRecord(contract, shipData)
+        : shipData.outfits;
+    syncOutfitsStateComponent(escort, outfitsRecord);
+    const effectivePhysics = loadedOutfits && loadedOutfits.length > 0
+        ? applyOutfitPhysics(shipData.physics, loadedOutfits as Array<readonly [OutfitData, number]>)
+        : shipData.physics;
+    escort.components.set(ShipPhysicsComponent, effectivePhysics);
+    const maxShield = Math.max(0, effectivePhysics.shield);
+    const maxArmor = Math.max(0, effectivePhysics.armor);
+    const startShield = contract?.shield !== undefined && Number.isFinite(contract.shield)
+        ? Math.max(0, Math.min(maxShield, contract.shield))
+        : maxShield;
+    const startArmor = contract?.armor !== undefined && Number.isFinite(contract.armor)
+        ? Math.max(1, Math.min(maxArmor, contract.armor))
+        : maxArmor;
+    const startIon = contract?.ionization !== undefined && Number.isFinite(contract.ionization)
+        ? Math.max(0, Math.min(effectivePhysics.ionization, contract.ionization))
+        : 0;
+    escort.components.set(ShieldComponent, new Stat({
+        current: startShield,
+        max: maxShield,
+        min: 0,
+        recharge: effectivePhysics.shieldRecharge,
+    }));
+    escort.components.set(ArmorComponent, new Stat({
+        current: startArmor,
+        max: maxArmor,
+        min: 0,
+        recharge: effectivePhysics.armorRecharge,
+    }));
+    escort.components.set(IonizationComponent, new Stat({
+        current: startIon,
+        max: effectivePhysics.ionization,
+        min: 0,
+        recharge: -effectivePhysics.deionize,
+    }));
     escort.components.set(HiredEscortComponent, {
         ownerUuid,
         contractId,
@@ -482,10 +767,12 @@ const SpawnHiredEscorts = new AsyncSystem({
         PlatformResource,
     ] as const,
     exclusive: true,
-    canSkipStep(roster, _movement, multiplayer, _gameData, _world, _owner, platform) {
+    canSkipStep(roster, _movement, multiplayer, _gameData, _world, owner, platform) {
         return platform !== 'node'
             || multiplayer.owner === 'server'
-            || roster.contracts.length === 0;
+            || roster.contracts.length === 0
+            || owner.components.has(PlayerDeathComponent)
+            || owner.components.has(DestructionStartedComponent);
     },
     async step(
         roster,
@@ -496,7 +783,12 @@ const SpawnHiredEscorts = new AsyncSystem({
         owner,
         platform,
     ) {
-        if (platform !== 'node' || multiplayer.owner === 'server') {
+        if (
+            platform !== 'node'
+            || multiplayer.owner === 'server'
+            || owner.components.has(PlayerDeathComponent)
+            || owner.components.has(DestructionStartedComponent)
+        ) {
             return;
         }
         for (const entity of world.entities.values()) {
@@ -509,12 +801,86 @@ const SpawnHiredEscorts = new AsyncSystem({
             .map(entity => entity.components.get(HiredEscortComponent))
             .filter((entry): entry is HiredEscortData => entry !== undefined)
             .map(entry => entry.contractId));
+        const playerState = owner.components.get(PlayerStateComponent);
+        const authority = owner.components.get(CombatAuthorityComponent);
+        const ownerPlanetId = playerState?.lastLandedPlanet;
+
         for (let slot = 0; slot < roster.contracts.length; slot++) {
-            const contract = roster.contracts[slot]!;
-            if (existing.has(contract.id)) {
+            const rosterContract = roster.contracts[slot]!;
+            if (existing.has(rosterContract.id)) {
                 continue;
             }
+            const authContract = authority && !authority.retired
+                ? authority.state.escorts?.find(c => c.id === rosterContract.id)
+                : undefined;
+            const psContract = playerState?.escorts?.find(c => c.id === rosterContract.id);
+            const contract = authContract ?? psContract ?? rosterContract;
+
+            // If this escort safely retreated to a DIFFERENT safe hub, it stays docked
+            // there instead of teleporting across the system.
+            if (
+                contract.dockedAtPlanetId
+                && ownerPlanetId
+                && !sameResourceId(contract.dockedAtPlanetId, ownerPlanetId)
+            ) {
+                continue;
+            }
+
             const ship = await gameData.data.Ship.get(contract.shipId);
+            const outfitsRec = resolveEscortOutfitsRecord(contract, ship);
+            const loadedOutfits: Array<readonly [OutfitData, number]> = [];
+            for (const [outfitId, count] of Object.entries(outfitsRec)) {
+                if (count <= 0) continue;
+                try {
+                    const outfitData = await gameData.data.Outfit.get(outfitId);
+                    loadedOutfits.push([outfitData, count]);
+                } catch {
+                    // Ignore unknown/legacy outfit IDs gracefully
+                }
+            }
+            if (
+                !world.entities.has(owner.uuid)
+                || owner.components.has(PlayerDeathComponent)
+                || owner.components.has(DestructionStartedComponent)
+            ) {
+                return;
+            }
+            let alreadyInWorld = false;
+            for (const ent of world.entities.values()) {
+                if (ent.components.get(HiredEscortComponent)?.contractId === contract.id) {
+                    alreadyInWorld = true;
+                    break;
+                }
+            }
+            if (alreadyInWorld) {
+                continue;
+            }
+
+            // If launching from a safe hub where this escort was docked, credit only
+            // the gradual repair earned while docked (never a free instant full heal).
+            if (contract.dockedAtPlanetId) {
+                const effPhys = loadedOutfits.length > 0
+                    ? applyOutfitPhysics(ship.physics, loadedOutfits)
+                    : ship.physics;
+                const elapsedSec = contract.dockedAtMs !== undefined
+                    ? Math.max(0, (Date.now() - contract.dockedAtMs) / 1000)
+                    : 0;
+                applyEscortGradualRepair(contract, effPhys.shield, effPhys.armor, elapsedSec);
+                delete contract.dockedAtPlanetId;
+                delete contract.dockedAtMs;
+                if (psContract && psContract !== contract) {
+                    psContract.shield = contract.shield;
+                    psContract.armor = contract.armor;
+                    psContract.ionization = contract.ionization;
+                    psContract.maxShield = contract.maxShield;
+                    psContract.maxArmor = contract.maxArmor;
+                    delete psContract.dockedAtPlanetId;
+                    delete psContract.dockedAtMs;
+                }
+                delete rosterContract.dockedAtPlanetId;
+                delete rosterContract.dockedAtMs;
+            }
+
             const ownerOrder = owner.components.get(EscortOrderComponent);
             world.entities.set(uuid(), makeHiredEscort(
                 ship,
@@ -523,6 +889,8 @@ const SpawnHiredEscorts = new AsyncSystem({
                 slot,
                 movement,
                 ownerOrder?.formationShape ?? 'wedge',
+                contract,
+                loadedOutfits,
             ));
         }
     },
@@ -629,18 +997,120 @@ export const FollowEscortOwner = new System({
         MovementPhysicsComponent,
         Entities,
         GetEntity,
+        UUID,
         Optional(TargetComponent),
         Optional(JumpStateComponent),
         Optional(HoldPositionComponent),
+        Optional(EscortRetreatComponent),
+        Optional(ArenaProtectionStateResource),
+        Optional(EscortRetreatAuthoritiesResource),
+        Optional(TimeResource),
+        Optional(ServerReconciliationResource),
         MultiplayerData,
         PlatformResource,
     ] as const,
-    step(escort, movement, physics, entities, entity, combatTarget, jumpState,
-        hold, multiplayer, platform) {
+    step(escort, movement, physics, entities, entity, escortUuid, combatTarget, jumpState,
+        hold, retreat, protectionState, retreatAuthorities, time, reconciliation, multiplayer, platform) {
         if (platform !== 'node' || multiplayer.owner !== 'server' || jumpState) {
             return;
         }
         const owner = escortOwner(escort, entities);
+        // If flagship just entered destruction/death, trigger realistic retreat to nearest safe hub!
+        if (
+            !retreat
+            && owner
+            && (owner.components.has(PlayerDeathComponent) || owner.components.has(DestructionStartedComponent))
+        ) {
+            initiateEscortRetreatForOwner(
+                escort.ownerUuid,
+                owner,
+                entities,
+                protectionState,
+                retreatAuthorities,
+                time?.time ?? Date.now(),
+            );
+            retreat = entity.components.get(EscortRetreatComponent);
+        }
+        if (retreat) {
+            // Break off combat completely and burn straight for the nearest safe hub!
+            if (combatTarget) {
+                combatTarget.target = undefined;
+            }
+            const weapons = entity.components.get(WeaponsStateComponent);
+            if (weapons) {
+                for (const st of weapons.values()) {
+                    st.firing = false;
+                }
+            }
+            entity.components.delete(EscortRlControlledComponent);
+            if (hold) {
+                entity.components.delete(HoldPositionComponent);
+            }
+            const distToHub = Math.hypot(
+                wrappedDelta(movement.position.x, retreat.targetX),
+                wrappedDelta(movement.position.y, retreat.targetY),
+            );
+            const nowSim = time?.time ?? Date.now();
+            const timedOut = nowSim - retreat.startedAt >= ESCORT_RETREAT_MAX_DURATION_MS;
+            if (distToHub <= ESCORT_RETREAT_DOCK_RADIUS || timedOut) {
+                // Surviving escort reached the safe hub! Persist its exact surviving HP & outfits
+                // and mark it docked at that hub's Fleet Hangar.
+                const dockWallMs = Date.now();
+                const storedAuth = retreatAuthorities?.get(escortUuid);
+                const liveOwner = owner ?? entities.get(retreat.ownerUuid);
+                const liveAuth = liveOwner?.components.get(CombatAuthorityComponent);
+                const authority = (liveAuth && !liveAuth.retired ? liveAuth : undefined)
+                    ?? (storedAuth && !storedAuth.retired ? storedAuth : undefined);
+                const shipLabel = entity.components.get(ShipDataComponent)?.name ?? 'Escort';
+
+                if (liveOwner) {
+                    const ps = liveOwner.components.get(PlayerStateComponent);
+                    const psContract = ps?.escorts?.find(c => c.id === escort.contractId);
+                    if (psContract) {
+                        snapshotLiveEscortStateIntoContract(entity, psContract);
+                        psContract.dockedAtPlanetId = retreat.targetPlanetId;
+                        psContract.dockedAtMs = dockWallMs;
+                        liveOwner.components.set(PlayerStateComponent, ps!);
+                    }
+                    const prevSeq = liveOwner.components.get(EscortOrderNoticeComponent)?.sequence ?? 0;
+                    liveOwner.components.set(EscortOrderNoticeComponent, {
+                        text: `${shipLabel} survived retreat and docked at ${retreat.targetPlanetName}.`,
+                        sequence: prevSeq + 1,
+                    });
+                }
+                if (authority) {
+                    const authContract = authority.state.escorts?.find(c => c.id === escort.contractId);
+                    if (authContract) {
+                        snapshotLiveEscortStateIntoContract(entity, authContract);
+                        authContract.dockedAtPlanetId = retreat.targetPlanetId;
+                        authContract.dockedAtMs = dockWallMs;
+                        authority.escortsRevision = authority.balance.revision + 1;
+                        authority.commit();
+                        const ownerPeer = liveOwner?.components.get(MultiplayerData)?.owner;
+                        if (ownerPeer && ownerPeer !== 'server') {
+                            reconciliation?.requestPlayerStateEcho(ownerPeer);
+                        }
+                        if (liveOwner) {
+                            authority.project(liveOwner);
+                        }
+                    }
+                }
+                retreatAuthorities?.delete(escortUuid);
+                entities.delete(escortUuid);
+                return;
+            }
+            steerTowardPoint(
+                movement,
+                new Position(retreat.targetX, retreat.targetY),
+                physics,
+                { tolerance: 25, stopTurnWhenIdle: false },
+            );
+            return;
+        }
+        // Keep live escort shield/armor/outfits mirrored onto owner authority in memory
+        // so landing never grants a free dock-undock full heal or free ammo refill.
+        syncLiveEscortStateToOwner(entity, escort, owner);
+
         const ownerOrder = owner?.components.get(EscortOrderComponent);
         const effOrder = resolveEffectiveEscortOrder(ownerOrder, escort.contractId);
         if (effOrder.mode !== 'hold' && hold) {
@@ -816,6 +1286,10 @@ export const EscortDefenseSystem = new System({
 
         const now = time?.time ?? 0;
         const escortEntity = entities.get(escortUuid);
+        if (escortEntity?.components.has(EscortRetreatComponent)) {
+            target.target = undefined;
+            return;
+        }
         const ownerPlayer = owner.components.get(PlayerStateComponent);
         const ownerConquestFaction = ownerPlayer && isConquestMode(ownerPlayer)
             ? playerConquestFaction(ownerPlayer, owner.components.get(ShipComponent)?.id)
@@ -1101,9 +1575,10 @@ export const EscortDefenseSystem = new System({
 const EscortDefenseCleanupSystem = new System({
     name: 'EscortDefenseCleanup',
     events: [DeleteEvent],
-    args: [HiredEscortComponent, UUID, EscortDefenseScanResource] as const,
-    step(_escort, escortUuid, lastScanByEscort) {
+    args: [HiredEscortComponent, UUID, EscortDefenseScanResource, Optional(EscortRetreatAuthoritiesResource)] as const,
+    step(_escort, escortUuid, lastScanByEscort, retreatAuthorities) {
         lastScanByEscort.delete(escortUuid);
+        retreatAuthorities?.delete(escortUuid);
     },
 });
 
@@ -1114,20 +1589,31 @@ export const HandleEscortDestruction = new System({
         HiredEscortComponent,
         DeathEvent,
         Entities,
+        UUID,
         PlatformResource,
         Optional(ShipDataComponent),
         Optional(GameDataResource),
         Optional(ServerReconciliationResource),
+        Optional(EscortRetreatComponent),
+        Optional(EscortRetreatAuthoritiesResource),
     ] as const,
-    step(escort, _death, entities, platform, escortShipData, gameData, reconciliation) {
+    step(escort, _death, entities, escortUuid, platform, escortShipData, gameData, reconciliation, retreat, retreatAuthorities) {
         if (platform !== 'node') {
             return;
         }
         const owner = entities.get(escort.ownerUuid);
-        if (!owner) {
+        const storedAuth = retreatAuthorities?.get(escortUuid);
+        retreatAuthorities?.delete(escortUuid);
+        const liveAuth = owner?.components.get(CombatAuthorityComponent);
+        const authority = (liveAuth && !liveAuth.retired ? liveAuth : undefined)
+            ?? (storedAuth && !storedAuth.retired ? storedAuth : undefined);
+        const shipLabel = escortShipData?.name ?? 'Escort';
+
+        if (!owner && !authority) {
             return;
         }
-        const playerState = owner.components.get(PlayerStateComponent);
+
+        const playerState = owner?.components.get(PlayerStateComponent);
         let removedFromState = false;
         if (playerState && playerState.escorts) {
             const beforeLen = playerState.escorts.length;
@@ -1135,86 +1621,107 @@ export const HandleEscortDestruction = new System({
                 contract => contract.id !== escort.contractId,
             );
             removedFromState = playerState.escorts.length !== beforeLen;
-            if (removedFromState) {
-                const authority = owner.components.get(CombatAuthorityComponent);
-                const ownerShipData = owner.components.get(ShipDataComponent)
-                    ?? gameData?.data.Ship.getCached?.(playerState.shipId);
-                const ownerOutfits = owner.components.get(OutfitsStateComponent);
-                let nextCap: number;
-                if (ownerShipData) {
-                    const outfitEntries = (authority && !authority.retired && isArenaMode(authority.state))
-                        ? authority.authoritativeOutfitEntries()
-                        : (ownerOutfits
-                            ? [...ownerOutfits.entries()].map(([id, v]) => [id, v.count] as const)
-                            : Object.entries(ownerShipData.outfits));
-                    const computed = computeFleetCargoCapacitySync(
-                        ownerShipData,
-                        outfitEntries,
-                        playerState.escorts,
-                        id => {
-                            const cached = gameData?.data.Outfit.getCached?.(id);
-                            if (!cached && gameData) {
-                                void gameData.data.Outfit.get(id).catch(() => {});
-                            }
-                            return cached;
-                        },
-                        id => {
-                            const cached = gameData?.data.Ship.getCached?.(id);
-                            if (!cached && gameData) {
-                                void gameData.data.Ship.get(id).catch(() => {});
-                            }
-                            return cached;
-                        },
-                    );
-                    if (computed.complete) {
-                        nextCap = computed.total;
-                    } else {
-                        nextCap = Math.max(
-                            0,
-                            Math.floor(playerState.cargoCapacity) - shipBaseCargoCapacity(escortShipData),
-                        );
-                    }
+        }
+
+        const authBeforeLen = authority?.state.escorts?.length ?? 0;
+        const authNextEscorts = authority?.state.escorts
+            ? authority.state.escorts.filter(contract => contract.id !== escort.contractId)
+            : undefined;
+        const removedFromAuthority = Boolean(authNextEscorts && authNextEscorts.length !== authBeforeLen);
+
+        if (removedFromState || removedFromAuthority) {
+            const targetState = playerState ?? authority?.state;
+            const remainingEscorts = playerState?.escorts ?? authNextEscorts ?? [];
+            const ownerShipData = owner?.components.get(ShipDataComponent)
+                ?? (targetState ? gameData?.data.Ship.getCached?.(targetState.shipId) : undefined);
+            const ownerOutfits = owner?.components.get(OutfitsStateComponent);
+            let nextCap: number;
+            if (ownerShipData) {
+                const outfitEntries = (authority && !authority.retired && isArenaMode(authority.state))
+                    ? authority.authoritativeOutfitEntries()
+                    : (ownerOutfits
+                        ? [...ownerOutfits.entries()].map(([id, v]) => [id, v.count] as const)
+                        : Object.entries(ownerShipData.outfits));
+                const computed = computeFleetCargoCapacitySync(
+                    ownerShipData,
+                    outfitEntries,
+                    remainingEscorts,
+                    id => {
+                        const cached = gameData?.data.Outfit.getCached?.(id);
+                        if (!cached && gameData) {
+                            void gameData.data.Outfit.get(id).catch(() => {});
+                        }
+                        return cached;
+                    },
+                    id => {
+                        const cached = gameData?.data.Ship.getCached?.(id);
+                        if (!cached && gameData) {
+                            void gameData.data.Ship.get(id).catch(() => {});
+                        }
+                        return cached;
+                    },
+                );
+                if (computed.complete) {
+                    nextCap = computed.total;
                 } else {
                     nextCap = Math.max(
                         0,
-                        Math.floor(playerState.cargoCapacity) - shipBaseCargoCapacity(escortShipData),
+                        Math.floor(targetState?.cargoCapacity ?? 0) - shipBaseCargoCapacity(escortShipData),
                     );
                 }
+            } else {
+                nextCap = Math.max(
+                    0,
+                    Math.floor(targetState?.cargoCapacity ?? 0) - shipBaseCargoCapacity(escortShipData),
+                );
+            }
+            const trimmed = trimExcessNonMissionCargo(targetState?.holds ?? [], nextCap);
+            if (playerState) {
                 playerState.cargoCapacity = nextCap;
-                const trimmed = trimExcessNonMissionCargo(playerState.holds, nextCap);
                 if (trimmed.trimmedTons > 0) {
                     playerState.holds = trimmed.holds;
                 }
-                const ownerPeer = owner.components.get(MultiplayerData)?.owner;
-                if (authority && !authority.retired) {
-                    authority.state.escorts = cloneEscorts(playerState.escorts);
-                    authority.state.cargoCapacity = nextCap;
+                owner!.components.set(PlayerStateComponent, playerState);
+            }
+            const ownerPeer = owner?.components.get(MultiplayerData)?.owner;
+            if (authority && !authority.retired) {
+                authority.state.escorts = cloneEscorts(remainingEscorts);
+                authority.state.cargoCapacity = nextCap;
+                if (trimmed.trimmedTons > 0) {
+                    authority.state.holds = trimmed.holds;
+                    authority.holdsRevision = authority.balance.revision + 1;
+                }
+                authority.escortsRevision = authority.balance.revision + 1;
+                authority.commit();
+                if (ownerPeer && ownerPeer !== 'server') {
                     if (trimmed.trimmedTons > 0) {
-                        authority.state.holds = trimmed.holds;
-                        authority.holdsRevision = authority.balance.revision + 1;
+                        reconciliation?.recordServerHolds(
+                            ownerPeer,
+                            authority,
+                            trimmed.holds,
+                            authority.balance.revision,
+                        );
                     }
-                    authority.escortsRevision = authority.balance.revision + 1;
-                    authority.commit();
-                    if (ownerPeer && ownerPeer !== 'server') {
-                        if (trimmed.trimmedTons > 0) {
-                            reconciliation?.recordServerHolds(
-                                ownerPeer,
-                                authority,
-                                trimmed.holds,
-                                authority.balance.revision,
-                            );
-                        }
-                        reconciliation?.requestPlayerStateEcho(ownerPeer);
-                    }
-                    authority.project(owner);
-                } else if (ownerPeer && ownerPeer !== 'server') {
                     reconciliation?.requestPlayerStateEcho(ownerPeer);
                 }
+                if (owner) {
+                    authority.project(owner);
+                }
+            } else if (ownerPeer && ownerPeer !== 'server') {
+                reconciliation?.requestPlayerStateEcho(ownerPeer);
             }
-            owner.components.set(PlayerStateComponent, playerState);
+            if (owner) {
+                const prevSeq = owner.components.get(EscortOrderNoticeComponent)?.sequence ?? 0;
+                owner.components.set(EscortOrderNoticeComponent, {
+                    text: retreat
+                        ? `${shipLabel} was destroyed while retreating to ${retreat.targetPlanetName}!`
+                        : `${shipLabel} was destroyed in combat!`,
+                    sequence: prevSeq + 1,
+                });
+            }
         }
-        const roster = owner.components.get(EscortRosterComponent);
-        if (roster) {
+        const roster = owner?.components.get(EscortRosterComponent);
+        if (roster && owner) {
             owner.components.set(EscortRosterComponent, {
                 contracts: roster.contracts.filter(
                     contract => contract.id !== escort.contractId,
@@ -1230,10 +1737,16 @@ export const RemoveDismissedEscorts = new System({
         HiredEscortComponent,
         Entities,
         UUID,
+        Optional(EscortRetreatComponent),
         PlatformResource,
     ] as const,
-    step(escort, entities, escortUuid, platform) {
+    step(escort, entities, escortUuid, retreat, platform) {
         if (platform !== 'node') {
+            return;
+        }
+        // Retreating escorts must stay alive in space until they reach their
+        // safe hub or get destroyed by enemies — even if the flagship relocated or landed!
+        if (retreat) {
             return;
         }
         const roster = entities.get(escort.ownerUuid)
@@ -1296,7 +1809,7 @@ export const SyncEscortRoster = new System({
             return;
         }
         entity.components.set(EscortRosterComponent, {
-            contracts: saved.map(contract => ({ ...contract })),
+            contracts: cloneEscorts(saved),
         });
     },
 });
@@ -1308,7 +1821,10 @@ function sameContracts(
     return a.length === b.length && a.every((contract, index) =>
         contract.id === b[index].id
         && contract.shipId === b[index].shipId
-        && contract.dailyPay === b[index].dailyPay);
+        && contract.dailyPay === b[index].dailyPay
+        && contract.owned === b[index].owned
+        && contract.shipName === b[index].shipName
+        && contract.dockedAtPlanetId === b[index].dockedAtPlanetId);
 }
 
 export const EscortPlugin: Plugin = {
@@ -1320,6 +1836,7 @@ export const EscortPlugin: Plugin = {
         world.addComponent(EscortOrderComponent);
         world.addComponent(EscortOrderNoticeComponent);
         world.addComponent(HoldPositionComponent);
+        world.addComponent(EscortRetreatComponent);
         const deltaMaker = world.resources.get(DeltaResource);
         if (!deltaMaker) {
             throw new Error('Expected delta maker resource to exist');
@@ -1333,7 +1850,11 @@ export const EscortPlugin: Plugin = {
         deltaMaker.addComponent(EscortOrderComponent, {
             componentType: EscortOrderData,
         });
+        deltaMaker.addComponent(EscortRetreatComponent, {
+            componentType: EscortRetreatData,
+        });
         world.resources.set(EscortDefenseScanResource, new Map());
+        world.resources.set(EscortRetreatAuthoritiesResource, new Map());
         world.addSystem(SyncEscortRoster);
         world.addSystem(PlayerEscortCommandInputSystem);
         world.addSystem(SpawnHiredEscorts);
@@ -1355,5 +1876,6 @@ export const EscortPlugin: Plugin = {
         world.removeSystem(HandleEscortDestruction);
         world.removeSystem(RemoveDismissedEscorts);
         world.resources.delete(EscortDefenseScanResource);
+        world.resources.delete(EscortRetreatAuthoritiesResource);
     },
 };

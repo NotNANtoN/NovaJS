@@ -7,6 +7,7 @@ import type { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
 import { isArenaMode, isFfaMegaMode } from './conquest_config';
 import type { EscortHireTerms } from './escort_plugin';
 import { applyMegaHubPlanetOverrides } from './mega_system_hubs';
+import { computeLandedRepairedHealth } from './health_plugin';
 import type { CargoHold, EscortContract, PlayerState } from './player_state';
 
 /**
@@ -64,6 +65,46 @@ export function barEscortHireTerms(
     return escortTerms(ship.id, { cost });
 }
 
+export function cloneEscortOutfits(
+    outfits: Readonly<Record<string, number>> | undefined,
+): Record<string, number> | undefined {
+    if (!outfits) {
+        return undefined;
+    }
+    const clean: Record<string, number> = {};
+    for (const [id, raw] of Object.entries(outfits)) {
+        if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+            clean[id] = Math.floor(raw);
+        }
+    }
+    return clean;
+}
+
+export function resolveEscortOutfitsRecord(
+    contract: Pick<EscortContract, 'outfits'>,
+    shipData: Pick<ShipData, 'outfits'> | undefined,
+): Record<string, number> {
+    if (contract.outfits !== undefined) {
+        return cloneEscortOutfits(contract.outfits) ?? {};
+    }
+    return cloneEscortOutfits(shipData?.outfits) ?? {};
+}
+
+function outfitsRecordsEqual(
+    a: Readonly<Record<string, number>> | undefined,
+    b: Readonly<Record<string, number>> | undefined,
+): boolean {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) return false;
+    for (const k of keysA) {
+        if (a[k] !== b[k]) return false;
+    }
+    return true;
+}
+
 export function cloneEscorts(
     escorts: readonly EscortContract[] | undefined,
 ): EscortContract[] {
@@ -74,6 +115,16 @@ export function cloneEscorts(
         id: contract.id,
         shipId: contract.shipId,
         dailyPay: Math.max(0, Math.floor(contract.dailyPay)),
+        ...(contract.outfits !== undefined ? { outfits: cloneEscortOutfits(contract.outfits) } : {}),
+        ...(contract.shield !== undefined && Number.isFinite(contract.shield) ? { shield: Math.max(0, contract.shield) } : {}),
+        ...(contract.armor !== undefined && Number.isFinite(contract.armor) ? { armor: Math.max(0, contract.armor) } : {}),
+        ...(contract.ionization !== undefined && Number.isFinite(contract.ionization) ? { ionization: Math.max(0, contract.ionization) } : {}),
+        ...(contract.maxShield !== undefined && Number.isFinite(contract.maxShield) ? { maxShield: Math.max(0, contract.maxShield) } : {}),
+        ...(contract.maxArmor !== undefined && Number.isFinite(contract.maxArmor) ? { maxArmor: Math.max(0, contract.maxArmor) } : {}),
+        ...(contract.shipName !== undefined ? { shipName: contract.shipName } : {}),
+        ...(contract.dockedAtPlanetId !== undefined ? { dockedAtPlanetId: contract.dockedAtPlanetId } : {}),
+        ...(contract.dockedAtMs !== undefined && Number.isFinite(contract.dockedAtMs) ? { dockedAtMs: Math.max(0, contract.dockedAtMs) } : {}),
+        ...(contract.owned !== undefined ? { owned: contract.owned } : {}),
     }));
 }
 
@@ -87,15 +138,64 @@ export function escortsEqual(
         return false;
     }
     for (let i = 0; i < left.length; i++) {
+        const l = left[i]!;
+        const r = right[i]!;
         if (
-            left[i]!.id !== right[i]!.id
-            || !sameResourceId(left[i]!.shipId, right[i]!.shipId)
-            || left[i]!.dailyPay !== right[i]!.dailyPay
+            l.id !== r.id
+            || !sameResourceId(l.shipId, r.shipId)
+            || l.dailyPay !== r.dailyPay
+            || l.owned !== r.owned
+            || l.shipName !== r.shipName
+            || l.dockedAtPlanetId !== r.dockedAtPlanetId
+            || l.dockedAtMs !== r.dockedAtMs
+            || l.shield !== r.shield
+            || l.armor !== r.armor
+            || l.ionization !== r.ionization
+            || l.maxShield !== r.maxShield
+            || l.maxArmor !== r.maxArmor
+            || !outfitsRecordsEqual(l.outfits, r.outfits)
         ) {
             return false;
         }
     }
     return true;
+}
+
+/**
+ * Apply normal Spaceport gradual docking repair (25%/s shield & armor, 50%/s ion decay —
+ * NO free instant full heals!) to an escort contract using its persisted health and `dockedAtMs`.
+ */
+export function applyEscortGradualRepair(
+    contract: EscortContract,
+    maxShieldFallback: number,
+    maxArmorFallback: number,
+    elapsedSec: number,
+): boolean {
+    const maxShield = Math.max(0, contract.maxShield ?? maxShieldFallback);
+    const maxArmor = Math.max(0, contract.maxArmor ?? maxArmorFallback);
+    const hasTrackedDamage = (contract.shield !== undefined && contract.shield < maxShield - 1e-6)
+        || (contract.armor !== undefined && contract.armor < maxArmor - 1e-6)
+        || (contract.ionization !== undefined && contract.ionization > 1e-6);
+    if (!hasTrackedDamage) {
+        if (contract.maxShield === undefined && maxShield > 0) contract.maxShield = maxShield;
+        if (contract.maxArmor === undefined && maxArmor > 0) contract.maxArmor = maxArmor;
+        return true;
+    }
+    const repaired = computeLandedRepairedHealth({
+        shield: contract.shield ?? maxShield,
+        maxShield,
+        armor: contract.armor ?? maxArmor,
+        maxArmor,
+        ionization: contract.ionization ?? 0,
+        maxIonization: 100,
+        elapsedSec: Math.max(0, elapsedSec),
+    });
+    contract.shield = repaired.shield;
+    contract.armor = repaired.armor;
+    contract.ionization = repaired.ionization;
+    contract.maxShield = maxShield;
+    contract.maxArmor = maxArmor;
+    return repaired.complete;
 }
 
 export type CargoBearingShip = {

@@ -65,6 +65,10 @@ import {
     computeFleetCargoCapacitySync,
 } from './escort_terms';
 import {
+    EscortRetreatAuthoritiesResource,
+    initiateEscortRetreatForOwner,
+} from './escort_plugin';
+import {
     applyOutfitPhysics,
     OutfitsStateComponent,
 } from './outfit_plugin';
@@ -1033,6 +1037,16 @@ function resolvePlayerDeath(
         // derive stable message and respawn timing from the same visual data.
         completePlayerDestruction(deathState, time + visualDuration);
         entity.components.set(PlayerDeathComponent, deathState);
+        // Surviving hired/owned escorts immediately break off combat and burn
+        // for the nearest safe hub — if enemies destroy them on the way, they're gone.
+        initiateEscortRetreatForOwner(
+            entityUuid,
+            entity,
+            world.entities,
+            world.resources.get(ArenaProtectionStateResource),
+            world.resources.get(EscortRetreatAuthoritiesResource),
+            time,
+        );
         const deathProtState = world.resources.get(ArenaProtectionStateResource);
         clearEntityPortHostility(deathProtState, entityUuid);
         if (entity.uuid !== entityUuid) {
