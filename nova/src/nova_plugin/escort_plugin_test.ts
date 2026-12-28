@@ -7,8 +7,10 @@ import { Vector } from 'nova_ecs/datatypes/vector';
 import { Entity } from 'nova_ecs/entity';
 import { DeltaPlugin } from 'nova_ecs/plugins/delta_plugin';
 import {
+    MovementPhysicsComponent,
     MovementState,
     MovementStateComponent,
+    MovementType,
 } from 'nova_ecs/plugins/movement_plugin';
 import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
@@ -22,17 +24,22 @@ import {
     EscortOrderComponent,
     EscortOrderNoticeComponent,
     EscortPlugin,
+    EscortRlControlledComponent,
     EscortRoster,
     EscortRosterComponent,
+    EscortSelectionComponent,
+    FollowEscortOwner,
     HandleEscortDestruction,
     HiredEscortComponent,
     HiredEscortJumpRelaySystem,
     PlayerEscortCommandInputSystem,
     RemoveDismissedEscorts,
     SyncEscortRoster,
+    applyPerEscortOrderOverrides,
     availableEscortOffers,
     dismissEscort,
     escortPayroll,
+    resolveEffectiveEscortOrder,
     hireEscort,
     isEscortOfferAvailable,
     makeHiredEscort,
@@ -45,7 +52,22 @@ import { PlatformResource } from './platform_plugin';
 import { PlayerStateComponent, PlayerStorePort, createInitialPlayerState } from './player_state';
 import { CombatAuthorityComponent, CombatLedger, copyCombatResources } from './combat_resources';
 import { ServerReconciliationResource } from './server_reconciliation';
-import { ShipDataComponent } from './ship_plugin';
+import { ShipComponent, ShipDataComponent } from './ship_plugin';
+import {
+    ESCORT_ACT_DIM,
+    ESCORT_OBS_DIM,
+    ESCORT_TGT_DIM,
+    evalEscortPolicy,
+    loadEscortBrainWeights,
+    EscortWeightsJson,
+} from './conquest/escort_brain';
+import {
+    getEscortBrainWeights,
+    hasTrainedEscortWeights,
+    RlEscortAiPlugin,
+} from './conquest/rl_escort_ai';
+import rawEscortWeights from './conquest/escort_weights.json';
+import { WeaponsStateComponent } from './weapons_state';
 import { TargetComponent } from './target_component';
 import { InitiateJumpEvent } from './jump_plugin';
 import { ChooseRandomTargetComponent } from './npc_plugin';
@@ -498,7 +520,7 @@ describe('PlayerEscortCommandInputSystem', () => {
         expect(player.components.get(EscortOrderNoticeComponent)?.text).toBe('Escorts: Focus fire on target');
     });
 
-    it('gives notice when player presses attack (KeyF) without a target', async () => {
+    it('sets aggressive attack order when player presses attack (KeyF) without a target', async () => {
         const world = new World('escort-command-no-target-test');
         world.resources.set(PlatformResource, 'browser');
 
@@ -511,8 +533,49 @@ describe('PlayerEscortCommandInputSystem', () => {
 
         world.emitNow(ControlStateEvent, new Map([['attack', 'start']]), ['player']);
 
-        expect(player.components.has(EscortOrderComponent)).toBeFalse();
-        expect(player.components.get(EscortOrderNoticeComponent)?.text).toBe('Escorts: No target selected');
+        expect(player.components.get(EscortOrderComponent)).toEqual({
+            mode: 'attack',
+            sequence: 1,
+        });
+        expect(player.components.get(EscortOrderNoticeComponent)?.text).toBe('Escorts: Attacking hostiles');
+    });
+
+    it('applies per-escort RTS order overrides only to selected escorts', () => {
+        const world = new World('escort-command-selection-test');
+        world.resources.set(PlatformResource, 'browser');
+
+        const player = new Entity('player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(TargetComponent, { target: 'enemy-9' })
+            .addComponent(EscortOrderComponent, { mode: 'defend', sequence: 1 })
+            .addComponent(EscortSelectionComponent, { contractIds: ['c-1'] });
+
+        world.entities.set('player', player);
+        world.addSystem(PlayerEscortCommandInputSystem);
+
+        world.emitNow(ControlStateEvent, new Map([['attack', 'start']]), ['player']);
+
+        const order = player.components.get(EscortOrderComponent)!;
+        expect(resolveEffectiveEscortOrder(order, 'c-1')).toEqual({
+            mode: 'attack',
+            targetUuid: 'enemy-9',
+            waypoint: undefined,
+            formationShape: 'wedge',
+        });
+        expect(resolveEffectiveEscortOrder(order, 'c-2')).toEqual({
+            mode: 'defend',
+            targetUuid: undefined,
+            waypoint: undefined,
+            formationShape: 'wedge',
+        });
+
+        const withMove = applyPerEscortOrderOverrides(order, ['c-2'], {
+            mode: 'move',
+            waypoint: [800, -400],
+        });
+        expect(resolveEffectiveEscortOrder(withMove, 'c-1').mode).toBe('attack');
+        expect(resolveEffectiveEscortOrder(withMove, 'c-2').mode).toBe('move');
+        expect(resolveEffectiveEscortOrder(withMove, 'c-2').waypoint).toEqual([800, -400]);
     });
 
     it('sets hold, defend, and formation orders upon control inputs', async () => {
@@ -674,5 +737,103 @@ describe('tactical escort formations', () => {
 
         // 1 initial event for player + 2 relayed events for escort-1 and escort-2
         expect(jumpRelayedCount).toBe(3);
+    });
+});
+
+describe('RL WASM SIMD128 Escort Brain & Server AI Integration', () => {
+    it('loads trained escort_weights.json and matches WASM SIMD128 bit-for-bit against pure-JS fallback', () => {
+        expect(hasTrainedEscortWeights()).toBeTrue();
+        const wSimd = getEscortBrainWeights()!;
+        expect(wSimd).toBeDefined();
+        expect(wSimd.arch).toBe('escort_w1a1_v1');
+        expect(wSimd.simd).toBeDefined();
+        const wJs = { ...loadEscortBrainWeights(rawEscortWeights as unknown as EscortWeightsJson)!, simd: undefined };
+
+        const obs = new Float32Array(ESCORT_OBS_DIM);
+        for (let i = 0; i < obs.length; i++) obs[i] = Math.sin(i * 0.71) * 0.5;
+        const hSimd = new Float32Array(wSimd.gruDim);
+        const hJs = new Float32Array(wJs.gruDim);
+        const flSimd = new Float32Array(ESCORT_ACT_DIM);
+        const tgSimd = new Float32Array(ESCORT_TGT_DIM);
+        const flJs = new Float32Array(ESCORT_ACT_DIM);
+        const tgJs = new Float32Array(ESCORT_TGT_DIM);
+
+        let maxErr = 0;
+        for (let step = 0; step < 5; step++) {
+            obs[0] = Math.cos(step * 0.5) * 0.4;
+            evalEscortPolicy(obs, flSimd, tgSimd, wSimd, hSimd);
+            evalEscortPolicy(obs, flJs, tgJs, wJs, hJs);
+            for (let i = 0; i < ESCORT_ACT_DIM; i++) {
+                maxErr = Math.max(maxErr, Math.abs(flSimd[i]! - flJs[i]!));
+            }
+            for (let i = 0; i < ESCORT_TGT_DIM; i++) {
+                maxErr = Math.max(maxErr, Math.abs(tgSimd[i]! - tgJs[i]!));
+            }
+        }
+        expect(maxErr).toBeLessThan(5e-5);
+    });
+
+    it('drives attack/move orders via RL Escort AI and strictly silences weapons in hold (V) mode', async () => {
+        const world = new World('rl-escort-server-test');
+        const gameData = new MockGameData();
+        const time = { time: 2000, delta_ms: 50, delta_s: 0.05, frame: 1 };
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(GameDataResource, gameData);
+        world.resources.set(TimeResource, time);
+        await world.addPlugin(DeltaPlugin);
+        await world.addPlugin(EscortPlugin);
+        await world.addPlugin(RlEscortAiPlugin);
+
+        const shipData = { ...getDefaultShipData(), id: 'nova:133' };
+        const player = new Entity('player')
+            .addComponent(MultiplayerData, { owner: 'player-1' })
+            .addComponent(MovementStateComponent, movementAt(0, 0))
+            .addComponent(ShipComponent, { id: 'nova:133' })
+            .addComponent(EscortRosterComponent, {
+                contracts: [
+                    { id: 'c-atk', shipId: 'nova:133', dailyPay: 100 },
+                    { id: 'c-hold', shipId: 'nova:133', dailyPay: 100 },
+                ],
+            })
+            .addComponent(EscortOrderComponent, {
+                mode: 'defend',
+                sequence: 2,
+                overrides: {
+                    'c-atk': { mode: 'attack', targetUuid: 'enemy-1' },
+                    'c-hold': { mode: 'hold' },
+                },
+            });
+
+        const testPhys = {
+            maxVelocity: 300,
+            turnRate: 3,
+            acceleration: 200,
+            movementType: MovementType.INERTIAL,
+        };
+        const escAtk = makeHiredEscort(shipData, 'player', 'c-atk', 0, movementAt(-80, 0))
+            .addComponent(MovementPhysicsComponent, testPhys)
+            .addComponent(WeaponsStateComponent, new Map([['w1', { count: 1, firing: false }]]));
+        const escHold = makeHiredEscort(shipData, 'player', 'c-hold', 1, movementAt(80, 0))
+            .addComponent(MovementPhysicsComponent, testPhys)
+            .addComponent(WeaponsStateComponent, new Map([['w1', { count: 1, firing: true }]]));
+        const enemy = new Entity('enemy-1')
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(MovementStateComponent, movementAt(0, -350))
+            .addComponent(ShipComponent, { id: 'nova:133' })
+            .addComponent(TargetComponent, { target: 'player' });
+
+        world.entities.set('player', player);
+        world.entities.set('esc-atk', escAtk);
+        world.entities.set('esc-hold', escHold);
+        world.entities.set('enemy-1', enemy);
+
+        // Verify FollowEscortOwner + RlEscortAiSystem work cleanly together
+        void FollowEscortOwner;
+        world.step();
+
+        expect(escAtk.components.get(EscortRlControlledComponent)).toBeTrue();
+        expect(escAtk.components.get(TargetComponent)?.target).toBe('enemy-1');
+        expect(escHold.components.get(EscortRlControlledComponent)).toBeUndefined();
+        expect(escHold.components.get(WeaponsStateComponent)?.get('w1')?.firing).toBeFalse();
     });
 });

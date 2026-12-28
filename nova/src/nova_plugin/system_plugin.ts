@@ -1,5 +1,6 @@
 import { Plugin } from "nova_ecs/plugin";
 import { ConquestModePlugin } from "./conquest_mode";
+import { RlEscortAiPlugin } from "./conquest/rl_escort_ai";
 import { DerelictPlugin } from "./derelict_plugin";
 import { FleetPlugin } from "./fleet_plugin";
 import { FuelRegenPlugin } from "./fuel_regen_plugin";
@@ -38,5 +39,6 @@ export const SystemPlugin: Plugin = {
         world.addPlugin(DerelictPlugin);
         world.addPlugin(NpcInteractionPlugin);
         world.addPlugin(ConquestModePlugin);
+        world.addPlugin(RlEscortAiPlugin);
     },
 };

@@ -207,6 +207,7 @@ export const EscortMode = t.union([
     t.literal('attack'),
     t.literal('defend'),
     t.literal('hold'),
+    t.literal('move'),
 ]);
 export type EscortMode = t.TypeOf<typeof EscortMode>;
 
@@ -218,6 +219,17 @@ export const FormationShape = t.union([
 ]);
 export type FormationShape = t.TypeOf<typeof FormationShape>;
 
+export const PerEscortOrderData = t.intersection([
+    t.type({
+        mode: EscortMode,
+    }),
+    t.partial({
+        targetUuid: t.string,
+        waypoint: t.tuple([t.number, t.number]),
+    }),
+]);
+export type PerEscortOrder = t.TypeOf<typeof PerEscortOrderData>;
+
 export const EscortOrderData = t.intersection([
     t.type({
         mode: EscortMode,
@@ -225,7 +237,10 @@ export const EscortOrderData = t.intersection([
     }),
     t.partial({
         targetUuid: t.string,
+        waypoint: t.tuple([t.number, t.number]),
         formationShape: FormationShape,
+        /** Optional per-escort RTS order overrides keyed by `contractId` (e.g. box-select + right-click). */
+        overrides: t.record(t.string, PerEscortOrderData),
     }),
 ]);
 export type EscortOrderData = t.TypeOf<typeof EscortOrderData>;
@@ -235,6 +250,84 @@ export const EscortOrderComponent =
 
 export const EscortOrderNoticeComponent =
     new Component<{ text: string; sequence: number }>('EscortOrderNoticeComponent');
+
+/** Client-local set of currently RTS-selected escort `contractId`s (e.g. via drag box-select). */
+export const EscortSelectionComponent =
+    new Component<{ contractIds: string[] }>('EscortSelectionComponent');
+
+/** Server-local marker set when the WASM RL escort policy actively drives this escort on the current tick. */
+export const EscortRlControlledComponent =
+    new Component<boolean>('EscortRlControlledComponent');
+
+export interface EffectiveEscortOrder {
+    readonly mode: EscortMode;
+    readonly targetUuid?: string;
+    readonly waypoint?: readonly [number, number];
+    readonly formationShape: FormationShape;
+}
+
+export function resolveEffectiveEscortOrder(
+    order: EscortOrderData | undefined,
+    contractId: string,
+): EffectiveEscortOrder {
+    const formationShape: FormationShape = order?.formationShape ?? 'wedge';
+    const ov = order?.overrides?.[contractId];
+    if (ov) {
+        return {
+            mode: ov.mode,
+            targetUuid: ov.targetUuid,
+            waypoint: ov.waypoint,
+            formationShape,
+        };
+    }
+    return {
+        mode: order?.mode ?? 'defend',
+        targetUuid: order?.targetUuid,
+        waypoint: order?.waypoint,
+        formationShape,
+    };
+}
+
+/**
+ * Produce the next `EscortOrderData` applying `perOrder` only to `contractIds`
+ * (or to the entire fleet when `contractIds` is empty).
+ */
+export function applyPerEscortOrderOverrides(
+    current: EscortOrderData | undefined,
+    contractIds: readonly string[],
+    perOrder: PerEscortOrder,
+    formationShape?: FormationShape,
+): EscortOrderData {
+    const sequence = (current?.sequence ?? 0) + 1;
+    const shape = formationShape ?? current?.formationShape;
+    if (contractIds.length === 0) {
+        return {
+            mode: perOrder.mode,
+            sequence,
+            ...(perOrder.targetUuid ? { targetUuid: perOrder.targetUuid } : {}),
+            ...(perOrder.waypoint ? { waypoint: perOrder.waypoint } : {}),
+            ...(shape ? { formationShape: shape } : {}),
+        };
+    }
+    const nextOverrides: Record<string, PerEscortOrder> = {
+        ...(current?.overrides ?? {}),
+    };
+    for (const cid of contractIds) {
+        nextOverrides[cid] = {
+            mode: perOrder.mode,
+            ...(perOrder.targetUuid ? { targetUuid: perOrder.targetUuid } : {}),
+            ...(perOrder.waypoint ? { waypoint: perOrder.waypoint } : {}),
+        };
+    }
+    return {
+        mode: current?.mode ?? 'defend',
+        sequence,
+        ...(current?.targetUuid ? { targetUuid: current.targetUuid } : {}),
+        ...(current?.waypoint ? { waypoint: current.waypoint } : {}),
+        ...(shape ? { formationShape: shape } : {}),
+        overrides: nextOverrides,
+    };
+}
 
 replicationPolicies.register(EscortOrderComponent, {
     codec: EscortOrderData,
@@ -442,17 +535,22 @@ export const PlayerEscortCommandInputSystem = new System({
         ControlStateEvent,
         TargetComponent,
         Optional(EscortOrderComponent),
+        Optional(EscortSelectionComponent),
         GetEntity,
         PlatformResource,
         PlayerShipSelector,
     ] as const,
-    step(controlState, target, currentOrder, entity, platform) {
+    step(controlState, target, currentOrder, selection, entity, platform) {
         if (platform !== 'browser') {
             return;
         }
         let mode: EscortMode | undefined;
         let noticeText: string | undefined;
         let shape: FormationShape | undefined = currentOrder?.formationShape;
+        const selectedIds = selection?.contractIds ?? [];
+        const prefix = selectedIds.length > 0
+            ? `Escorts (${selectedIds.length})`
+            : 'Escorts';
 
         const SHAPES: FormationShape[] = ['wedge', 'line', 'column', 'diamond'];
         const SHAPE_NAMES: Record<FormationShape, string> = {
@@ -463,45 +561,42 @@ export const PlayerEscortCommandInputSystem = new System({
         };
 
         if (controlState.get('attack') === 'start') {
-            if (target.target) {
-                mode = 'attack';
-                noticeText = 'Escorts: Focus fire on target';
-            } else {
-                entity.components.set(EscortOrderNoticeComponent, {
-                    text: 'Escorts: No target selected',
-                    sequence: (currentOrder?.sequence ?? 0) + 1,
-                });
-                return;
-            }
+            mode = 'attack';
+            noticeText = target.target
+                ? `${prefix}: Focus fire on target`
+                : `${prefix}: Attacking hostiles`;
         } else if (controlState.get('defend') === 'start' || controlState.get('escorts') === 'start') {
             mode = 'defend';
-            noticeText = 'Escorts: Defending flagship';
+            noticeText = `${prefix}: Defending flagship`;
         } else if (controlState.get('holdPosition') === 'start') {
             mode = 'hold';
-            noticeText = 'Escorts: Holding position';
+            noticeText = `${prefix}: Holding position (weapons hold)`;
         } else if (controlState.get('formation') === 'start') {
             mode = 'formation';
-            if (currentOrder?.mode === 'formation') {
+            if (currentOrder?.mode === 'formation' && selectedIds.length === 0) {
                 const current = shape ?? 'wedge';
                 const nextIndex = (SHAPES.indexOf(current) + 1) % SHAPES.length;
                 shape = SHAPES[nextIndex]!;
             } else {
                 shape = shape ?? 'wedge';
             }
-            noticeText = `Escorts: ${SHAPE_NAMES[shape]}`;
+            noticeText = `${prefix}: ${SHAPE_NAMES[shape]}`;
         }
 
         if (mode) {
-            const sequence = (currentOrder?.sequence ?? 0) + 1;
-            entity.components.set(EscortOrderComponent, {
-                mode,
-                sequence,
-                ...(mode === 'attack' ? { targetUuid: target.target } : {}),
-                ...(shape ? { formationShape: shape } : {}),
-            });
+            const nextOrder = applyPerEscortOrderOverrides(
+                currentOrder,
+                selectedIds,
+                {
+                    mode,
+                    ...(mode === 'attack' && target.target ? { targetUuid: target.target } : {}),
+                },
+                shape,
+            );
+            entity.components.set(EscortOrderComponent, nextOrder);
             entity.components.set(EscortOrderNoticeComponent, {
                 text: noticeText ?? '',
-                sequence,
+                sequence: nextOrder.sequence,
             });
         }
     },
@@ -523,7 +618,7 @@ function escortOwner(escort: HiredEscortData, entities: EntityMap): Entity | und
 export const HoldPositionComponent =
     new Component<{ x: number, y: number }>('EscortHoldPosition');
 
-const FollowEscortOwner = new System({
+export const FollowEscortOwner = new System({
     name: 'FollowEscortOwner',
     // After the generic combat AI, so an escort's orders have the last word
     // on where it flies.
@@ -547,21 +642,27 @@ const FollowEscortOwner = new System({
         }
         const owner = escortOwner(escort, entities);
         const ownerOrder = owner?.components.get(EscortOrderComponent);
-        if (ownerOrder?.mode !== 'hold' && hold) {
+        const effOrder = resolveEffectiveEscortOrder(ownerOrder, escort.contractId);
+        if (effOrder.mode !== 'hold' && hold) {
             entity.components.delete(HoldPositionComponent);
         }
         if (!owner) {
             stopShipControls(movement);
             return;
         }
-        if (ownerOrder?.mode === 'hold') {
-            // Keep station where the order was given, rather than merely
-            // braking and drifting away.
+        if (effOrder.mode === 'hold') {
+            // Keep station where the order was given and hold all weapons silent (V command).
             const station = hold ?? {
                 x: movement.position.x, y: movement.position.y,
             };
             if (!hold) {
                 entity.components.set(HoldPositionComponent, station);
+            }
+            const weapons = entity.components.get(WeaponsStateComponent);
+            if (weapons) {
+                for (const st of weapons.values()) {
+                    st.firing = false;
+                }
             }
             steerTowardPoint(movement, new Position(station.x, station.y), physics, {
                 tolerance: 15,
@@ -569,11 +670,24 @@ const FollowEscortOwner = new System({
             });
             return;
         }
+        if (entity.components.get(EscortRlControlledComponent) === true) {
+            // Server-only WASM RL Escort AI owns flight & weapon controls on this tick.
+            return;
+        }
+        if (effOrder.mode === 'move' && effOrder.waypoint) {
+            steerTowardPoint(
+                movement,
+                new Position(effOrder.waypoint[0], effOrder.waypoint[1]),
+                physics,
+                { tolerance: 24, stopTurnWhenIdle: true },
+            );
+            return;
+        }
         if (combatTarget?.target) {
             // In 'defend' mode, if the escort has drifted too far from the
             // flagship, break off and fly back to the player's side!
             const selfDist = distanceBetween(entity, owner);
-            if (ownerOrder?.mode !== 'attack' && Number.isFinite(selfDist) && selfDist > ESCORT_MAX_SELF_DISTANCE_FROM_OWNER) {
+            if (effOrder.mode !== 'attack' && Number.isFinite(selfDist) && selfDist > ESCORT_MAX_SELF_DISTANCE_FROM_OWNER) {
                 combatTarget.target = undefined;
             } else {
                 // FollowAI flies the attack run.
@@ -591,7 +705,7 @@ const FollowEscortOwner = new System({
             ownerMovement.position,
             ownerMovement.rotation,
             escort.slot,
-            ownerOrder?.formationShape ?? 'wedge',
+            effOrder.formationShape,
         );
         steerTowardPoint(movement, slotPosition, physics, {
             velocity: ownerMovement.velocity,
@@ -692,9 +806,10 @@ export const EscortDefenseSystem = new System({
             return;
         }
         const order = owner.components.get(EscortOrderComponent);
-        const mode = order?.mode ?? 'defend';
+        const effOrder = resolveEffectiveEscortOrder(order, escort.contractId);
+        const mode = effOrder.mode;
 
-        if (mode === 'hold' || mode === 'formation') {
+        if (mode === 'hold' || mode === 'formation' || mode === 'move') {
             target.target = undefined;
             return;
         }
@@ -795,9 +910,10 @@ export const EscortDefenseSystem = new System({
             || ent.components.has(DestructionStartedComponent);
 
         if (mode === 'attack') {
-            // Focus fire on the ordered target, however far it runs. Once
-            // it is gone or disabled, the escort falls back to defending the flagship.
-            const attackTarget = order?.targetUuid;
+            // Focus fire on the ordered target, however far it runs. If no target
+            // was specified (or it is gone/disabled), proactively intercept anyone
+            // attacking the flagship or the nearest hostile threat within 1,200u!
+            const attackTarget = effOrder.targetUuid;
             const attackEnt = attackTarget ? entities.get(attackTarget) : undefined;
             if (
                 attackTarget
@@ -809,6 +925,46 @@ export const EscortDefenseSystem = new System({
                 && !isSafeZoneHoldFireTarget(attackTarget, attackEnt)
             ) {
                 target.target = attackTarget;
+                return;
+            }
+            const aggroAttacker = owner.components.get(LastAttackerComponent);
+            const aggroEnt = aggroAttacker ? entities.get(aggroAttacker) : undefined;
+            if (
+                aggroAttacker
+                && aggroEnt
+                && !isOwnFleet(aggroAttacker)
+                && !isSameConquestTeam(aggroEnt)
+                && !isDisabledOrDying(aggroEnt)
+                && !isArenaProtectedTarget(aggroEnt)
+                && !isSafeZoneHoldFireTarget(aggroAttacker, aggroEnt)
+            ) {
+                target.target = aggroAttacker;
+                return;
+            }
+            let bestHostile: string | undefined;
+            let bestDist = 1_200;
+            for (let i = 0; i < defenseCandidates.length; i++) {
+                const [candUuid, , , candEnt] = defenseCandidates[i]!;
+                if (
+                    isOwnFleet(candUuid)
+                    || (!candEnt.components.has(ShipComponent)
+                        && !candEnt.components.has(NpcAIComponent)
+                        && !candEnt.components.has(PlayerStateComponent))
+                    || isSameConquestTeam(candEnt)
+                    || isDisabledOrDying(candEnt)
+                    || isArenaProtectedTarget(candEnt)
+                    || isSafeZoneHoldFireTarget(candUuid, candEnt)
+                ) {
+                    continue;
+                }
+                const d = distanceBetween(candEnt, owner);
+                if (d < bestDist) {
+                    bestDist = d;
+                    bestHostile = candUuid;
+                }
+            }
+            if (bestHostile) {
+                target.target = bestHostile;
                 return;
             }
         }

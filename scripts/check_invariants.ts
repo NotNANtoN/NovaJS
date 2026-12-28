@@ -58,6 +58,8 @@ const BROWSER_FORBIDDEN_IMPORTS = [
     /(?:^|\/)conquest\/miner_mlp(?:\.(?:[cm]?js|tsx?))?$/,
     /(?:^|\/)conquest\/macro_policy_mlp(?:\.(?:[cm]?js|tsx?))?$/,
     /(?:^|\/)conquest\/rl_bot_config(?:\.(?:[cm]?js|tsx?))?$/,
+    /(?:^|\/)conquest\/escort_brain(?:\.(?:[cm]?js|tsx?))?$/,
+    /(?:^|\/)conquest\/rl_escort_ai(?:\.(?:[cm]?js|tsx?))?$/,
     /(?:^|\/)conquest\/unified_ffa_brain(?:\.(?:[cm]?js|tsx?))?$/,
     /(?:^|\/)conquest\/[^/]*_weights\.json$/,
     /(?:^|\/)server(?:\/|$)/,
