@@ -49,21 +49,21 @@ describe('ShipAnimationSystem', () => {
         // Not accelerating -> hidden
         ShipAnimationSystem.step(
             ship, weaponsState, gameData, animation, time, ionized, ionizationColor,
-            { accelerating: 0, velocity: new Vector(0, 0) } as any, undefined, undefined,
+            { accelerating: 0 } as any, undefined, undefined, undefined, undefined,
         );
         expect(glowSprite.visible).toBe(false);
 
         // Accelerating -> visible, blendMode 'add', alpha > 0
         ShipAnimationSystem.step(
             ship, weaponsState, gameData, animation, time, ionized, ionizationColor,
-            { accelerating: 1, velocity: new Vector(50, 0) } as any, undefined, undefined,
+            { accelerating: 1 } as any, undefined, undefined, undefined, undefined,
         );
         expect(glowSprite.visible).toBe(true);
         expect(glowSprite.blendMode).toBe('add');
         expect(glowSprite.alpha).toBeGreaterThan(0.5);
     });
 
-    it('drives Vell-os blue glow proportionally to cruise speed even with thrust released', () => {
+    it('drives Vell-os blue glow proportionally to cruise speed even with thrust released, and hides on disabled/destroying hulls', () => {
         const animation = makeMockAnimation();
         const glowSprite = animation.sprites.get('glowImage')!.pixiSprite;
         const vellosArrow = { id: 'nova:174' } as any;
@@ -72,14 +72,14 @@ describe('ShipAnimationSystem', () => {
         // At rest -> hidden
         ShipAnimationSystem.step(
             vellosArrow, weaponsState, gameData, animation, { ...time, time: 0 }, ionized, ionizationColor,
-            { accelerating: 0, velocity: new Vector(0, 0) } as any, undefined, phys,
+            { accelerating: 0, velocity: new Vector(0, 0) } as any, undefined, phys, undefined, undefined,
         );
         expect(glowSprite.visible).toBe(false);
 
         // Cruising slowly with thrust released -> dimly visible
         ShipAnimationSystem.step(
             vellosArrow, weaponsState, gameData, animation, { ...time, time: 0 }, ionized, ionizationColor,
-            { accelerating: 0, velocity: new Vector(30, 0) } as any, undefined, phys,
+            { accelerating: 0, velocity: new Vector(30, 0) } as any, undefined, phys, undefined, undefined,
         );
         expect(glowSprite.visible).toBe(true);
         expect(glowSprite.blendMode).toBe('add');
@@ -90,16 +90,40 @@ describe('ShipAnimationSystem', () => {
         // Cruising at full speed with thrust released -> bright blue glow
         ShipAnimationSystem.step(
             vellosArrow, weaponsState, gameData, animation, { ...time, time: 0 }, ionized, ionizationColor,
-            { accelerating: 0, velocity: new Vector(127.5, 0) } as any, undefined, phys,
+            { accelerating: 0, velocity: new Vector(127.5, 0) } as any, undefined, phys, undefined, undefined,
         );
         expect(glowSprite.visible).toBe(true);
         expect(glowSprite.alpha).toBeGreaterThan(slowAlpha);
         expect(glowSprite.alpha).toBeGreaterThan(0.85);
 
-        // Helper monotonicity check
+        // Unhydrated MovementPhysicsComponent falls back cleanly without throwing
+        ShipAnimationSystem.step(
+            vellosArrow, weaponsState, gameData, animation, { ...time, time: 0 }, ionized, ionizationColor,
+            { accelerating: 0, velocity: new Vector(127.5, 0) } as any, undefined, undefined, undefined, undefined,
+        );
+        expect(glowSprite.visible).toBe(true);
+        expect(glowSprite.alpha).toBeGreaterThan(0.8);
+
+        // Disabled drifting Vell-os hull -> glow turns off
+        ShipAnimationSystem.step(
+            vellosArrow, weaponsState, gameData, animation, { ...time, time: 0 }, ionized, ionizationColor,
+            { accelerating: 0, velocity: new Vector(127.5, 0) } as any, undefined, phys, true as any, undefined,
+        );
+        expect(glowSprite.visible).toBe(false);
+
+        // Exploding / destroying drifting Vell-os hull -> glow turns off
+        ShipAnimationSystem.step(
+            vellosArrow, weaponsState, gameData, animation, { ...time, time: 0 }, ionized, ionizationColor,
+            { accelerating: 0, velocity: new Vector(127.5, 0) } as any, undefined, phys, undefined, true as any,
+        );
+        expect(glowSprite.visible).toBe(false);
+
+        // Helper monotonicity & non-finite timeMs safety
         expect(computeVellosGlowAlpha(0, 127.5, false, 0)).toBe(0);
         expect(computeVellosGlowAlpha(127.5, 127.5, false, 0))
             .toBeGreaterThan(computeVellosGlowAlpha(40, 127.5, false, 0));
+        expect(Number.isFinite(computeVellosGlowAlpha(100, 127.5, false, Number.NaN))).toBeTrue();
+        expect(computeVellosGlowAlpha(100, 127.5, false, Number.NaN)).toBeGreaterThan(0.5);
     });
 
     it('suppresses chemical exhaust and RCS puffs on Vell-os and Polaris hulls while keeping them on conventional hulls', () => {
@@ -107,13 +131,15 @@ describe('ShipAnimationSystem', () => {
         expect(isPolarisHullId('nova:159')).toBeTrue(); // Dragon
         expect(isPolarisHullId('nova:180')).toBeTrue(); // Rebel Dragon
         expect(isPolarisHullId('nova:164')).toBeTrue(); // Raven
+        expect(isPolarisHullId('nova:256')).toBeTrue(); // Playable Polaris Zephyr
         expect(isPolarisHullId('nova:172')).toBeFalse(); // Federation RAGE Gunboat
 
         expect(usesChemicalExhaust('nova:173')).toBeFalse(); // Vell-os Dart
         expect(usesChemicalExhaust('nova:174')).toBeFalse(); // Vell-os Arrow
         expect(usesChemicalExhaust('nova:175')).toBeFalse(); // Vell-os Javelin
         expect(usesChemicalExhaust('nova:159')).toBeFalse(); // Polaris Dragon
-        expect(usesChemicalExhaust('nova:186')).toBeFalse(); // Polaris Zephyr
+        expect(usesChemicalExhaust('nova:186')).toBeFalse(); // Polaris Zephyr (variant)
+        expect(usesChemicalExhaust('nova:256')).toBeFalse(); // Polaris Zephyr (playable)
         expect(usesChemicalExhaust('nova:128')).toBeTrue();  // Shuttle
         expect(usesChemicalExhaust('nova:172')).toBeTrue();  // Fed RAGE Gunboat
 
@@ -152,7 +178,7 @@ describe('ShipAnimationSystem', () => {
         // Initial state at full shields -> hidden
         ShipAnimationSystem.step(
             ship, weaponsState, gameData, animation, { ...time, time: 1000 }, ionized, ionizationColor,
-            undefined, shieldStat as any, undefined,
+            undefined, shieldStat as any, undefined, undefined, undefined,
         );
         expect(shieldSprite.visible).toBe(false);
 
@@ -160,7 +186,7 @@ describe('ShipAnimationSystem', () => {
         shieldStat.current = 80;
         ShipAnimationSystem.step(
             ship, weaponsState, gameData, animation, { ...time, time: 1050 }, ionized, ionizationColor,
-            undefined, shieldStat as any, undefined,
+            undefined, shieldStat as any, undefined, undefined, undefined,
         );
         expect(shieldSprite.visible).toBe(true);
         expect(shieldSprite.blendMode).toBe('add');
@@ -169,7 +195,7 @@ describe('ShipAnimationSystem', () => {
         // After flash duration (160ms after 1050ms = 1210ms) -> hidden again
         ShipAnimationSystem.step(
             ship, weaponsState, gameData, animation, { ...time, time: 1250 }, ionized, ionizationColor,
-            undefined, shieldStat as any, undefined,
+            undefined, shieldStat as any, undefined, undefined, undefined,
         );
         expect(shieldSprite.visible).toBe(false);
     });
@@ -181,14 +207,14 @@ describe('ShipAnimationSystem', () => {
         // At time = 500 (500 % 2000 < 1000) -> on
         ShipAnimationSystem.step(
             ship, weaponsState, gameData, animation, { ...time, time: 500 }, ionized, ionizationColor,
-            undefined, undefined, undefined,
+            undefined, undefined, undefined, undefined, undefined,
         );
         expect(lightSprite.visible).toBe(true);
 
         // At time = 1500 (1500 % 2000 >= 1000) -> off
         ShipAnimationSystem.step(
             ship, weaponsState, gameData, animation, { ...time, time: 1500 }, ionized, ionizationColor,
-            undefined, undefined, undefined,
+            undefined, undefined, undefined, undefined, undefined,
         );
         expect(lightSprite.visible).toBe(false);
     });

@@ -4,6 +4,8 @@ import { MovementPhysicsComponent, MovementStateComponent } from "nova_ecs/plugi
 import { TimeResource } from "nova_ecs/plugins/time_plugin";
 import { System } from "nova_ecs/system";
 import { isVellosHullId } from "../nova_plugin/fuel";
+import { DestructionStartedComponent } from "../nova_plugin/destruction_state";
+import { DisabledComponent } from "../nova_plugin/disabled_plugin";
 import { GameDataResource } from "../nova_plugin/game_data_resource";
 import { IonizationColorComponent, ShieldComponent } from "../nova_plugin/health_plugin";
 import { IsIonizedComponent } from "../nova_plugin/ionization_plugin";
@@ -37,7 +39,8 @@ export function computeVellosGlowAlpha(
     const speedRatio = Math.max(0, Math.min(1, speed / effectiveMax));
     const base = 0.14 + 0.86 * Math.pow(speedRatio, 0.85);
     const accelBoost = accelerating ? 0.08 : 0;
-    const pulse = 0.94 + Math.sin(timeMs * 0.015) * 0.06;
+    const safeTime = Number.isFinite(timeMs) ? timeMs : 0;
+    const pulse = 0.94 + Math.sin(safeTime * 0.015) * 0.06;
     return Math.max(0, Math.min(1, (base + accelBoost) * pulse));
 }
 
@@ -57,8 +60,23 @@ export const ShipAnimationSystem = new System({
         Optional(MovementStateComponent),
         Optional(ShieldComponent),
         Optional(MovementPhysicsComponent),
+        Optional(DisabledComponent),
+        Optional(DestructionStartedComponent),
     ] as const,
-    step(ship, weaponStates, gameData, animation, time, ionized, ionizationColor, movement, shieldStat, movementPhysics) {
+    step(
+        ship,
+        weaponStates,
+        gameData,
+        animation,
+        time,
+        ionized,
+        ionizationColor,
+        movement,
+        shieldStat,
+        movementPhysics,
+        disabled,
+        destructionStarted,
+    ) {
         // Shield flash animation on taking damage
         const shield = animation.sprites.get('shieldImage');
         if (shield) {
@@ -93,18 +111,22 @@ export const ShipAnimationSystem = new System({
                 glow.pixiSprite.blendMode = 'add';
             }
             if (isVellosHullId(ship.id)) {
-                const speed = movement?.velocity.length ?? 0;
-                const alpha = computeVellosGlowAlpha(
-                    speed,
-                    movementPhysics?.maxVelocity ?? 0,
-                    Boolean(movement && movement.accelerating > 0),
-                    time.time,
-                );
-                if (alpha > 0) {
-                    glow.pixiSprite.visible = true;
-                    glow.pixiSprite.alpha = alpha;
-                } else {
+                if (disabled || destructionStarted) {
                     glow.pixiSprite.visible = false;
+                } else {
+                    const speed = movement?.velocity?.length ?? 0;
+                    const alpha = computeVellosGlowAlpha(
+                        speed,
+                        movementPhysics?.maxVelocity ?? 0,
+                        Boolean(movement && movement.accelerating > 0),
+                        time.time,
+                    );
+                    if (alpha > 0) {
+                        glow.pixiSprite.visible = true;
+                        glow.pixiSprite.alpha = alpha;
+                    } else {
+                        glow.pixiSprite.visible = false;
+                    }
                 }
             } else {
                 let state = engineGlow.get(animation);

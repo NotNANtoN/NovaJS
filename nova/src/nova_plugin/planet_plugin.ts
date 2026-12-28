@@ -413,6 +413,9 @@ function applyLandingDescentMotion(
     movement.turning = 0;
     movement.turnBack = false;
     movement.turnTo = null;
+    if (movement.targetSpeed !== undefined) {
+        movement.targetSpeed = 0;
+    }
     if (dx * dx + dy * dy > 400 && dtSec > 0) {
         const targetAngle = Math.atan2(dx, -dy);
         let diff = targetAngle - movement.rotation.angle;
@@ -525,6 +528,9 @@ const AttemptLandingSystem = new System({
                 movement.velocity = new Vector(0, 0);
                 movement.accelerating = 0;
                 movement.turning = 0;
+                movement.turnBack = false;
+                movement.turnTo = null;
+                movement.targetSpeed = 0;
             }
             const startedAt = time?.time ?? 0;
             if (shield || armor) {
@@ -759,6 +765,9 @@ export const LandingLifecycleSystem = new System({
 
         movement.position = new Position(landing.planetX, landing.planetY);
         movement.velocity = new Vector(0, 0);
+        if (movement.targetSpeed !== undefined) {
+            movement.targetSpeed = 0;
+        }
 
         if (isLocalPlayer) {
             const planetEntity = entities.get(landing.planetUuid);

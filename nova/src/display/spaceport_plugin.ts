@@ -436,6 +436,11 @@ export const LandSystem = new System({
                             // Gentle initial liftoff drift while retaining full immediate pilot control.
                             const heading = mov.rotation.getUnitVector();
                             mov.velocity = new Vector(heading.x * 36, heading.y * 36);
+                            if (mov.targetSpeed !== undefined) {
+                                mov.targetSpeed = 36;
+                            }
+                        } else if (mov.targetSpeed !== undefined) {
+                            mov.targetSpeed = mov.velocity.length;
                         }
                     }
                 }

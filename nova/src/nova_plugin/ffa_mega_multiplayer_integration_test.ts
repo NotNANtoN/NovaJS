@@ -911,11 +911,14 @@ describe('FFA Mega-System Cloak Economy, Netcode & UI Integration Suite', () => 
         // 3. Fire inside Earth's 220u safe orbit -> 1st shot EMP warning, 2nd shot 15s hostile with per-port timer!
         // Clear ambient AI bots before the Earth sentry & Luna harvest assertions so random
         // bot combat/mining cannot kill Pilot A or deplete Luna's vein under CI timing jitter.
-        for (const [eid, ent] of [...serverRoom.entities]) {
-            if (ent.components.has(ConquestBotComponent)) {
-                serverRoom.entities.delete(eid);
+        const clearAmbientBots = () => {
+            for (const [eid, ent] of [...serverRoom.entities]) {
+                if (ent.components.has(ConquestBotComponent)) {
+                    serverRoom.entities.delete(eid);
+                }
             }
-        }
+        };
+        clearAmbientBots();
         // Refresh Earth's live orbiting position and place Pilot A 60u from Earth.
         const liveEarthPos = serverRoom.entities.get('planet nova:128')!.components.get(MovementStateComponent)!.position;
         shipA.components.set(MovementStateComponent, {
@@ -994,13 +997,6 @@ describe('FFA Mega-System Cloak Economy, Netcode & UI Integration Suite', () => 
             .withContext('step3 reconnect portHostileRemainingSec').toBeGreaterThan(0);
 
         // 4. Activate KeyG ('harvest') in orbit over Luna -> beam & extracted cargo replicate!
-        const clearAmbientBots = () => {
-            for (const [eid, ent] of [...serverRoom.entities]) {
-                if (ent.components.has(ConquestBotComponent)) {
-                    serverRoom.entities.delete(eid);
-                }
-            }
-        };
         clearAmbientBots();
         clientA.emit(ControlStateEvent, new Map([['harvest', 'start']]));
         let sawActiveBeam = false;

@@ -3,7 +3,12 @@ import { isRight } from 'nova_ecs/either';
 import { Entity } from 'nova_ecs/entity';
 import { SingletonComponent, World } from 'nova_ecs/world';
 import { DeltaPlugin, DeltaResource } from 'nova_ecs/plugins/delta_plugin';
-import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
+import {
+    MovementPhysicsComponent,
+    MovementPlugin,
+    MovementStateComponent,
+    MovementType,
+} from 'nova_ecs/plugins/movement_plugin';
 import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { Angle } from 'nova_ecs/datatypes/angle';
@@ -625,7 +630,7 @@ describe('planet landing selection', () => {
         expect(removeDelta?.removeComponents?.has(LandingStateComponent.name)).toBeTrue();
     });
 
-    it('allows Vell-os hulls to initiate fast landing at any cruise speed while non-Vell-os hulls still require braking', async () => {
+    it('allows Vell-os hulls to initiate fast landing at any cruise speed while clearing inertialess targetSpeed and keeping range/hostility checks', async () => {
         expect(landingDecision(earth.uuid, earth, LANDING_MAX_SPEED_SQUARED * 10)).toEqual({
             action: 'refuse',
             reason: 'too-fast',
@@ -633,6 +638,17 @@ describe('planet landing selection', () => {
         expect(landingDecision(earth.uuid, earth, LANDING_MAX_SPEED_SQUARED * 10, {
             ignoreSpeedLimit: true,
         })).toEqual({ action: 'land' });
+        // Out-of-range and hostile ports MUST still be refused for Vell-os hulls at high speed!
+        expect(landingDecision(
+            earth.uuid,
+            { ...earth, distanceSquared: LANDING_RANGE_SQUARED + 1 },
+            LANDING_MAX_SPEED_SQUARED * 10,
+            { ignoreSpeedLimit: true },
+        )).toEqual({ action: 'refuse', reason: 'too-far' });
+        expect(landingDecision(earth.uuid, earth, LANDING_MAX_SPEED_SQUARED * 10, {
+            ignoreSpeedLimit: true,
+            hostilePort: true,
+        })).toEqual({ action: 'refuse', reason: 'hostile-port' });
 
         const world = new World('vellos-fast-landing');
         world.resources.set(TimeResource, { time: 2_000, delta_ms: 120, delta_s: 0.12, frame: 1 });
@@ -640,6 +656,7 @@ describe('planet landing selection', () => {
             data: { System: { getCached: () => undefined }, Planet: { get: async () => ({}) } },
         } as any);
         await world.addPlugin(DeltaPlugin);
+        await world.addPlugin(MovementPlugin);
         await world.addPlugin(PlanetPlugin);
 
         const planet = makePlanet({
@@ -660,17 +677,24 @@ describe('planet landing selection', () => {
         world.entities.set('earth', planet);
 
         const player = new Entity('vellos-player')
-            .addComponent(ShipComponent, { id: 'nova:174' }) // Vell-os Arrow
+            .addComponent(ShipComponent, { id: 'nova:174' }) // Vell-os Arrow (inertialess)
             .addComponent(PlayerShipSelector, undefined)
             .addComponent(PlayerStateComponent, { ...createInitialPlayerState(), shipId: 'nova:174' })
             .addComponent(PlanetTargetComponent, { target: 'earth' })
+            .addComponent(MovementPhysicsComponent, {
+                acceleration: 300,
+                maxVelocity: 180,
+                movementType: MovementType.INERTIALESS,
+                turnRate: 4,
+            })
             .addComponent(MovementStateComponent, {
                 position: new Position(20, 0),
-                velocity: new Vector(180, 0), // Full cruise velocity far above LANDING_MAX_SPEED
-                rotation: new Angle(0),
+                velocity: new Vector(180, 0),
+                rotation: new Angle(Math.PI / 2),
                 turning: 0,
-                turnBack: false,
-                accelerating: 1,
+                turnBack: true,
+                accelerating: 0,
+                targetSpeed: 180,
             });
         world.entities.set('vellos-player', player);
 
@@ -679,17 +703,41 @@ describe('planet landing selection', () => {
 
         // Hydrate LandingInputComponent via initial step before pressing L
         world.step();
+        // Reset position near Earth after initial cruise step
+        player.components.get(MovementStateComponent)!.position = new Position(20, 0);
+        player.components.get(MovementStateComponent)!.velocity = new Vector(180, 0);
+        player.components.get(MovementStateComponent)!.targetSpeed = 180;
+
         world.emit(ControlStateEvent, new Map([['land', 'start']]));
-        // First step after emit triggers AttemptLandingSystem (starts 220ms descent, zeros velocity)
-        // and advances LandingLifecycleSystem by 120ms.
+        // First step triggers AttemptLandingSystem (starts 220ms descent, clears targetSpeed=0 & velocity=0)
+        // and runs MovementSystem + LandingLifecycleSystem without re-accelerating!
         world.step();
         const landing = player.components.get(LandingStateComponent);
+        const midMov = player.components.get(MovementStateComponent)!;
         expect(landing?.phase).toBe('descending');
         expect(landing?.durationMs).toBe(VELLOS_LANDING_DESCENT_DURATION_MS);
+        expect(midMov.targetSpeed).toBe(0);
+        expect(midMov.velocity.length).toBe(0);
+        expect(midMov.turnBack).toBeFalse();
+
+        // Aborting descent on a separate inertialess Vell-os must NOT rocket away from stale targetSpeed!
+        world.emit(ControlStateEvent, new Map([['turnLeft', 'start']]));
+        world.step();
+        expect(player.components.has(LandingStateComponent)).toBeFalse();
+        expect(player.components.get(MovementStateComponent)!.targetSpeed).toBe(0);
         expect(player.components.get(MovementStateComponent)!.velocity.length).toBe(0);
 
-        // One more 120ms tick (240ms >= 220ms) completes landing immediately!
+        // Re-initiate landing at full cruise speed and complete in two 120ms ticks (240ms >= 220ms)
+        player.components.get(MovementStateComponent)!.velocity = new Vector(180, 0);
+        player.components.get(MovementStateComponent)!.targetSpeed = 180;
+        world.emit(ControlStateEvent, new Map([['land', false], ['turnLeft', false]]));
         world.step();
+        player.components.get(MovementStateComponent)!.position = new Position(20, 0);
+        world.emit(ControlStateEvent, new Map([['land', 'start']]));
+        world.step(); // 120ms
+        world.step(); // 240ms >= 220ms -> lands cleanly with targetSpeed=0
         expect(landedIds).toEqual(['nova:128']);
+        expect(player.components.get(MovementStateComponent)!.targetSpeed).toBe(0);
+        expect(player.components.get(MovementStateComponent)!.velocity.length).toBe(0);
     });
 });
