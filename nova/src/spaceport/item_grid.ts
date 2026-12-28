@@ -182,7 +182,7 @@ export class ItemGrid<I extends Item> {
     }
 
     get allItems(): readonly I[] {
-        return this.items;
+        return [...this.items];
     }
 
     /** Select by id; returns false when the item is not listed. */

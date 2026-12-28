@@ -57,6 +57,7 @@ function filterExclusiveDisplayWeights(ships: readonly ShipData[]): ShipData[] {
 
 export class Shipyard extends ShopMenuBase<Entity, ShipData> {
     private readonly infoDialog: ShipyardInfoDialog;
+    private infoOpen = false;
     private readonly text = {
         description: new PIXI.Text({ text: '', style: FONT.normal }),
         itemPrice: new PIXI.Text({ text: 'Price:', style: FONT.normal }),
@@ -141,6 +142,9 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
     }
 
     private async showInfo() {
+        if (this.infoOpen) {
+            return;
+        }
         let selection = this.itemGrid?.selection;
         if (!selection && this.itemGrid && this.itemGrid.itemCount > 0) {
             this.itemGrid.selectionIndex = 0;
@@ -149,6 +153,7 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
         if (!selection) {
             return;
         }
+        this.infoOpen = true;
         this.suspendControls();
         this.container.addChild(this.infoDialog.container);
         try {
@@ -163,6 +168,7 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
         } catch (error) {
             console.warn('Failed to display shipyard info dialog', error);
         } finally {
+            this.infoOpen = false;
             this.container.removeChild(this.infoDialog.container);
             this.resumeControls();
         }

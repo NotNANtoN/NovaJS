@@ -185,7 +185,14 @@ export class ShipyardInfoDialog extends ClassicDialog<ShipData> {
         this.container.addChild(this.counterText);
     }
 
+    getCounterText(): PIXI.Text {
+        return this.counterText;
+    }
+
     private syncNavigationChrome(): void {
+        if (this.container.destroyed || this.counterText.destroyed) {
+            return;
+        }
         const total = this.ships.length;
         const canCycle = total > 1;
         const prevBtn = this.getButton('prev');
@@ -210,24 +217,36 @@ export class ShipyardInfoDialog extends ClassicDialog<ShipData> {
         if (total <= 1) {
             return;
         }
+        const currentShip = this.ships[this.currentIndex];
+        const currentPictId = currentShip ? shipyardInfoPictId(currentShip) : undefined;
         const prevShip = this.ships[(this.currentIndex - 1 + total) % total];
         const nextShip = this.ships[(this.currentIndex + 1) % total];
+        const pictIds = new Set<string>();
         for (const ship of [prevShip, nextShip]) {
             if (!ship) continue;
             const pictId = shipyardInfoPictId(ship);
-            if (pictId) {
-                void this.gameData.textureFromPictAsync(pictId, 20).catch(() => {});
+            if (pictId && pictId !== currentPictId) {
+                pictIds.add(pictId);
             }
+        }
+        for (const pictId of pictIds) {
+            void this.gameData.textureFromPictAsync(pictId, 20).catch(() => {});
         }
     }
 
     private stepShip(delta: -1 | 1): void {
+        if (this.container.destroyed || !this.isWaitingForResult) {
+            return;
+        }
         const total = this.ships.length;
         if (total <= 1) {
             return;
         }
         this.currentIndex = (this.currentIndex + delta + total) % total;
-        const nextShip = this.ships[this.currentIndex]!;
+        const nextShip = this.ships[this.currentIndex];
+        if (!nextShip) {
+            return;
+        }
         this.setInput(nextShip);
         this.getTitleText().text = shipyardInfoTitle(nextShip);
         this.syncNavigationChrome();
@@ -353,6 +372,12 @@ export class ShipyardInfoDialog extends ClassicDialog<ShipData> {
         }
     }
 
+    private resetSessionState(): void {
+        this.context = undefined;
+        this.ships = [];
+        this.currentIndex = 0;
+    }
+
     override async show(input: ShipData, context?: ShipyardInfoContext): Promise<ShipData> {
         this.context = context;
         const providedShips = context?.ships && context.ships.length > 0
@@ -360,7 +385,7 @@ export class ShipyardInfoDialog extends ClassicDialog<ShipData> {
             : [input];
         const foundIndex = providedShips.findIndex(s => s.id === input.id);
         if (foundIndex >= 0) {
-            this.ships = providedShips;
+            this.ships = [...providedShips];
             this.currentIndex = foundIndex;
         } else {
             this.ships = [input, ...providedShips];
@@ -371,7 +396,8 @@ export class ShipyardInfoDialog extends ClassicDialog<ShipData> {
 
         this.detachNavKeyHandler();
         const keyHandler = (e: KeyboardEvent) => {
-            if (!this.container.visible) return;
+            if (!this.isActiveDialog) return;
+            if (e.altKey || e.ctrlKey || e.metaKey) return;
             if (isTextEntryTarget(e.target)) return;
             if (domModalManager.isBlockingFlightKeys()) return;
             if (e.key === 'ArrowLeft' || e.code === 'ArrowLeft') {
@@ -400,12 +426,14 @@ export class ShipyardInfoDialog extends ClassicDialog<ShipData> {
         } finally {
             this.renderSeq++;
             this.detachNavKeyHandler();
+            this.resetSessionState();
         }
     }
 
     override destroy(): void {
         this.renderSeq++;
         this.detachNavKeyHandler();
+        this.resetSessionState();
         super.destroy();
     }
 }

@@ -101,6 +101,12 @@ export interface ClassicDialogConfig<TData> {
 
 export const DEFAULT_DIALOG_BACKGROUND = "nova:8517";
 
+function isPromiseLike<T>(value: unknown): value is PromiseLike<T> {
+    return (typeof value === "object" || typeof value === "function")
+        && value !== null
+        && typeof (value as PromiseLike<T>).then === "function";
+}
+
 /**
  * Declarative Classic Mac OS Dialog for Escape Velocity Nova spaceport,
  * info sheets, prompts, notices, and interactions.
@@ -245,6 +251,16 @@ export class ClassicDialog<TData> extends Menu<TData> {
         return this.buttonsMap.get(id);
     }
 
+    /** True while the dialog is visible and actively awaiting user input. */
+    protected get isWaitingForResult(): boolean {
+        return !this.container.destroyed && this.container.visible && this.waitingForResult;
+    }
+
+    /** True when keyboard shortcuts may trigger dialog actions (matches ClassicDialog's own keyHandler guard). */
+    protected get isActiveDialog(): boolean {
+        return this.isWaitingForResult && !this.actionInFlight;
+    }
+
     private async triggerButton(btnConfig: ClassicDialogButton<TData>): Promise<void> {
         if (!this.waitingForResult || this.actionInFlight) {
             return;
@@ -257,7 +273,7 @@ export class ClassicDialog<TData> extends Menu<TData> {
         try {
             if (btnConfig.action) {
                 const maybeResult = btnConfig.action(this, this.input);
-                const result = maybeResult instanceof Promise ? await maybeResult : maybeResult;
+                const result = isPromiseLike(maybeResult) ? await maybeResult : maybeResult;
                 if (result !== undefined) {
                     this.customOutput = result;
                 }
