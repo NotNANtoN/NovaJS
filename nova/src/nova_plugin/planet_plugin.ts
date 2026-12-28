@@ -30,6 +30,7 @@ import { ConquestBotComponent, getOrCreateConquestBotBrain, isArenaMode } from '
 import { ControlStateEvent } from './control_state_event';
 import { AppliedDamageEvent } from './damage_events';
 import { DisabledComponent } from './disabled_plugin';
+import { isVellosHullId } from './fuel';
 import { GameDataResource } from './game_data_resource';
 import { JumpStateComponent } from './jump_plugin';
 import {
@@ -50,6 +51,7 @@ import {
     LandingStateComponent,
     TAKEOFF_START_ALPHA,
     TAKEOFF_START_SCALE,
+    VELLOS_LANDING_DESCENT_DURATION_MS,
 } from './landing_state';
 import { PlatformResource } from './platform_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
@@ -82,6 +84,7 @@ export {
     LandingStateComponent,
     TAKEOFF_START_ALPHA,
     TAKEOFF_START_SCALE,
+    VELLOS_LANDING_DESCENT_DURATION_MS,
 };
 export type { LandingPhase, LandingState };
 
@@ -282,7 +285,7 @@ export function landingDecision(
     currentTarget: string | undefined,
     candidate: LandingCandidate,
     velocitySquared: number,
-    options?: { allowUninhabited?: boolean; hostilePort?: boolean },
+    options?: { allowUninhabited?: boolean; hostilePort?: boolean; ignoreSpeedLimit?: boolean },
 ): LandingDecision {
     const allowUninhabited = options?.allowUninhabited ?? true;
     const needsClearance = !allowUninhabited || stellarUsesClearance(candidate);
@@ -305,7 +308,7 @@ export function landingDecision(
     if (candidate.distanceSquared > LANDING_RANGE_SQUARED) {
         return { action: 'refuse', reason: 'too-far' };
     }
-    if (velocitySquared > LANDING_MAX_SPEED_SQUARED) {
+    if (!options?.ignoreSpeedLimit && velocitySquared > LANDING_MAX_SPEED_SQUARED) {
         return { action: 'refuse', reason: 'too-fast' };
     }
     return { action: 'land' };
@@ -446,11 +449,12 @@ const AttemptLandingSystem = new System({
         Optional(JumpStateComponent), Optional(LandingStateComponent),
         Optional(WeaponsStateComponent), Optional(TimeResource),
         PlayerShipSelector, Optional(PlayerStateComponent),
-        Optional(ArenaProtectionComponent)] as const,
-    step(allPlanets, { position, velocity }, planetTarget, landingInput,
+        Optional(ArenaProtectionComponent), Optional(ShipComponent)] as const,
+    step(allPlanets, movement, planetTarget, landingInput,
         controls, emit, entity, destructionStarted, armor, shield, disabled,
         jumpState, landingState, weaponsState, time, _player, playerState,
-        arenaProtection) {
+        arenaProtection, ship) {
+        const { position, velocity } = movement;
         // Stellars this pilot destroyed are gone for them (not for others).
         const planets = targetableStellars(allPlanets, row => row[2].id, playerState);
         const input = updateLandingInput(
@@ -500,6 +504,7 @@ const AttemptLandingSystem = new System({
             return;
         }
 
+        const isVellos = isVellosHullId(ship?.id ?? playerState?.shipId);
         const decision = landingDecision(
             planetTarget.target,
             candidate,
@@ -507,6 +512,7 @@ const AttemptLandingSystem = new System({
             {
                 allowUninhabited: !isArenaMode(playerState),
                 hostilePort: isPlanetHostileToStatus(arenaProtection, candidate.id),
+                ignoreSpeedLimit: isVellos,
             },
         );
         if (decision.action === 'land') {
@@ -514,6 +520,11 @@ const AttemptLandingSystem = new System({
                 for (const weapon of weaponsState.values()) {
                     weapon.firing = false;
                 }
+            }
+            if (isVellos) {
+                movement.velocity = new Vector(0, 0);
+                movement.accelerating = 0;
+                movement.turning = 0;
             }
             const startedAt = time?.time ?? 0;
             if (shield || armor) {
@@ -535,7 +546,7 @@ const AttemptLandingSystem = new System({
                 startY: position.y,
                 startedAt,
                 elapsedMs: 0,
-                durationMs: LANDING_DESCENT_DURATION_MS,
+                durationMs: isVellos ? VELLOS_LANDING_DESCENT_DURATION_MS : LANDING_DESCENT_DURATION_MS,
             });
             emit(LandingResultEvent, {
                 outcome: 'descending',

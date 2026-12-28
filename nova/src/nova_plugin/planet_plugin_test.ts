@@ -28,6 +28,7 @@ import {
     LANDING_DESCENT_DURATION_MS,
     LANDING_MAX_SPEED_SQUARED,
     LANDING_RANGE_SQUARED,
+    VELLOS_LANDING_DESCENT_DURATION_MS,
     LandEvent,
     LandingResult,
     LandingResultEvent,
@@ -622,5 +623,73 @@ describe('planet landing selection', () => {
         expect(player.components.has(LandingStateComponent)).toBeFalse();
         const removeDelta = deltaMaker.getDelta(player);
         expect(removeDelta?.removeComponents?.has(LandingStateComponent.name)).toBeTrue();
+    });
+
+    it('allows Vell-os hulls to initiate fast landing at any cruise speed while non-Vell-os hulls still require braking', async () => {
+        expect(landingDecision(earth.uuid, earth, LANDING_MAX_SPEED_SQUARED * 10)).toEqual({
+            action: 'refuse',
+            reason: 'too-fast',
+        });
+        expect(landingDecision(earth.uuid, earth, LANDING_MAX_SPEED_SQUARED * 10, {
+            ignoreSpeedLimit: true,
+        })).toEqual({ action: 'land' });
+
+        const world = new World('vellos-fast-landing');
+        world.resources.set(TimeResource, { time: 2_000, delta_ms: 120, delta_s: 0.12, frame: 1 });
+        world.resources.set(GameDataResource, {
+            data: { System: { getCached: () => undefined }, Planet: { get: async () => ({}) } },
+        } as any);
+        await world.addPlugin(DeltaPlugin);
+        await world.addPlugin(PlanetPlugin);
+
+        const planet = makePlanet({
+            ...getDefaultPlanetData(),
+            id: 'nova:128',
+            name: 'Earth',
+            canLand: true,
+            inhabited: true,
+        });
+        planet.components.set(MovementStateComponent, {
+            position: new Position(0, 0),
+            velocity: new Vector(0, 0),
+            rotation: new Angle(0),
+            turning: 0,
+            turnBack: false,
+            accelerating: 0,
+        });
+        world.entities.set('earth', planet);
+
+        const player = new Entity('vellos-player')
+            .addComponent(ShipComponent, { id: 'nova:174' }) // Vell-os Arrow
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(PlayerStateComponent, { ...createInitialPlayerState(), shipId: 'nova:174' })
+            .addComponent(PlanetTargetComponent, { target: 'earth' })
+            .addComponent(MovementStateComponent, {
+                position: new Position(20, 0),
+                velocity: new Vector(180, 0), // Full cruise velocity far above LANDING_MAX_SPEED
+                rotation: new Angle(0),
+                turning: 0,
+                turnBack: false,
+                accelerating: 1,
+            });
+        world.entities.set('vellos-player', player);
+
+        const landedIds: string[] = [];
+        world.events.get(LandEvent).subscribe(({ id }) => landedIds.push(id));
+
+        // Hydrate LandingInputComponent via initial step before pressing L
+        world.step();
+        world.emit(ControlStateEvent, new Map([['land', 'start']]));
+        // First step after emit triggers AttemptLandingSystem (starts 220ms descent, zeros velocity)
+        // and advances LandingLifecycleSystem by 120ms.
+        world.step();
+        const landing = player.components.get(LandingStateComponent);
+        expect(landing?.phase).toBe('descending');
+        expect(landing?.durationMs).toBe(VELLOS_LANDING_DESCENT_DURATION_MS);
+        expect(player.components.get(MovementStateComponent)!.velocity.length).toBe(0);
+
+        // One more 120ms tick (240ms >= 220ms) completes landing immediately!
+        world.step();
+        expect(landedIds).toEqual(['nova:128']);
     });
 });

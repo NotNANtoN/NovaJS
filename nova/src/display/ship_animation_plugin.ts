@@ -1,8 +1,9 @@
 import { Plugin } from "nova_ecs/plugin";
 import { Optional } from "nova_ecs/optional";
-import { MovementStateComponent } from "nova_ecs/plugins/movement_plugin";
+import { MovementPhysicsComponent, MovementStateComponent } from "nova_ecs/plugins/movement_plugin";
 import { TimeResource } from "nova_ecs/plugins/time_plugin";
 import { System } from "nova_ecs/system";
+import { isVellosHullId } from "../nova_plugin/fuel";
 import { GameDataResource } from "../nova_plugin/game_data_resource";
 import { IonizationColorComponent, ShieldComponent } from "../nova_plugin/health_plugin";
 import { IsIonizedComponent } from "../nova_plugin/ionization_plugin";
@@ -13,7 +14,32 @@ import { AnimationGraphicComponent, ObjectDrawSystem } from "./animation_graphic
 
 const ENGINE_GLOW_HOLD_MS = 350;
 const ENGINE_GLOW_FADE_MS = 250;
+const VELLOS_GLOW_MIN_SPEED = 2;
+const VELLOS_DEFAULT_MAX_SPEED = 130;
 const engineGlow = new WeakMap<object, { lastThrustAt: number }>();
+
+/**
+ * Vell-os psychic projections glow brighter blue in proportion to their current
+ * cruise velocity rather than only flaring while thrust is held.
+ */
+export function computeVellosGlowAlpha(
+    speed: number,
+    maxSpeed: number,
+    accelerating: boolean,
+    timeMs: number,
+): number {
+    if (!Number.isFinite(speed) || speed < VELLOS_GLOW_MIN_SPEED) {
+        return 0;
+    }
+    const effectiveMax = Number.isFinite(maxSpeed) && maxSpeed > 0
+        ? maxSpeed
+        : VELLOS_DEFAULT_MAX_SPEED;
+    const speedRatio = Math.max(0, Math.min(1, speed / effectiveMax));
+    const base = 0.14 + 0.86 * Math.pow(speedRatio, 0.85);
+    const accelBoost = accelerating ? 0.08 : 0;
+    const pulse = 0.94 + Math.sin(timeMs * 0.015) * 0.06;
+    return Math.max(0, Math.min(1, (base + accelBoost) * pulse));
+}
 
 export const ShipAnimationSystem = new System({
     name: "ShipAnimationSystem",
@@ -30,8 +56,9 @@ export const ShipAnimationSystem = new System({
         IonizationColorComponent,
         Optional(MovementStateComponent),
         Optional(ShieldComponent),
+        Optional(MovementPhysicsComponent),
     ] as const,
-    step(ship, weaponStates, gameData, animation, time, ionized, ionizationColor, movement, shieldStat) {
+    step(ship, weaponStates, gameData, animation, time, ionized, ionizationColor, movement, shieldStat, movementPhysics) {
         // Shield flash animation on taking damage
         const shield = animation.sprites.get('shieldImage');
         if (shield) {
@@ -65,24 +92,40 @@ export const ShipAnimationSystem = new System({
             if (glow.pixiSprite.blendMode !== 'add') {
                 glow.pixiSprite.blendMode = 'add';
             }
-            let state = engineGlow.get(animation);
-            if (!state) {
-                state = { lastThrustAt: -Infinity };
-                engineGlow.set(animation, state);
-            }
-            if (movement && movement.accelerating > 0) {
-                state.lastThrustAt = time.time;
-            }
-            const sinceThrust = time.time - state.lastThrustAt;
-            if (sinceThrust <= ENGINE_GLOW_HOLD_MS + ENGINE_GLOW_FADE_MS) {
-                const fade = sinceThrust <= ENGINE_GLOW_HOLD_MS ? 1
-                    : 1 - (sinceThrust - ENGINE_GLOW_HOLD_MS) / ENGINE_GLOW_FADE_MS;
-                glow.pixiSprite.visible = true;
-                // Subtle engine exhaust flicker
-                glow.pixiSprite.alpha = fade
-                    * (0.85 + Math.sin(time.time * 0.04) * 0.15);
+            if (isVellosHullId(ship.id)) {
+                const speed = movement?.velocity.length ?? 0;
+                const alpha = computeVellosGlowAlpha(
+                    speed,
+                    movementPhysics?.maxVelocity ?? 0,
+                    Boolean(movement && movement.accelerating > 0),
+                    time.time,
+                );
+                if (alpha > 0) {
+                    glow.pixiSprite.visible = true;
+                    glow.pixiSprite.alpha = alpha;
+                } else {
+                    glow.pixiSprite.visible = false;
+                }
             } else {
-                glow.pixiSprite.visible = false;
+                let state = engineGlow.get(animation);
+                if (!state) {
+                    state = { lastThrustAt: -Infinity };
+                    engineGlow.set(animation, state);
+                }
+                if (movement && movement.accelerating > 0) {
+                    state.lastThrustAt = time.time;
+                }
+                const sinceThrust = time.time - state.lastThrustAt;
+                if (sinceThrust <= ENGINE_GLOW_HOLD_MS + ENGINE_GLOW_FADE_MS) {
+                    const fade = sinceThrust <= ENGINE_GLOW_HOLD_MS ? 1
+                        : 1 - (sinceThrust - ENGINE_GLOW_HOLD_MS) / ENGINE_GLOW_FADE_MS;
+                    glow.pixiSprite.visible = true;
+                    // Subtle engine exhaust flicker
+                    glow.pixiSprite.alpha = fade
+                        * (0.85 + Math.sin(time.time * 0.04) * 0.15);
+                } else {
+                    glow.pixiSprite.visible = false;
+                }
             }
         }
 

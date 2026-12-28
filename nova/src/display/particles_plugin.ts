@@ -11,6 +11,7 @@ import { SingletonComponent } from "nova_ecs/world";
 import * as PIXI from "pixi.js";
 import { ProjectileDataComponent } from "../nova_plugin/projectile_data";
 import { ProjectileCollisionEvent } from "../nova_plugin/projectile_plugin";
+import { usesChemicalExhaust } from "../nova_plugin/fuel";
 import { ShipComponent } from "../nova_plugin/ship_plugin";
 import { DamagedEvent, DisabledComponent } from "../nova_plugin/death_plugin";
 import { HitFeedbackEvent } from "../nova_plugin/damage_events";
@@ -169,12 +170,13 @@ const IONIZED_SPARK_TINTS = [0xa040ff, 0xd070ff, 0x7020ff] as const;
 const DISABLED_SPARK_TINTS = [0x60d0ff, 0x90f0ff, 0xffe060] as const;
 const THRUSTER_TINTS = [0xd8f8ff, 0x66ccff, 0x3898ff] as const;
 
-const ShipExhaustParticleSystem = new System({
+export const ShipExhaustParticleSystem = new System({
     name: "ShipExhaustParticleSystem",
     args: [ShipComponent, MovementStateComponent,
         ParticleContainerResource, ActiveParticlesResource, TimeResource,
         Optional(AnimationGraphicComponent)] as const,
-    step(_ship, movementState, container, activeList, time, graphic) {
+    step(ship, movementState, container, activeList, time, graphic) {
+        if (!usesChemicalExhaust(ship.id)) return;
         if (!movementState.position || activeList.length >= MAX_ACTIVE_PARTICLES) return;
         const accelerating = movementState.accelerating > 0;
         const turning = movementState.turning !== 0;

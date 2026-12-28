@@ -178,6 +178,38 @@ export function isVellosHullId(shipId: string | undefined): boolean {
 }
 
 /**
+ * Retail EV Nova Polaris / Nil'kemorya bio-organic hulls (Zephyr, Arachnid,
+ * Dragon, Rebel Dragon, Cambrian, Manta, Scarab, Striker, Raven, Sprite,
+ * Wraith Child) which use silent bio-gravitic propulsion rather than chemical
+ * reaction thrusters.
+ */
+export const POLARIS_HULL_IDS: ReadonlySet<string> = new Set([
+    'nova:158', 'nova:159', 'nova:160', 'nova:161', 'nova:162', 'nova:163',
+    'nova:164', 'nova:170', 'nova:180', 'nova:182', 'nova:183', 'nova:186',
+    'nova:256', 'nova:257', 'nova:258', 'nova:259', 'nova:260', 'nova:261',
+    'nova:262', 'nova:263', 'nova:264', 'nova:265', 'nova:266', 'nova:267',
+    'nova:268', 'nova:269', 'nova:270', 'nova:271', 'nova:272', 'nova:273',
+    'nova:310', 'nova:311', 'nova:312', 'nova:313', 'nova:316', 'nova:317',
+    'nova:318', 'nova:319', 'nova:320', 'nova:321', 'nova:322', 'nova:323',
+    'nova:324', 'nova:325', 'nova:326', 'nova:327', 'nova:328', 'nova:329',
+    'nova:330', 'nova:347', 'nova:355', 'nova:357', 'nova:375', 'nova:376',
+    'nova:394', 'nova:405', 'nova:406', 'nova:407', 'nova:408', 'nova:409',
+    'nova:410', 'nova:411',
+]);
+
+export function isPolarisHullId(shipId: string | undefined): boolean {
+    return shipId !== undefined && POLARIS_HULL_IDS.has(shipId);
+}
+
+/**
+ * Conventional reaction-mass hulls emit chemical exhaust plumes and RCS puffs;
+ * Vell-os psychic projections and Polaris bio-organic hulls do not.
+ */
+export function usesChemicalExhaust(shipId: string | undefined): boolean {
+    return !isVellosHullId(shipId) && !isPolarisHullId(shipId);
+}
+
+/**
  * Shared effective fuel/energy capacity across server regen and client HUD:
  * uses the larger of `shipData.fuelCapacity` and outfit-modified `shipPhysics.energy`,
  * falling back to 500 for Vell-os psychic hulls when neither capacity is set.

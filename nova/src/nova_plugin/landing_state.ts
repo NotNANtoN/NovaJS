@@ -6,6 +6,7 @@ import {
 } from 'nova_ecs/plugins/multiplayer_plugin';
 
 export const LANDING_DESCENT_DURATION_MS = 900;
+export const VELLOS_LANDING_DESCENT_DURATION_MS = 220;
 export const BOT_LANDING_DESCENT_DURATION_MS = 800;
 export const LANDING_ASCENT_DURATION_MS = 480;
 export const LANDING_MIN_SCALE = 0.16;

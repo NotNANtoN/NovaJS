@@ -909,6 +909,13 @@ describe('FFA Mega-System Cloak Economy, Netcode & UI Integration Suite', () => 
         expect(authA.balance.fuel).toBeGreaterThan(cloakedFuel);
 
         // 3. Fire inside Earth's 220u safe orbit -> 1st shot EMP warning, 2nd shot 15s hostile with per-port timer!
+        // Clear ambient AI bots before the Earth sentry & Luna harvest assertions so random
+        // bot combat/mining cannot kill Pilot A or deplete Luna's vein under CI timing jitter.
+        for (const [eid, ent] of [...serverRoom.entities]) {
+            if (ent.components.has(ConquestBotComponent)) {
+                serverRoom.entities.delete(eid);
+            }
+        }
         // Refresh Earth's live orbiting position and place Pilot A 60u from Earth.
         const liveEarthPos = serverRoom.entities.get('planet nova:128')!.components.get(MovementStateComponent)!.position;
         shipA.components.set(MovementStateComponent, {
@@ -927,8 +934,8 @@ describe('FFA Mega-System Cloak Economy, Netcode & UI Integration Suite', () => 
         clientA.emit(ControlStateEvent, new Map([['firePrimary', false]]));
 
         const warnProt = shipA.components.get(ArenaProtectionComponent);
-        expect(warnProt?.weaponsJammedSec).toBeGreaterThan(0);
-        expect(portWarningRemainingSec(warnProt, 'nova:128')).toBeGreaterThan(0);
+        expect(warnProt?.weaponsJammedSec).withContext('step3 warnProt.weaponsJammedSec').toBeGreaterThan(0);
+        expect(portWarningRemainingSec(warnProt, 'nova:128')).withContext('step3 portWarningRemainingSec').toBeGreaterThan(0);
 
         // Wait 1.2s for 1s EMP jam to expire, then fire a 2nd shot inside Earth orbit -> escalates to 15s hostile!
         await stepWorlds(serverRoot, serverRoom, [clientA, clientB], 26, 50);
@@ -947,7 +954,7 @@ describe('FFA Mega-System Cloak Economy, Netcode & UI Integration Suite', () => 
 
         const hostileProt = shipA.components.get(ArenaProtectionComponent);
         const perPortSec = portHostileRemainingSec(hostileProt, 'nova:128');
-        expect(perPortSec).toBeGreaterThan(0);
+        expect(perPortSec).withContext('step3 hostile perPortSec').toBeGreaterThan(0);
         expect(hostileProt?.portAggroSecByPlanet?.['nova:128']).toBe(perPortSec);
 
         // Attempting to land at Earth returns exact remainingSec message
@@ -983,27 +990,40 @@ describe('FFA Mega-System Cloak Economy, Netcode & UI Integration Suite', () => 
         const shipA2 = makePilotEntity('client-a', liveLunaPos.x, liveLunaPos.y, 100);
         clientA.entities.set(uuidA2, shipA2);
         await stepWorlds(serverRoot, serverRoom, [clientA, clientB], 10, 50);
-        expect(portHostileRemainingSec(shipA2.components.get(ArenaProtectionComponent), 'nova:128')).toBeGreaterThan(0);
+        expect(portHostileRemainingSec(shipA2.components.get(ArenaProtectionComponent), 'nova:128'))
+            .withContext('step3 reconnect portHostileRemainingSec').toBeGreaterThan(0);
 
         // 4. Activate KeyG ('harvest') in orbit over Luna -> beam & extracted cargo replicate!
-        // Clear ambient AI bots in Sol before the harvest assertion so random patrol fire never interrupts extraction.
-        for (const [eid, ent] of [...serverRoom.entities]) {
-            if (ent.components.has(ConquestBotComponent)) {
-                serverRoom.entities.delete(eid);
+        const clearAmbientBots = () => {
+            for (const [eid, ent] of [...serverRoom.entities]) {
+                if (ent.components.has(ConquestBotComponent)) {
+                    serverRoom.entities.delete(eid);
+                }
             }
-        }
+        };
+        clearAmbientBots();
         clientA.emit(ControlStateEvent, new Map([['harvest', 'start']]));
         let sawActiveBeam = false;
-        for (let tick = 0; tick < 35; tick++) {
+        let extractedTons = 0;
+        for (let tick = 0; tick < 55; tick++) {
+            clearAmbientBots();
             await stepWorlds(serverRoot, serverRoom, [clientA, clientB], 1, 60);
-            if (serverRoom.entities.get(uuidA2)?.components.get(HarvestBeamStateComponent)?.active) {
+            const serverShip = serverRoom.entities.get(uuidA2);
+            if (serverShip?.components.get(HarvestBeamStateComponent)?.active) {
                 sawActiveBeam = true;
+            }
+            const ps = serverShip?.components.get(PlayerStateComponent);
+            if (ps) {
+                extractedTons = cargoTons(ps);
+            }
+            if (sawActiveBeam && extractedTons > 0) {
+                break;
             }
         }
         const serverShipA2 = serverRoom.entities.get(uuidA2);
         expect(serverShipA2?.components.get(HarvestRequestComponent)?.active).toBeTrue();
         expect(sawActiveBeam).toBeTrue();
-        expect(cargoTons(serverShipA2!.components.get(PlayerStateComponent)!)).toBeGreaterThan(0);
+        expect(extractedTons).withContext('step4 luna extractedTons').toBeGreaterThan(0);
         });
     });
 
