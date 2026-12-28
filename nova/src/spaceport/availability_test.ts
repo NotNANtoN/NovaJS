@@ -1,6 +1,7 @@
 import { getDefaultPlanetData } from 'novadatainterface/PlanetData';
 import {
     formatShopItemDescription,
+    formatShopItemName,
     hasRequiredTechnology,
     hasSpaceportService,
     hashSample,
@@ -487,6 +488,42 @@ describe('formatShopItemDescription registration and license cleanup', () => {
                 true,
             ),
         ).toBe('Fast scout.');
+    });
+
+    it('expands EV Nova {P30}, {bNNN}, and {G} templates and normalizes Mac CR line endings', () => {
+        const thunderheadBay =
+            'The schematics look impressive.\r\rRequires: Fighter Bay {P30"License" "License, REQUIRES YOU TO REGISTER EV NOVA"}'
+            + '{b424 "\rYou stare at this item." ""}';
+        expect(formatShopItemDescription(thunderheadBay, 'nova:165', true))
+            .toBe('The schematics look impressive.');
+        expect(formatShopItemDescription(thunderheadBay, 'nova:165', false))
+            .toBe('The schematics look impressive.\n\nRequires: Fighter Bay License');
+
+        const chaingun =
+            'High cyclic rate for an extended firefight{b424 ".\r\rYou stare sadly." "."}';
+        expect(formatShopItemDescription(chaingun, 'nova:169', true))
+            .toBe('High cyclic rate for an extended firefight.');
+        const bits: boolean[] = [];
+        bits[424] = true;
+        expect(formatShopItemDescription(chaingun, 'nova:169', false, { missionBits: bits }))
+            .toBe('High cyclic rate for an extended firefight.\n\nYou stare sadly.');
+
+        const torpTube =
+            'Fires while cloaked{P30"." ".\r\rREQUIRES YOU TO REGISTER EV NOVA"}';
+        expect(formatShopItemDescription(torpTube, 'nova:280', true))
+            .toBe('Fires while cloaked.');
+
+        const carbonFiber = '"It will degrade over time, {G"mate" "ma\'am"}," he says.';
+        expect(formatShopItemDescription(carbonFiber, 'nova:360', true, { gender: 'female' }))
+            .toBe('"It will degrade over time, ma\'am," he says.');
+        expect(formatShopItemDescription(carbonFiber, 'nova:360', true, { gender: 'male' }))
+            .toBe('"It will degrade over time, mate," he says.');
+    });
+
+    it('strips leading EV Nova semicolon markers from shop item names', () => {
+        expect(formatShopItemName(';T1 Strength')).toBe('T1 Strength');
+        expect(formatShopItemName('; T2 Strength')).toBe('T2 Strength');
+        expect(formatShopItemName('Winter Tempest')).toBe('Winter Tempest');
     });
 
     it('runs in linear O(N) time on large adversarial inputs without regex backtracking', () => {

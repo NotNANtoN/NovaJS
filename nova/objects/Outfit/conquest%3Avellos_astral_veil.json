@@ -11,7 +11,7 @@
   },
   "pict": "conquest:vellos_astral_veil",
   "price": 400000,
-  "desc": "A covert Earth Conclave misdirection discipline that bends optical returns and masks a Vell-os projection from hostile targeting sensors and radar. Draws continuously from psychic energy while active and disperses upon weapon discharge. Exclusive to Vell-os psychic projections.",
+  "desc": "Rather than bending light around a metal hull like Federation or Polaris cloaking hardware, the Astral Veil reaches outward into the minds and sensor interpretations of nearby crews—nudging their attention just past the space your projection occupies. The deception drains psychic reserve continuously while held, and the sudden violence of weapon fire shatters the illusion at once.",
   "displayWeight": 90,
   "flags": 0,
   "max": 1,

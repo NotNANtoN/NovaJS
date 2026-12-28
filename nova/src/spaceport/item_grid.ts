@@ -1,6 +1,7 @@
 import * as PIXI from 'pixi.js';
 import { BehaviorSubject } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
+import { formatShopItemName } from './availability';
 
 
 const TILE_SIZE = [83, 54];
@@ -38,7 +39,7 @@ export class ItemTile<I extends Item> {
     public largePict = new PIXI.Container();
 
     constructor(private gameData: GameData, readonly item: I) {
-        const nameText = new PIXI.Text({ text: item.name, style: this.font.normal });
+        const nameText = new PIXI.Text({ text: formatShopItemName(item.name), style: this.font.normal });
         nameText.anchor.x = 0.5;
         nameText.position.x = TILE_SIZE[0] / 2;
         nameText.position.y = TILE_SIZE[1] / 2;

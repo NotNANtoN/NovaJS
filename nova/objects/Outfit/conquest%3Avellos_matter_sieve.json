@@ -11,7 +11,7 @@
   },
   "pict": "conquest:vellos_matter_sieve",
   "price": 75000,
-  "desc": "Channels fine telekinetic shear fields to fracture ore-bearing asteroids, draw loose mineral chunks toward the projection, and accelerate orbital extraction without bolting industrial mining rigs onto a psychic hull. Stack up to three focuses for wider pull range, stronger asteroid fracture yield, and faster orbital harvesting. Exclusive to Vell-os psychic projections.",
+  "desc": "Bolting a magnetic tractor rig or seismic capacitor onto a creature of pure thought is impossible, yet even freed Vell-os pilots must answer to the realities of Sol's frontier trade. The Matter-Sieve shapes fine telekinetic shear planes around the hull, splitting ore-rich rock cleanly along natural fault lines and drawing loose mineral fragments inward while accelerating orbital extraction.",
   "displayWeight": 90,
   "flags": 0,
   "max": 3,

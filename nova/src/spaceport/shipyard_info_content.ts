@@ -6,6 +6,7 @@ import {
     ShipVelocityConversionFactor,
 } from 'novaparse/src/parsers/Constants';
 import { displayName } from 'novaparse/src/parsers/displayName';
+import { formatShopItemName } from './availability';
 
 export const SHIPYARD_INFO_PICT_MAX = { width: 580, height: 280 } as const;
 
@@ -100,11 +101,13 @@ export async function standardWeaponsLines(
                         const total = count * weaponCount;
                         lines.push(total > 1 ? `${total}x ${weapon?.name ?? 'Weapon'}` : (weapon?.name ?? 'Weapon'));
                     } catch {
-                        lines.push(count > 1 ? `${count}x ${outfit.name}` : outfit.name);
+                        const cleanName = formatShopItemName(outfit.name);
+                        lines.push(count > 1 ? `${count}x ${cleanName}` : cleanName);
                     }
                 }
             } else if (outfit.name) {
-                lines.push(count > 1 ? `${count}x ${outfit.name}` : outfit.name);
+                const cleanName = formatShopItemName(outfit.name);
+                lines.push(count > 1 ? `${count}x ${cleanName}` : cleanName);
             }
         } catch {
             // Ignore missing outfit

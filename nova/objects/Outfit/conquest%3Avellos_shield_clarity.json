@@ -14,7 +14,7 @@
   },
   "pict": "conquest:vellos_shield_clarity",
   "price": 95000,
-  "desc": "Post-liberation Earth Conclave mental conditioning that deepens a telepath's defensive lattice without physical armor plating. Each focus adds +120 shield capacity, +1.2/s shield regeneration, and +100 psychic energy reserve (stackable up to four times). Exclusive to Vell-os psychic projections.",
+  "desc": "Vell-os craft carry no steel bulkheads or layered composite plates; when fire strikes a Dart or Javelin, only the coherence of the pilot's own mind keeps the projection from unravelling. Conclave Clarity drills strip away combat panic and anchor the outer defensive lattice, deepening both shield resilience and psychic energy reserves without adding a single ounce of physical mass.",
   "displayWeight": 90,
   "flags": 0,
   "max": 4,

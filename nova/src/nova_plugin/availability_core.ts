@@ -4,6 +4,7 @@ import { ShipData } from "novadatainterface/ShipData";
 import { fnv1aPercent } from "../common/hash";
 import { numericResourceId } from "../common/resource_id";
 import { evaluateTestExpression } from "./ncb";
+import { formatMissionText } from "./mission_text";
 import { ncbTestContext } from "./ncb_runtime";
 import { getMegaHubSpec, MEGA_OUTPOST_UTILITY_OUTFITS } from "./mega_system_hubs";
 import type { PlayerState } from "./player_state";
@@ -214,8 +215,25 @@ function filterMatchingSentencesLinear(text: string, pattern: RegExp): string {
     return outLines.join('\n').trim();
 }
 
+export interface FormatShopDescriptionOptions {
+    readonly gender?: 'male' | 'female' | number;
+    readonly missionBits?: PlayerState['missionBits'];
+}
+
+/**
+ * Strips EV Nova's leading `;` internal-item prefix (e.g. `;T1 Strength` -> `T1 Strength`)
+ * for player-facing shop tiles and ship info panels.
+ */
+export function formatShopItemName(name: string | undefined): string {
+    return (name ?? '').replace(/^;+\s*/, '');
+}
+
 /**
  * Formats a shipyard/outfitter item description for display in O(N) time:
+ * - Normalizes classic Mac `\r` line endings so paragraph breaks split cleanly.
+ * - Expands EV Nova `{P30"..." "..."}`, `{bNNN "..." "..."}`, and `{G"..." "..."}`
+ *   conditional text templates (treating the game as registered so legacy
+ *   shareware nags never leak or clobber adjacent lore sentences).
  * - In ALL modes (Story, Conquest, FFA), strips legacy EV Nova shareware /
  *   registration nag sentences and parentheticals while preserving legitimate
  *   in-universe lore (e.g. "registered with the Federation Navy").
@@ -227,12 +245,18 @@ export function formatShopItemDescription(
     desc: string | undefined,
     itemId: string | undefined,
     conquestMode: boolean,
+    options?: FormatShopDescriptionOptions,
 ): string {
-    const raw = desc ?? '';
+    const raw = (desc ?? '').replace(/\r\n?/g, '\n');
     if (!raw || (itemId ?? '').startsWith('conquest:')) {
         return raw;
     }
-    const withoutRegParentheticals = stripMatchingParentheticals(raw, REGISTRATION_NAG_PATTERN);
+    const expanded = formatMissionText(raw, {
+        registered: true,
+        gender: options?.gender ?? 'male',
+        missionBits: conquestMode ? undefined : options?.missionBits,
+    }).replace(/\r\n?/g, '\n');
+    const withoutRegParentheticals = stripMatchingParentheticals(expanded, REGISTRATION_NAG_PATTERN);
     const afterRegistration = filterMatchingSentencesLinear(
         withoutRegParentheticals,
         REGISTRATION_NAG_PATTERN,

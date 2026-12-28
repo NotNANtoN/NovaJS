@@ -15,7 +15,7 @@
   },
   "pict": "conquest:vellos_flow_drive",
   "price": 110000,
-  "desc": "Refines a Vell-os pilot's inertialess telekinetic vectoring into a sustained combat flow state. Each focus adds +20 top cruise speed, sharper thrust acceleration and turn responsiveness, and +1.5/s psychic energy regeneration (stackable up to three times). Exclusive to Vell-os psychic projections.",
+  "desc": "Because a Vell-os ship has no thrusters, reaction mass, or inertial frame of its own, its agility is bounded only by how cleanly the pilot can picture motion through vacuum. By quieting the conscious lag between intent and vector, Earth Conclave navigators slip into an unbroken flow state—sharpening cruise velocity, cornering response, and psychic recovery in the heat of an engagement.",
   "displayWeight": 90,
   "flags": 0,
   "max": 3,

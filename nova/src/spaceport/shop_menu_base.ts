@@ -157,6 +157,10 @@ export abstract class ShopMenuBase<
             this.playerState?.gameMode === 'conquest'
                 || this.playerState?.gameMode === 'ffa'
                 || this.playerState?.gameMode === 'ffa_mega',
+            {
+                gender: this.playerState?.gender,
+                missionBits: this.playerState?.missionBits,
+            },
         );
     }
 
