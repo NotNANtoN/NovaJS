@@ -62,6 +62,7 @@ function takePooledExplosionGraphic(key: string): AnimationGraphic | undefined {
         if (!candidate.managed.disposed && candidate.built) {
             candidate.progress = 0;
             candidate.container.alpha = 1;
+            candidate.container.renderable = true;
             candidate.container.zIndex = 12;
             return candidate;
         }
@@ -330,6 +331,7 @@ const SyncAnimationGraphicInsert = new System({
             if (recyclable) {
                 recyclablePool?.add(existingGraphic);
             }
+            existingGraphic.container.renderable = true;
             existingGraphic.attachTo(space);
             if (movementState) {
                 existingGraphic.container.position.x = movementState.position.x;

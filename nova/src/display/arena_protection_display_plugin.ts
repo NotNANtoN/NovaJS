@@ -29,6 +29,7 @@ import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { isArenaRealmMode, RealmModeResource } from '../nova_plugin/realm';
 import { SoundEvent } from '../nova_plugin/sound_event';
 import { targetableStellars } from '../nova_plugin/stellar_visibility';
+import { ObjectDrawSystem } from './animation_graphic_plugin';
 import {
     COMM_COLOR_NOTICE,
     COMM_COLOR_WARNING,
@@ -1511,6 +1512,7 @@ function drawEmpHullStatic(
  */
 const PortDefenseBeamDisplaySystem = new System({
     name: 'PortDefenseBeamDisplaySystem',
+    after: [ObjectDrawSystem],
     args: [
         SingletonComponent,
         Space,

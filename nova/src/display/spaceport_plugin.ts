@@ -317,9 +317,7 @@ export const LandSystem = new System({
         const owner = playerMultiplayer?.owner;
         world.resources.get(MegaSystemMapResource)?.hide();
         const openStarmap = world.resources.get(StarmapResource);
-        if (openStarmap?.container.visible) {
-            openStarmap.done();
-        }
+        openStarmap?.done();
         entities.delete(shipUuid);
         const statusBar = world.resources.get(StatusBarResource);
         if (statusBar) {

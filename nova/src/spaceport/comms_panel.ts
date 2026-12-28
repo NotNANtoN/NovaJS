@@ -388,6 +388,7 @@ export class Comms extends Menu<Entity> {
         await this.loadLines();
         if (!current()) return;
         this.openChannel();
+        this.mountToStage();
         this.container.visible = true;
         this.controls.bind();
         this.reconcileAssistance();
@@ -1016,6 +1017,7 @@ export class Comms extends Menu<Entity> {
         const finishShow = this.finishShow;
         this.finishShow = undefined;
         this.container.visible = false;
+        this.unmountFromStage();
         this.controls.unbind();
         this.pendingShipboardOffer = undefined;
         this.pendingDestinationOptions = undefined;

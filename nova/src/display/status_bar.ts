@@ -1939,47 +1939,51 @@ const DrawRadar = new System({
         let lockingPlayer = false;
         let hasPlayerPeer = false;
         radarContactsScratch.length = 0;
-        for (let i = 0; i < ships.length; i++) {
-            const [uuid, movement, shipData, target, cloak, peerPlayer, escort] = ships[i]!;
-            if (cloak?.cloaked && cloak.alpha < 0.5 && uuid !== playerUuid) {
-                continue;
+        try {
+            for (let i = 0; i < ships.length; i++) {
+                const [uuid, movement, shipData, target, cloak, peerPlayer, escort] = ships[i]!;
+                if (cloak?.cloaked && cloak.alpha < 0.5 && uuid !== playerUuid) {
+                    continue;
+                }
+                const isPeer = Boolean(peerPlayer && uuid !== playerUuid);
+                const isEscort = Boolean(escort && escort.ownerUuid === playerUuid);
+                radarContactsScratch.push([uuid, movement, shipData, target?.target, isPeer, isEscort]);
+                if (uuid !== playerUuid && target?.target === playerUuid) {
+                    lockingPlayer = true;
+                }
+                if (isPeer) {
+                    hasPlayerPeer = true;
+                }
             }
-            const isPeer = Boolean(peerPlayer && uuid !== playerUuid);
-            const isEscort = Boolean(escort && escort.ownerUuid === playerUuid);
-            radarContactsScratch.push([uuid, movement, shipData, target?.target, isPeer, isEscort]);
-            if (uuid !== playerUuid && target?.target === playerUuid) {
-                lockingPlayer = true;
-            }
-            if (isPeer) {
-                hasPlayerPeer = true;
-            }
-        }
 
-        const activePeriod = (lockingPlayer || hasPlayerPeer || hasTarget || hasPortAlert)
-            ? 50
-            : statusBar.radarPeriod;
+            const activePeriod = (lockingPlayer || hasPlayerPeer || hasTarget || hasPortAlert)
+                ? 50
+                : statusBar.radarPeriod;
 
-        if (targetChanged || elapsed >= activePeriod || elapsed < 0) {
-            // Stellars this pilot destroyed are gone from their radar only.
-            const planets = targetableStellars(allPlanets, row => row[2].id, localState);
-            const interference = gameData.data.System.getCached(systemId)?.interference ?? 0;
-            const inMegaSystem = isFfaMegaRealmMode(realmMode)
-                || Boolean(localState && isFfaMegaMode(localState));
-            statusBar.drawRadar(
-                position,
-                playerUuid,
-                radarContactsScratch,
-                planets,
-                time,
-                interference,
-                targetUuid,
-                navTargetUuid,
-                inMegaSystem,
-                localProtection,
-            );
-            radarTime.lastTime = time;
-            radarTime.lastTargetUuid = targetUuid;
-            radarTime.lastNavTargetUuid = navTargetUuid;
+            if (targetChanged || elapsed >= activePeriod || elapsed < 0) {
+                // Stellars this pilot destroyed are gone from their radar only.
+                const planets = targetableStellars(allPlanets, row => row[2].id, localState);
+                const interference = gameData.data.System.getCached(systemId)?.interference ?? 0;
+                const inMegaSystem = isFfaMegaRealmMode(realmMode)
+                    || Boolean(localState && isFfaMegaMode(localState));
+                statusBar.drawRadar(
+                    position,
+                    playerUuid,
+                    radarContactsScratch,
+                    planets,
+                    time,
+                    interference,
+                    targetUuid,
+                    navTargetUuid,
+                    inMegaSystem,
+                    localProtection,
+                );
+                radarTime.lastTime = time;
+                radarTime.lastTargetUuid = targetUuid;
+                radarTime.lastNavTargetUuid = navTargetUuid;
+            }
+        } finally {
+            radarContactsScratch.length = 0;
         }
     }
 });

@@ -18,6 +18,7 @@ import {
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { isFfaMegaRealmMode, RealmModeResource } from '../nova_plugin/realm';
+import { ObjectDrawSystem } from './animation_graphic_plugin';
 import { Space } from './space_resource';
 import { isPointInViewport, ViewportBoundsResource } from './viewport_culling';
 import {
@@ -309,6 +310,7 @@ function publishMegaPerimeterWarning(
 
 const MegaSystemDisplaySystem = new System({
     name: 'MegaSystemDisplaySystem',
+    after: [ObjectDrawSystem],
     args: [
         SingletonComponent,
         Space,

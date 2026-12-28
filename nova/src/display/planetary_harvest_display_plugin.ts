@@ -27,6 +27,7 @@ import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { cargoTons, getFreeSpace, PlayerStateComponent } from '../nova_plugin/player_state';
 import { SoundEvent } from '../nova_plugin/sound_event';
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
+import { ObjectDrawSystem } from './animation_graphic_plugin';
 import {
     COMM_COLOR_HARVEST,
     COMM_COLOR_HAZARD,
@@ -128,6 +129,7 @@ export function findLocalHubPortName(
 
 const HarvestBeamRenderSystem = new System({
     name: 'HarvestBeamRender',
+    after: [ObjectDrawSystem],
     args: [
         SingletonComponent,
         ActiveHarvestBeamsQuery,

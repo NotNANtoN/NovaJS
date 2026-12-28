@@ -21,7 +21,9 @@ import { PlayerStateComponent, createInitialPlayerState } from '../nova_plugin/p
 import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
 import { createBaseSystemWorld } from '../nova_plugin/shared_system_plugins';
 import { SystemPlugin } from '../nova_plugin/system_plugin';
+import { Comms } from '../spaceport/comms_panel';
 import { Starmap } from '../spaceport/starmap';
+import { domModalManager } from '../ui/dom_modal_manager';
 import { AnimationGraphic } from './animation_graphic';
 import { ObjectDrawSystem } from './animation_graphic_plugin';
 import { MegaSystemMap } from './mega_system_map';
@@ -232,6 +234,149 @@ describe('Client smoothness optimizations', () => {
             expect(starmap.container.visible).toBeFalse();
             expect(starmap.container.parent).toBeNull();
 
+            starmap.dispose();
+        });
+
+        it('mounts Comms onto stage on show() and detaches on done()', async () => {
+            const data = makeMockPixiGameData();
+            spyOn(PIXI.CanvasTextMetrics, 'measureText').and.returnValue({ width: 50, height: 12 } as any);
+
+            const stage = new PIXI.Container();
+            const comms = new Comms(data as any, new Subject());
+            comms.setMountParent(stage);
+
+            expect(comms.container.parent).toBeNull();
+            expect(stage.children.length).toBe(0);
+
+            comms.setTarget({
+                name: 'Federation Freighter',
+                relation: 'neutral',
+                record: 0,
+                hostile: false,
+            });
+            const ship = new Entity('player-ship')
+                .addComponent(PlayerStateComponent, createInitialPlayerState());
+
+            const showPromise = comms.show(ship);
+            for (let i = 0; i < 25; i++) await Promise.resolve();
+            expect(comms.container.visible).toBeTrue();
+            expect(comms.container.parent).toBe(stage);
+
+            (comms as any).done();
+            await showPromise;
+            expect(comms.container.visible).toBeFalse();
+            expect(comms.container.parent).toBeNull();
+
+            comms.destroy();
+        });
+
+        it('replays cached conquest sectors, mission markers, and player markers on first lazy Starmap build and guards disposal during build', async () => {
+            const data = makeMockPixiGameData();
+            const sol = { ...getDefaultSystemData(), id: 'nova:128', name: 'Sol', position: [0, 0] as [number, number], links: ['nova:129'] };
+            const wolf = { ...getDefaultSystemData(), id: 'nova:129', name: 'Wolf 359', position: [50, 20] as [number, number], links: ['nova:128'] };
+            data.data.System.map.set(sol.id, sol);
+            data.data.System.map.set(wolf.id, wolf);
+            spyOn(PIXI.CanvasTextMetrics, 'measureText').and.returnValue({ width: 50, height: 12 } as any);
+
+            const stage = new PIXI.Container();
+            const starmap = new Starmap(data as any, 'nova:128', new Subject(), undefined, { lazyBuild: true });
+            starmap.attachTo(stage);
+
+            // Populate cached state before the first show() (before SystemGraph exists).
+            starmap.setPlayerState({
+                ...createInitialPlayerState(),
+                gameMode: 'conquest',
+                conquestSectors: [
+                    { systemId: 'nova:129', owner: 'auroran', captureProgress: 80, contested: true },
+                ],
+                activeMissions: [
+                    {
+                        id: 'nova:200',
+                        name: 'Deliver Supplies',
+                        state: 'active',
+                        destination: 'nova:129',
+                        cargo: { type: 0, amount: 5 },
+                    } as any,
+                ],
+            });
+            starmap.setPlayerMarkers([
+                { name: 'Wingman', systemId: 'nova:129', kind: 'coords' },
+            ]);
+            expect(starmap.built).toBeFalse();
+
+            const showPromise = starmap.show([]);
+            for (let i = 0; i < 25; i++) await Promise.resolve();
+
+            const graph = (starmap as any).systemGraph;
+            expect(graph).toBeDefined();
+            expect(graph.conquestSectors?.length).toBe(1);
+            expect(graph.conquestSectors?.[0]?.systemId).toBe('nova:129');
+            expect(graph.missionMarkers.get('nova:129')).toBe('cargo');
+            expect(graph.playerMarkers.get('nova:129')?.length).toBe(1);
+            expect(graph.playerMarkers.get('nova:129')?.[0]?.name).toBe('Wingman');
+
+            starmap.done();
+            await showPromise;
+            starmap.dispose();
+
+            // Verify disposing while a lazy build is in-flight does not attach a leaked SystemGraph.
+            const deferredData = makeMockPixiGameData();
+            deferredData.data.System.map.set(sol.id, sol);
+            let resolveSystem!: (value: typeof sol) => void;
+            spyOn(deferredData.data.System, 'get').and.callFake(() => new Promise(res => {
+                resolveSystem = res;
+            }));
+            const disposedMap = new Starmap(deferredData as any, 'nova:128', new Subject(), undefined, { lazyBuild: true });
+            disposedMap.attachTo(stage);
+
+            const pendingShow = disposedMap.show(['nova:129']);
+            for (let i = 0; i < 5; i++) await Promise.resolve();
+            disposedMap.dispose();
+            resolveSystem(sol);
+            const disposedRoute = await pendingShow;
+            expect(disposedRoute).toEqual(['nova:129']);
+            expect((disposedMap as any).systemGraph).toBeUndefined();
+            expect(stage.children.length).toBe(0);
+        });
+
+        it('cancels an in-flight lazy Starmap.show() when done() is called before buildPromise resolves', async () => {
+            const data = makeMockPixiGameData();
+            const sol = { ...getDefaultSystemData(), id: 'nova:128', name: 'Sol', position: [0, 0] as [number, number] };
+            data.data.System.map.set(sol.id, sol);
+            let resolveSystem!: (value: typeof sol) => void;
+            spyOn(data.data.System, 'get').and.callFake(() => new Promise(res => {
+                resolveSystem = res;
+            }));
+            spyOn(PIXI.CanvasTextMetrics, 'measureText').and.returnValue({ width: 50, height: 12 } as any);
+
+            const stage = new PIXI.Container();
+            const starmap = new Starmap(data as any, 'nova:128', new Subject(), undefined, { lazyBuild: true });
+            starmap.attachTo(stage);
+
+            const showPromise = starmap.show(['nova:128']);
+            for (let i = 0; i < 5; i++) await Promise.resolve();
+            // Close before build finishes (e.g. player landed or toggled map off).
+            starmap.done();
+
+            resolveSystem(sol);
+            const resultRoute = await showPromise;
+            expect(resultRoute).toEqual(['nova:128']);
+            expect(starmap.container.visible).toBeFalse();
+            expect(starmap.container.parent).toBeNull();
+            expect(stage.children.length).toBe(0);
+            expect(domModalManager.isOpen(starmap.modalId)).toBeFalse();
+            expect((starmap as any).systemGraph?.wheelBound).toBeFalse();
+
+            // Subsequent open still works cleanly after the cancelled open.
+            const reopenPromise = starmap.show([]);
+            for (let i = 0; i < 20; i++) await Promise.resolve();
+            expect(starmap.container.visible).toBeTrue();
+            expect(starmap.container.parent).toBe(stage);
+
+            starmap.done();
+            await reopenPromise;
+            expect(starmap.container.visible).toBeFalse();
+            expect(starmap.container.parent).toBeNull();
             starmap.dispose();
         });
 

@@ -1002,6 +1002,8 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
         new Map<string, Promise<GovtData | undefined>>();
     private selectedSystemId?: string;
     private playerState?: StarmapPlayerState;
+    private openGeneration = 0;
+    private opening = false;
     private panelRequest = 0;
     private readonly panelHeading: PIXI.Text;
     private readonly panelBody: PIXI.Text;
@@ -1057,9 +1059,18 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
 
     override async build() {
         await super.build();
+        if (this.managed.disposed) {
+            return;
+        }
         const systemIds = (await this.gameData.ids).System;
+        if (this.managed.disposed) {
+            return;
+        }
         const settled = await Promise.allSettled(
             systemIds.map(s => this.gameData.data.System.get(s, 10)));
+        if (this.managed.disposed) {
+            return;
+        }
         const systems = settled
             .filter((r): r is PromiseFulfilledResult<SystemData> => r.status === 'fulfilled' && Boolean(r.value))
             .map(r => r.value);
@@ -1073,6 +1084,13 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
             this.playerState?.missionBits,
         );
         this.systemGraph.setGameMode(this.playerState?.gameMode, false);
+        if (this.playerState?.gameMode === 'conquest') {
+            this.systemGraph.setConquestSectors(this.playerState.conquestSectors, false);
+        }
+        this.systemGraph.setMissionMarkers(this.playerState?.activeMissions, false);
+        if (this.playerMarkersList.length > 0) {
+            this.systemGraph.setPlayerMarkers(this.playerMarkersList, false);
+        }
         const well = mapWellOrigin();
         this.systemGraph.container.position.set(well.x, well.y);
         this.container.addChild(this.systemGraph.container);
@@ -1162,35 +1180,43 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
     }
 
     override async show(route: string[]) {
-        await this.buildPromise
-        if (this.managed.disposed) {
-            return route;
-        }
-        if (!this.systemGraph) {
-            throw new Error('Expected system graph to be built')
-        }
-        const currentSystem = this.currentSystemId();
-        this.systemGraph.setCurrentSystem(currentSystem, false);
-        // A newly constructed system world centers once after the asynchronous
-        // graph build. Reopening in that same world preserves the player's pan.
-        if (consumeInitialCenter(this.viewState)) {
-            this.systemGraph.center();
-        }
-        this.selectedSystemId ??= currentSystem;
-        void this.renderPanel(this.selectedSystemId);
-        this.systemGraph.route = route;
-        this.systemGraph.bindWheel();
-        domModalManager.open({
-            id: this.modalId,
-            blockFlightKeys: false,
-            trapFocus: false,
-            onEscape: () => this.done(),
-        });
+        const generation = ++this.openGeneration;
+        this.opening = true;
         try {
-            return await super.show(route);
+            await this.buildPromise;
+            if (this.managed.disposed || this.openGeneration !== generation) {
+                return route;
+            }
+            if (!this.systemGraph) {
+                throw new Error('Expected system graph to be built');
+            }
+            const currentSystem = this.currentSystemId();
+            this.systemGraph.setCurrentSystem(currentSystem, false);
+            // A newly constructed system world centers once after the asynchronous
+            // graph build. Reopening in that same world preserves the player's pan.
+            if (consumeInitialCenter(this.viewState)) {
+                this.systemGraph.center();
+            }
+            this.selectedSystemId ??= currentSystem;
+            void this.renderPanel(this.selectedSystemId);
+            this.systemGraph.route = route;
+            this.systemGraph.bindWheel();
+            domModalManager.open({
+                id: this.modalId,
+                blockFlightKeys: false,
+                trapFocus: false,
+                onEscape: () => this.done(),
+            });
+            try {
+                return await super.show(route);
+            } finally {
+                domModalManager.close(this.modalId);
+                this.systemGraph.unbindWheel();
+            }
         } finally {
-            domModalManager.close(this.modalId);
-            this.systemGraph.unbindWheel();
+            if (this.openGeneration === generation) {
+                this.opening = false;
+            }
         }
     }
 
@@ -1255,6 +1281,10 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
     }
 
     dispose(): void {
+        if (this.opening) {
+            this.openGeneration++;
+            this.opening = false;
+        }
         domModalManager.close(this.modalId);
         this.setMountParent(undefined);
         this.systemGraph?.dispose();
@@ -1273,6 +1303,10 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
     }
 
     override done() {
+        if (this.opening) {
+            this.openGeneration++;
+            this.opening = false;
+        }
         domModalManager.close(this.modalId);
         if (this.systemGraph) {
             this.input = this.systemGraph.route;
