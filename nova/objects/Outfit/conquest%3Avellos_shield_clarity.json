@@ -1,0 +1,35 @@
+{
+  "id": "conquest:vellos_shield_clarity",
+  "name": "Conclave Clarity Focus",
+  "prefix": "conquest",
+  "weapons": {},
+  "repairSystem": false,
+  "cloak": false,
+  "cargoScoop": false,
+  "physics": {
+    "freeMass": 5,
+    "shield": 120,
+    "shieldRecharge": 1.2,
+    "energy": 100
+  },
+  "pict": "conquest:vellos_shield_clarity",
+  "price": 95000,
+  "desc": "Post-liberation Earth Conclave mental conditioning that deepens a telepath's defensive lattice without physical armor plating. Each focus adds +120 shield capacity, +1.2/s shield regeneration, and +100 psychic energy reserve (stackable up to four times). Exclusive to Vell-os psychic projections.",
+  "displayWeight": 90,
+  "flags": 0,
+  "max": 4,
+  "techLevel": 1,
+  "availabilityNCB": "",
+  "onPurchase": "",
+  "onSell": "",
+  "contribute": [
+    0,
+    0
+  ],
+  "require": [
+    0,
+    0
+  ],
+  "isEscapePod": false,
+  "isAutoRecharger": false
+}

@@ -1,0 +1,34 @@
+{
+  "id": "conquest:vellos_create_dart",
+  "name": "Dart Projection Focus",
+  "prefix": "conquest",
+  "weapons": {
+    "nova:175": 1
+  },
+  "repairSystem": false,
+  "cloak": false,
+  "cargoScoop": false,
+  "physics": {
+    "freeMass": 14
+  },
+  "pict": "nova:6097",
+  "price": 320000,
+  "desc": "Earth Conclave mental-partitioning training enabling an Arrow telepath to split off autonomous psychic Dart wingmen in combat. Attunes the Create Dart projection weave with two ready psychic Dart charges that reform upon recall or docking. Requires fourteen tons of focus capacity and can only be channeled by Vell-os psychic projections.",
+  "displayWeight": 90,
+  "flags": 0,
+  "max": 1,
+  "techLevel": 1,
+  "availabilityNCB": "",
+  "onPurchase": "",
+  "onSell": "",
+  "contribute": [
+    0,
+    0
+  ],
+  "require": [
+    0,
+    0
+  ],
+  "isEscapePod": false,
+  "isAutoRecharger": false
+}

@@ -1,0 +1,32 @@
+{
+  "id": "conquest:vellos_matter_sieve",
+  "name": "Telekinetic Matter-Sieve",
+  "prefix": "conquest",
+  "weapons": {},
+  "repairSystem": false,
+  "cloak": false,
+  "cargoScoop": true,
+  "physics": {
+    "freeMass": 5
+  },
+  "pict": "conquest:vellos_matter_sieve",
+  "price": 75000,
+  "desc": "Channels fine telekinetic shear fields to fracture ore-bearing asteroids, draw loose mineral chunks toward the projection, and accelerate orbital extraction without bolting industrial mining rigs onto a psychic hull. Stack up to three focuses for wider pull range, stronger asteroid fracture yield, and faster orbital harvesting. Exclusive to Vell-os psychic projections.",
+  "displayWeight": 90,
+  "flags": 0,
+  "max": 3,
+  "techLevel": 1,
+  "availabilityNCB": "",
+  "onPurchase": "",
+  "onSell": "",
+  "contribute": [
+    0,
+    0
+  ],
+  "require": [
+    0,
+    0
+  ],
+  "isEscapePod": false,
+  "isAutoRecharger": false
+}

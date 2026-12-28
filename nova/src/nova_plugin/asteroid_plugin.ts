@@ -76,6 +76,7 @@ import {
 import { isArenaRealmMode, isFfaMegaRealmMode, RealmModeResource } from './realm';
 import { ServerReconciliationResource } from './server_reconciliation';
 import { SystemIdResource } from './system_id_resource';
+import { VELLOS_MATTER_SIEVE_ID } from './vellos_disciplines';
 
 /** Drift speed of a freshly spawned asteroid, in engine units per second. */
 const ASTEROID_DRIFT_SPEED = 90;
@@ -823,8 +824,10 @@ const OrePickupSystem = new System({
             const hasScoopOutfit = Boolean(cargoScoop && cargoScoop.enabled);
             const collectorAuthority = collectorEntity.components.get(CombatAuthorityComponent);
             const tractorCount = (conquest && collectorAuthority && !collectorAuthority.retired)
-                ? (collectorAuthority.installedOutfits.get('conquest:mining_tractor') ?? 0)
-                : (collectorEntity.components.get(OutfitsStateComponent)?.get('conquest:mining_tractor')?.count ?? 0);
+                ? ((collectorAuthority.installedOutfits.get('conquest:mining_tractor') ?? 0)
+                    + (collectorAuthority.installedOutfits.get(VELLOS_MATTER_SIEVE_ID) ?? 0))
+                : ((collectorEntity.components.get(OutfitsStateComponent)?.get('conquest:mining_tractor')?.count ?? 0)
+                    + (collectorEntity.components.get(OutfitsStateComponent)?.get(VELLOS_MATTER_SIEVE_ID)?.count ?? 0));
             const tractorStats = conquest
                 ? computeConquestTractorStats(tractorCount, hasScoopOutfit)
                 : { radius: ORE_MAGNET_RADIUS, accel: ORE_MAGNET_ACCEL };

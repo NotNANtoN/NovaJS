@@ -25,6 +25,7 @@ import {
 } from '../nova_plugin/health_plugin';
 import { MissionNotice } from '../nova_plugin/mission_plugin';
 import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
+import { isVellosPersistentLicenseId } from '../nova_plugin/vellos_disciplines';
 import type { PlanetType } from '../nova_plugin/planet_plugin';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
 import {
@@ -485,7 +486,7 @@ export class Spaceport extends Menu<Entity> {
                         const currentOutfits = newInput.components.get(OutfitsStateComponent)
                             ?? new Map<string, { count: number }>();
                         for (const [id, val] of preservedOutfits) {
-                            if (id.startsWith('conquest:vellos_')) {
+                            if (isVellosPersistentLicenseId(id)) {
                                 currentOutfits.set(id, { count: val.count });
                             }
                         }

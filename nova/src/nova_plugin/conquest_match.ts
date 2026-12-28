@@ -37,6 +37,7 @@ import {
     pickConquestPersonality,
 } from './conquest_config';
 import { resolveArenaEscapePodTierDropShipId } from './escape_pod';
+import { isVellosPersistentLicenseId } from './vellos_disciplines';
 import { LANDED_REPAIR_RATE_PER_SEC } from './health_plugin';
 import {
     ConquestMarketLedger,
@@ -835,7 +836,7 @@ export class ConquestMatchController {
                     let hasVellos = false;
                     if (bot.ownedOutfits) {
                         for (const [k, v] of Object.entries(bot.ownedOutfits)) {
-                            if (k.startsWith('conquest:vellos_') && v > 0) {
+                            if (isVellosPersistentLicenseId(k) && v > 0) {
                                 vellosOnly[k] = v;
                                 hasVellos = true;
                             }
@@ -1060,7 +1061,7 @@ export class ConquestMatchController {
         let hasVellos = false;
         if (bot.ownedOutfits) {
             for (const [k, v] of Object.entries(bot.ownedOutfits)) {
-                if (k.startsWith('conquest:vellos_') && v > 0) {
+                if (isVellosPersistentLicenseId(k) && v > 0) {
                     vellosOnly[k] = v;
                     hasVellos = true;
                 }

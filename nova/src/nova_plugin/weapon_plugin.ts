@@ -93,6 +93,11 @@ import { JumpStateComponent } from './jump_plugin';
 import { LandingStateComponent } from './landing_state';
 import { ShipComponent, ShipDataComponent } from './ship_plugin';
 import { isVellosHullId } from './fuel_regen_plugin';
+import {
+    VELLOS_CREATE_DART_ID,
+    VELLOS_CREATE_DART_INITIAL_CHARGES,
+    VELLOS_NATIVE_CREATE_DART_OUTFIT_ID,
+} from './vellos_disciplines';
 import { canPay, withCost, CombatAuthority, CombatAuthorityComponent } from './combat_resources';
 import { PlayerState, PlayerStateComponent } from './player_state';
 import { SystemIdResource } from './system_id_resource';
@@ -168,8 +173,14 @@ function getBayMaxCapacityFromState(
     outfits?: OutfitsState,
     playerState?: PlayerState,
 ): number {
-    const defaultCap = (weaponId === 'nova:175' || weaponId === 'nova:207') ? 3 : 4;
-    const maxCapLimit = (weaponId === 'nova:175' || weaponId === 'nova:207') ? 6 : 12;
+    const isCreateDart = weaponId === 'nova:175' || weaponId === 'nova:207';
+    const hasFocusCreateDart = isCreateDart
+        && (outfits?.get(VELLOS_CREATE_DART_ID)?.count ?? 0) > 0
+        && (outfits?.get(VELLOS_NATIVE_CREATE_DART_OUTFIT_ID)?.count ?? 0) <= 0;
+    const defaultCap = isCreateDart
+        ? (hasFocusCreateDart ? VELLOS_CREATE_DART_INITIAL_CHARGES : 3)
+        : 4;
+    const maxCapLimit = isCreateDart ? 6 : 12;
     const fighterOutfitId = BAY_WEAPON_FIGHTER_OUTFIT[weaponId];
     if (!fighterOutfitId) {
         return defaultCap;

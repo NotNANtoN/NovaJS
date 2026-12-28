@@ -14,6 +14,15 @@ import {
 } from '../communication/player_identity';
 import { buyFuel, clampFuel, isInhabitedStellar, isVellosHullId, refuelsOnLanding } from './fuel';
 import {
+    getVellosOutfitPurchaseRejection,
+    hasCreateDartCapability,
+    isVellosDartAmmoOutfitId,
+    isVellosPersistentLicenseId,
+    VELLOS_CREATE_DART_ID,
+    VELLOS_CREATE_DART_INITIAL_CHARGES,
+    VELLOS_DART_AMMO_OUTFIT_ID,
+} from './vellos_disciplines';
+import {
     ArmorComponent,
     computeLandedRepairedHealth,
     IonizationComponent,
@@ -1115,7 +1124,7 @@ export class CombatAuthority {
         if (this.retired) return;
         const preservedVellos = isArenaMode(this.state)
             ? [...this.installedOutfits.entries()].filter(
-                ([id, count]) => id.startsWith('conquest:vellos_') && count > 0,
+                ([id, count]) => isVellosPersistentLicenseId(id) && count > 0,
             )
             : [];
         this.balance.shipId = hull.id;
@@ -2270,7 +2279,7 @@ export class CombatLedger {
                 }
                 const carriedVellos = conquest
                     ? [...authority.installedOutfits.entries()].filter(
-                        ([id, count]) => id.startsWith('conquest:vellos_') && count > 0,
+                        ([id, count]) => isVellosPersistentLicenseId(id) && count > 0,
                     )
                     : [];
                 authority.balance.shipId = shipItem.id;
@@ -2331,10 +2340,19 @@ export class CombatLedger {
                         ? (authority.installedOutfits.get(outfit.id) ?? 0)
                         : (inventory.get(outfit.id) ?? 0));
                 if (request.action === 'buy') {
-                    assert(
-                        !(conquest && isVellosHullId(hull.id) && !outfit.id.startsWith('conquest:vellos_')),
-                        'Vell-os psychic projections cannot mount physical ship hardware',
-                    );
+                    const vellosRejection = getVellosOutfitPurchaseRejection({
+                        outfitId: outfit.id,
+                        hullId: hull.id,
+                        hull,
+                        installedCounts: effectiveShopInventory,
+                        installedDetails: installed.map(([data, count]) => ({
+                            id: data.id,
+                            count,
+                            weapons: data.weapons,
+                        })),
+                        arenaMode: conquest,
+                    });
+                    assert(!vellosRejection, vellosRejection ?? 'Outfit unavailable');
                     const flags = outfit.flags ?? 0;
                     assert(
                         qty === 1 || (flags & 0x0010) === 0,
@@ -2404,10 +2422,27 @@ export class CombatLedger {
                     if (isAmmoOutfit) {
                         authority.balance.ammo[outfit.id] = (flags & 0x0010) === 0 ? held + qty : held;
                     } else if ((flags & 0x0010) === 0) {
-                        authority.installedOutfits.set(
-                            outfit.id,
-                            (authority.installedOutfits.get(outfit.id) ?? 0) + qty,
+                        const nextCount = (authority.installedOutfits.get(outfit.id) ?? 0) + qty;
+                        authority.installedOutfits.set(outfit.id, nextCount);
+                        if (isVellosDartAmmoOutfitId(outfit.id)) {
+                            authority.balance.ammo[VELLOS_DART_AMMO_OUTFIT_ID] = nextCount;
+                            authority.bayResetEpoch++;
+                        }
+                    }
+                    if (isAmmoOutfit && isVellosDartAmmoOutfitId(outfit.id)) {
+                        authority.bayResetEpoch++;
+                    }
+                    if (outfit.id === VELLOS_CREATE_DART_ID && (flags & 0x0010) === 0) {
+                        const seededCharges = Math.max(
+                            authority.balance.ammo[VELLOS_DART_AMMO_OUTFIT_ID] ?? 0,
+                            authority.installedOutfits.get(VELLOS_DART_AMMO_OUTFIT_ID) ?? 0,
+                            VELLOS_CREATE_DART_INITIAL_CHARGES,
                         );
+                        authority.balance.ammo[VELLOS_DART_AMMO_OUTFIT_ID] = seededCharges;
+                        if (!ammoIds.has(VELLOS_DART_AMMO_OUTFIT_ID)) {
+                            authority.installedOutfits.set(VELLOS_DART_AMMO_OUTFIT_ID, seededCharges);
+                        }
+                        authority.bayResetEpoch++;
                     }
                 } else {
                     const totalRefund = effectiveArenaOutfitSellRefund(outfit, conquest) * qty;
@@ -2415,12 +2450,27 @@ export class CombatLedger {
                     if (isAmmoOutfit) {
                         assert(held >= qty && ((outfit.flags ?? 0) & 0x0008) === 0, 'Cannot sell ammo');
                         authority.balance.ammo[outfit.id] = held - qty;
+                        if (isVellosDartAmmoOutfitId(outfit.id)) {
+                            authority.bayResetEpoch++;
+                        }
                     } else {
                         assert(conquest && held >= qty && ((outfit.flags ?? 0) & 0x0008) === 0, 'Cannot sell outfit');
                         if (held - qty <= 0) {
                             authority.installedOutfits.delete(outfit.id);
                         } else {
                             authority.installedOutfits.set(outfit.id, held - qty);
+                        }
+                        if (isVellosDartAmmoOutfitId(outfit.id)) {
+                            authority.balance.ammo[VELLOS_DART_AMMO_OUTFIT_ID] = Math.max(0, held - qty);
+                            authority.bayResetEpoch++;
+                        }
+                        if (
+                            outfit.id === VELLOS_CREATE_DART_ID
+                            && !hasCreateDartCapability(authority.installedOutfits, hull.id)
+                        ) {
+                            authority.balance.ammo[VELLOS_DART_AMMO_OUTFIT_ID] = 0;
+                            authority.installedOutfits.delete(VELLOS_DART_AMMO_OUTFIT_ID);
+                            authority.bayResetEpoch++;
                         }
                     }
                     credits += totalRefund;

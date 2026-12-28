@@ -15,6 +15,7 @@ import {
     resolveMegaPlanetaryHubKey,
 } from './mega_system_layout';
 import type { CargoHold } from './player_state';
+import { VELLOS_ASTRAL_VEIL_ID } from './vellos_disciplines';
 
 export const ConquestCargoRarityCodec = t.union([
     t.literal('common'),
@@ -767,6 +768,9 @@ export function isCloakOutfitData(outfit: {
     if (typeof outfit.cloak === 'boolean') {
         return outfit.cloak;
     }
+    if (outfit.id === VELLOS_ASTRAL_VEIL_ID) {
+        return true;
+    }
     const lowerName = (outfit.name ?? '').toLowerCase();
     return lowerName.includes('cloak') && !lowerName.includes('scanner');
 }
@@ -780,7 +784,7 @@ export function effectiveArenaOutfitPrice(
     },
     arenaMode: boolean,
 ): number {
-    if (arenaMode && isCloakOutfitData(outfit)) {
+    if (arenaMode && isCloakOutfitData(outfit) && !outfit.id?.startsWith('conquest:')) {
         return ARENA_CLOAK_BASE_PRICE_CR;
     }
     return Math.max(0, Math.floor(outfit.price));

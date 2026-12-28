@@ -8,6 +8,14 @@ import { ncbTestContext } from "./ncb_runtime";
 import { getMegaHubSpec, MEGA_OUTPOST_UTILITY_OUTFITS } from "./mega_system_hubs";
 import type { PlayerState } from "./player_state";
 import { meetsRequire } from "./contribute";
+import {
+    hasCreateDartCapability,
+    isVellosPersistentLicenseId,
+    VELLOS_ASTRAL_VEIL_ID,
+    VELLOS_CREATE_DART_ID,
+    VELLOS_MATTER_SIEVE_ID,
+    VELLOS_SHIELD_CLARITY_ID,
+} from "./vellos_disciplines";
 
 type PurchaseData = Pick<ShipData | OutfitData, "techLevel" | "availabilityNCB">
     & {
@@ -263,14 +271,19 @@ const MINING_WEAPON_OUTFIT_NUMS = new Set<number>([270]);
 
 export function classifyOutfitCategory(item: PurchaseData): Exclude<OutfitCategory, 'all'> {
     const id = item.id ?? '';
-    if (id === 'conquest:shield_overcharger' || id === 'conquest:hull_nanites') {
+    if (item.weapons && Object.keys(item.weapons).length > 0) {
+        return 'weapons';
+    }
+    if (
+        id === 'conquest:shield_overcharger'
+        || id === 'conquest:hull_nanites'
+        || id === VELLOS_SHIELD_CLARITY_ID
+        || id === VELLOS_ASTRAL_VEIL_ID
+    ) {
         return 'defenses';
     }
     if (id.startsWith('conquest:')) {
         return 'upgrades';
-    }
-    if (item.weapons && Object.keys(item.weapons).length > 0) {
-        return 'weapons';
     }
     const bareNum = numericResourceId(id);
     if (WEAPON_OR_AMMO_OUTFIT_NUMS.has(bareNum)) {
@@ -291,12 +304,13 @@ export function classifyOutfitCategory(item: PurchaseData): Exclude<OutfitCatego
 export function classifyWeaponSubcategory(
     item: PurchaseData,
 ): Exclude<WeaponSubcategory, 'all'> {
-    const bareNum = numericResourceId(item.id ?? '');
+    const id = item.id ?? '';
+    const bareNum = numericResourceId(id);
     const lowerName = (item.name ?? '').toLowerCase();
     if (MINING_WEAPON_OUTFIT_NUMS.has(bareNum) || lowerName.includes('mining')) {
         return 'mining';
     }
-    if (FIGHTER_BAY_OUTFIT_NUMS.has(bareNum) || lowerName.includes('bay')) {
+    if (id === VELLOS_CREATE_DART_ID || FIGHTER_BAY_OUTFIT_NUMS.has(bareNum) || lowerName.includes('bay')) {
         return 'bays';
     }
     if (
@@ -325,20 +339,22 @@ export function classifyUpgradeSubcategory(
     const id = item.id ?? '';
     const lowerName = (item.name ?? '').toLowerCase();
     if (
-        id.startsWith('conquest:vellos_')
+        isVellosPersistentLicenseId(id)
         || lowerName.includes('license')
-        || lowerName.includes('attunement')
+        || (lowerName.includes('attunement') && !id.startsWith('conquest:vellos_'))
     ) {
         return 'licenses';
     }
     if (
         id === 'conquest:mining_tractor'
         || id === 'conquest:seismic_drill'
+        || id === VELLOS_MATTER_SIEVE_ID
         || item.cargoScoop
         || lowerName.includes('mining')
         || lowerName.includes('tractor')
         || lowerName.includes('drill')
         || lowerName.includes('scoop')
+        || lowerName.includes('matter-sieve')
     ) {
         return 'mining';
     }
@@ -475,7 +491,13 @@ function isConquestPurchaseAvailable(
                 // Wild Geese Lightning 191) are cleanly purchasable.
                 return hub.shipNums.has(bareNum);
             }
-            if (!hub.hasOutfitter || planet.hasOutfitter === false || (item.price ?? 0) <= 0) {
+            if (!hub.hasOutfitter || planet.hasOutfitter === false) {
+                return false;
+            }
+            if (bareNum === 226) {
+                return hub.allowsVellos && hasCreateDartCapability(outfits as ReadonlyMap<string, number | { count: number }> | undefined);
+            }
+            if ((item.price ?? 0) <= 0) {
                 return false;
             }
             if (!Number.isFinite(bareNum)) {
@@ -501,6 +523,9 @@ function isConquestPurchaseAvailable(
                 return requiredLicenses.some(lic => hasInstalledOutfit(outfits, lic));
             }
             return CONQUEST_SOL_SHIPS.has(bareNum) || CONQUEST_AURORA_SHIPS.has(bareNum);
+        }
+        if (bareNum === 226) {
+            return hasCreateDartCapability(outfits as ReadonlyMap<string, number | { count: number }> | undefined);
         }
         if ((item.price ?? 0) <= 0) return false;
         if (!Number.isFinite(bareNum)) {
@@ -530,6 +555,9 @@ function isConquestPurchaseAvailable(
         return (onAurora ? CONQUEST_AURORA_SHIPS : CONQUEST_SOL_SHIPS).has(bareNum);
     }
 
+    if (bareNum === 226) {
+        return !onAurora && hasCreateDartCapability(outfits as ReadonlyMap<string, number | { count: number }> | undefined);
+    }
     if ((item.price ?? 0) <= 0) return false;
     if (!Number.isFinite(bareNum)) {
         return (item.displayWeight === undefined || item.displayWeight > 0)

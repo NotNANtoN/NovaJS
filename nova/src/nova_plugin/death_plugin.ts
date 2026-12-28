@@ -53,6 +53,7 @@ import { variantIndexForCatalog } from './system_variants';
 import { GameDataResource } from './game_data_resource';
 import { framesToMilliseconds } from 'novaparse/src/parsers/Constants';
 import { DestructionStartedComponent } from './destruction_state';
+import { isVellosPersistentLicenseId, VELLOS_MATTER_SIEVE_ID } from './vellos_disciplines';
 import {
     BASIC_ESCAPE_POD_SHIP_ID,
     ESCAPE_POD_RETAIL_MESSAGE,
@@ -163,7 +164,11 @@ export function computeUnshieldedTargetArmorDamage(
             ) {
                 asteroidBonus *= 1.5;
             }
-            const drillCount = shooterOutfits?.get('conquest:seismic_drill')?.count ?? 0;
+            const drillCount = Math.min(
+                3,
+                (shooterOutfits?.get('conquest:seismic_drill')?.count ?? 0)
+                    + (shooterOutfits?.get(VELLOS_MATTER_SIEVE_ID)?.count ?? 0),
+            );
             if (drillCount > 0) {
                 asteroidBonus *= (1 + 1.5 * drillCount);
             }
@@ -1171,11 +1176,11 @@ function resolvePlayerRespawn(
                     ? (authority.retired
                         ? []
                         : [...authority.installedOutfits.entries()]
-                            .filter(([id, count]) => id.startsWith('conquest:vellos_') && count > 0)
+                            .filter(([id, count]) => isVellosPersistentLicenseId(id) && count > 0)
                             .map(([id, count]) => [id, { count }] as [string, { count: number }]))
                     : (currentOutfits
                         ? [...currentOutfits.entries()]
-                            .filter(([id, val]) => id.startsWith('conquest:vellos_') && val.count > 0)
+                            .filter(([id, val]) => isVellosPersistentLicenseId(id) && val.count > 0)
                         : []))
                 : [];
             const recovery = recoverPilotAfterEscapePod(

@@ -18,8 +18,14 @@ import {
 import { isArenaMode } from '../nova_plugin/conquest_config';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
 import { loadFleetCargoCapacity } from '../nova_plugin/escort_terms';
-import { isVellosHullId } from '../nova_plugin/fuel';
 import { OutfitsState } from '../nova_plugin/outfit_plugin';
+import {
+    getVellosOutfitPurchaseRejection,
+    hasCreateDartCapability,
+    VELLOS_CREATE_DART_ID,
+    VELLOS_CREATE_DART_INITIAL_CHARGES,
+    VELLOS_DART_AMMO_OUTFIT_ID,
+} from '../nova_plugin/vellos_disciplines';
 import { setCargoCapacity } from '../nova_plugin/player_state';
 import {
     classifyOutfitCategory,
@@ -426,15 +432,27 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
     }
 
     private vellosHardwareRejection(outfit: OutfitData): BuyRejection | undefined {
-        if (
-            this.playerState
-            && isArenaMode(this.playerState)
-            && isVellosHullId(this.shipData?.id ?? this.playerState.shipId)
-            && !outfit.id.startsWith('conquest:vellos_')
-        ) {
+        if (!this.playerState) {
+            return undefined;
+        }
+        const hullId = this.shipData?.id ?? this.playerState.shipId;
+        const installedDetails = [...this.outfits.entries()].map(([id, count]) => ({
+            id,
+            count,
+            weapons: (this.outfitDataMap.get(id) ?? this.gameData.data.Outfit.getCached(id))?.weapons,
+        }));
+        const reason = getVellosOutfitPurchaseRejection({
+            outfitId: outfit.id,
+            hullId,
+            hull: this.shipData,
+            installedCounts: this.outfits,
+            installedDetails,
+            arenaMode: isArenaMode(this.playerState),
+        });
+        if (reason) {
             return {
-                feedback: 'Vell-os psychic projections cannot mount physical ship hardware.',
-                warn: `Vell-os hull ${this.shipData?.id ?? this.playerState.shipId} cannot mount physical outfit ${outfit.id}.`,
+                feedback: reason,
+                warn: `Hull ${hullId} cannot purchase outfit ${outfit.id}: ${reason}`,
             };
         }
         return undefined;
@@ -745,6 +763,16 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                             outfit.id,
                             this.authoritativeOutfitCount(outfit.id, currentCount + 1, txResult),
                         );
+                        if (outfit.id === VELLOS_CREATE_DART_ID) {
+                            const seeded = Math.max(
+                                this.getOutfitCount(VELLOS_DART_AMMO_OUTFIT_ID),
+                                VELLOS_CREATE_DART_INITIAL_CHARGES,
+                            );
+                            this.setOutfitCount(
+                                VELLOS_DART_AMMO_OUTFIT_ID,
+                                this.authoritativeOutfitCount(VELLOS_DART_AMMO_OUTFIT_ID, seeded, txResult),
+                            );
+                        }
                     }
                     await this.runOutfitSetExpression(outfit.onPurchase, outfit);
                     boughtCount++;
@@ -870,6 +898,15 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                         id,
                         this.authoritativeOutfitCount(id, currentCount - 1, txResult),
                     );
+                    if (
+                        id === VELLOS_CREATE_DART_ID
+                        && !hasCreateDartCapability(this.outfits, this.shipData?.id ?? this.playerState?.shipId)
+                    ) {
+                        this.setOutfitCount(
+                            VELLOS_DART_AMMO_OUTFIT_ID,
+                            this.authoritativeOutfitCount(VELLOS_DART_AMMO_OUTFIT_ID, 0, txResult),
+                        );
+                    }
                     await this.runOutfitSetExpression(outfit.onSell, outfit);
                     soldCount++;
                 }

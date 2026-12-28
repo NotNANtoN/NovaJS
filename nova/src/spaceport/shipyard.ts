@@ -20,6 +20,7 @@ import {
 } from '../nova_plugin/fire_sync';
 import { makeShip } from '../nova_plugin/make_ship';
 import { OutfitsState, OutfitsStateComponent, outfitsStateFromRecord } from '../nova_plugin/outfit_plugin';
+import { isVellosPersistentLicenseId } from '../nova_plugin/vellos_disciplines';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { PlayerStateComponent, setCargoCapacity } from '../nova_plugin/player_state';
 import { ShipDataComponent } from '../nova_plugin/ship_plugin';
@@ -334,7 +335,7 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
         // and granting the Javelin's full T1/T0 weave.
         const baseOutfits = outfitsStateFromRecord(selection.outfits);
         for (const [id, val] of previousOutfits ?? []) {
-            if (id.startsWith('conquest:vellos_') && val.count > 0) {
+            if (isVellosPersistentLicenseId(id) && val.count > 0) {
                 baseOutfits.set(id, { count: val.count });
             }
         }

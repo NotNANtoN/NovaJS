@@ -56,6 +56,7 @@ import { ServerReconciliationResource } from './server_reconciliation';
 import { SoundEvent } from './sound_event';
 import { isStellarTargetable } from './stellar_visibility';
 import { SystemIdResource } from './system_id_resource';
+import { VELLOS_MATTER_SIEVE_ID } from './vellos_disciplines';
 
 /** Orbital harvest range margin beyond a planet's radius, in engine units. */
 export const HARVEST_ORBIT_MARGIN = 220;
@@ -257,11 +258,18 @@ export function planetaryHarvestMaxRange(planetRadius: number): number {
 export function harvestIntervalMs(outfits?: OutfitsState, veinMultiplier = 1): number {
     let interval = HARVEST_BASE_INTERVAL_MS;
     if (outfits) {
-        const tractorCount = Math.min(4, Math.max(0, Math.floor(outfits.get('conquest:mining_tractor')?.count ?? 0)));
+        const sieveCount = Math.min(3, Math.max(0, Math.floor(outfits.get(VELLOS_MATTER_SIEVE_ID)?.count ?? 0)));
+        const tractorCount = Math.min(
+            4,
+            Math.max(0, Math.floor(outfits.get('conquest:mining_tractor')?.count ?? 0)) + sieveCount,
+        );
         if (tractorCount > 0) {
             interval *= Math.pow(0.92, tractorCount);
         }
-        const drillCount = Math.min(3, Math.max(0, Math.floor(outfits.get('conquest:seismic_drill')?.count ?? 0)));
+        const drillCount = Math.min(
+            3,
+            Math.max(0, Math.floor(outfits.get('conquest:seismic_drill')?.count ?? 0)) + sieveCount,
+        );
         if (drillCount > 0) {
             interval *= Math.pow(0.84, drillCount);
         }

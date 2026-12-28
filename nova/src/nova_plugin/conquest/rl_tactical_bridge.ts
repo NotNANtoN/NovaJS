@@ -43,6 +43,14 @@ import { OutfitsState } from '../outfit_plugin';
 import type { PlanetaryVeinReserveState } from '../planetary_harvest_plugin';
 import { disengageShip } from '../ship_actions';
 import { BAY_WEAPON_FIGHTER_OUTFIT } from '../weapon_plugin';
+import {
+    getVellosOutfitPurchaseRejection,
+    isVellosPersistentLicenseId,
+    VELLOS_CREATE_DART_ID,
+    VELLOS_CREATE_DART_INITIAL_CHARGES,
+    VELLOS_DART_AMMO_OUTFIT_ID,
+    VELLOS_PSYCHIC_DISCIPLINE_IDS,
+} from '../vellos_disciplines';
 import { WeaponsState } from '../weapons_state';
 import { resolveBotShipData } from './bot_spawning';
 import {
@@ -580,8 +588,15 @@ function discoverMegaHubOutfits(
         if (seen.has(id)) return;
         seen.add(id);
         if (soldThisDock?.has(id)) return; // Zero buy-sell churn guarantee!
-        // Exact human parity (combat_resources.ts:1844): Vell-os hulls cannot mount physical hardware.
-        if (isVellosHull && !id.startsWith('conquest:vellos_')) return;
+        // Exact human parity (combat_resources.ts): Vell-os hulls cannot mount physical hardware,
+        // physical hulls cannot channel Vell-os psychic disciplines, and Javelins cannot duplicate native weapons.
+        if (getVellosOutfitPurchaseRejection({
+            outfitId: id,
+            hullId: curShip?.id,
+            hull: curShip,
+            installedCounts: owned,
+            arenaMode: true,
+        })) return;
         if (ammoAndFighters.has(id)) return;
         const data = gameData.data.Outfit.getCached?.(id);
         if (!data || !sameResourceId(data.id, id)) return;
@@ -602,7 +617,7 @@ function discoverMegaHubOutfits(
         const sc = boost
             + (data.isEscapePod || id === 'nova:188' ? 100 : 0)
             + (isCloak ? 90 : 0)
-            + (id.startsWith('conquest:vellos_') ? 95 : 0)
+            + (isVellosPersistentLicenseId(id) ? 95 : 0)
             + (hasWeapon ? 45 : 0)
             + ((data.physics.freeMass ?? 0) < 0 ? 35 : 0)
             + Math.min(40, price / 20_000);
@@ -625,6 +640,11 @@ function discoverMegaHubOutfits(
         if (!hasJavLic && curTier < 7) consider('conquest:vellos_javelin_license', 75);
         if (!hasArrLic && curTier < 6) consider('conquest:vellos_arrow_license', 65);
         if (!hasArrLic && curTier < 4) consider('conquest:vellos_dart_license', 60);
+        if (isVellosHull) {
+            for (const disciplineId of VELLOS_PSYCHIC_DISCIPLINE_IDS) {
+                consider(disciplineId, 60);
+            }
+        }
     }
     // 2. Hub-exclusive faction outfits
     for (const num of hub.outfitNums) consider(`nova:${num}`, 50);
@@ -682,7 +702,7 @@ function discoverMegaHubSellCandidates(
     const out: UnifiedShopSellCandidate[] = [];
     for (const [oid, cnt] of counts) {
         if (cnt <= 0 || boughtThisDock.has(oid) || ammoAndFighters.has(oid)) continue;
-        if (oid.startsWith('conquest:vellos_') || oid === 'nova:188') continue;
+        if (isVellosPersistentLicenseId(oid) || oid === 'nova:188') continue;
         const data = gameData.data.Outfit.getCached?.(oid);
         if (!data || !sameResourceId(data.id, oid)) continue;
         // Exact human parity (combat_resources.ts:1898): forbid OUTFIT_FLAG_CANT_SELL (0x0008)
@@ -1041,7 +1061,7 @@ export function buyBotUpgradesWithUnifiedShopper(params: {
                     const preserved: Record<string, number> = {};
                     if (botState.ownedOutfits) {
                         for (const [k, v] of Object.entries(botState.ownedOutfits)) {
-                            if (k.startsWith('conquest:vellos_') && v > 0) preserved[k] = v;
+                            if (isVellosPersistentLicenseId(k) && v > 0) preserved[k] = v;
                         }
                     }
                     if (choice.ship.id === 'nova:175') {
@@ -1086,12 +1106,18 @@ export function buyBotUpgradesWithUnifiedShopper(params: {
                 botState.gatheredCredits -= price;
                 const nextOwned = { ...(botState.ownedOutfits ?? {}) };
                 nextOwned[choice.outfit.id] = (nextOwned[choice.outfit.id] ?? 0) + 1;
+                if (choice.outfit.id === VELLOS_CREATE_DART_ID) {
+                    nextOwned[VELLOS_DART_AMMO_OUTFIT_ID] = Math.max(
+                        nextOwned[VELLOS_DART_AMMO_OUTFIT_ID] ?? 0,
+                        VELLOS_CREATE_DART_INITIAL_CHARGES,
+                    );
+                }
                 botState.ownedOutfits = nextOwned;
                 boughtThisDock.add(choice.outfit.id);
                 outfitsBought++;
                 // Unlocking a Vell-os attunement license on Earth makes the Dart/Arrow/Javelin
                 // immediately free to manifest on the very next click in this same dock.
-                if (choice.outfit.id.startsWith('conquest:vellos_')) {
+                if (isVellosPersistentLicenseId(choice.outfit.id)) {
                     hullUpgraded = false;
                     maxIter = Math.min(maxIter + 1, maxPurchases + 2);
                 }
@@ -1215,7 +1241,7 @@ export function buyBotUpgradesAtMegaHubHeuristic(params: {
                 const preserved: Record<string, number> = {};
                 if (botState.ownedOutfits) {
                     for (const [k, v] of Object.entries(botState.ownedOutfits)) {
-                        if (k.startsWith('conquest:vellos_') && v > 0) preserved[k] = v;
+                        if (isVellosPersistentLicenseId(k) && v > 0) preserved[k] = v;
                     }
                 }
                 if (bestShip.ship.id === 'nova:175') {
@@ -1251,7 +1277,7 @@ export function buyBotUpgradesAtMegaHubHeuristic(params: {
             && botState.gatheredCredits >= nextHullCost * saveFrac;
         let ownedNonPod = 0;
         for (const [oid, cnt] of Object.entries(botState.ownedOutfits ?? {})) {
-            if (cnt > 0 && oid !== 'nova:188' && !oid.startsWith('conquest:vellos_')) {
+            if (cnt > 0 && oid !== 'nova:188' && !isVellosPersistentLicenseId(oid)) {
                 ownedNonPod += cnt;
             }
         }
@@ -1262,7 +1288,7 @@ export function buyBotUpgradesAtMegaHubHeuristic(params: {
             const entry = hubOut.outfits[i]!;
             const od = entry.outfit;
             if (boughtThisDock.has(od.id) && !od.weapons) continue;
-            const isVellosLic = od.id.startsWith('conquest:vellos_');
+            const isVellosLic = isVellosPersistentLicenseId(od.id);
             const isPrioritySpecial = isVellosLic
                 || isCloakOutfitData(od)
                 || od.isEscapePod
@@ -1288,10 +1314,16 @@ export function buyBotUpgradesAtMegaHubHeuristic(params: {
         botState.gatheredCredits -= price;
         const nextOwned = { ...(botState.ownedOutfits ?? {}) };
         nextOwned[pickedOutfit.id] = (nextOwned[pickedOutfit.id] ?? 0) + 1;
+        if (pickedOutfit.id === VELLOS_CREATE_DART_ID) {
+            nextOwned[VELLOS_DART_AMMO_OUTFIT_ID] = Math.max(
+                nextOwned[VELLOS_DART_AMMO_OUTFIT_ID] ?? 0,
+                VELLOS_CREATE_DART_INITIAL_CHARGES,
+            );
+        }
         botState.ownedOutfits = nextOwned;
         boughtThisDock.add(pickedOutfit.id);
         outfitsBought++;
-        if (pickedOutfit.id.startsWith('conquest:vellos_')) {
+        if (isVellosPersistentLicenseId(pickedOutfit.id)) {
             hullUpgraded = false;
             maxIter = Math.min(maxIter + 1, maxPurchases + 2);
         }
