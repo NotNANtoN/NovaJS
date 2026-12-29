@@ -129,7 +129,8 @@ async function shutdown(signal: 'SIGINT' | 'SIGTERM') {
         }
         await Promise.race([
             flushOnlinePilotsForShutdown(world, playerStore)
-                .then(() => Promise.all([playerStore.flush(), arenaStateStore.flush()])),
+                .then(() => Promise.all([playerStore.flush(), arenaStateStore.flush()]))
+                .then(() => Promise.all([playerStore.close(), arenaStateStore.close()])),
             new Promise<never>((_, reject) => {
                 timeout = setTimeout(() => {
                     reject(new Error('Timed out flushing player/arena data'));
@@ -141,6 +142,9 @@ async function shutdown(signal: 'SIGINT' | 'SIGTERM') {
     } finally {
         try {
             bunServer?.stop(true);
+        } catch {}
+        try {
+            await Promise.all([playerStore.close(), arenaStateStore.close()]);
         } catch {}
         try {
             novaParseWorker?.terminate();

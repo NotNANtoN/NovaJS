@@ -1,8 +1,14 @@
+import { Database, type Statement } from 'bun:sqlite';
 import * as crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import * as t from 'io-ts';
+import {
+    checkpointAndCloseDatabase,
+    openWalSqliteDatabase,
+    resolveSqliteStorePaths,
+} from './sqlite_store_util';
 import {
     clonePlanetHangar,
     clonePlayerState,
@@ -34,6 +40,7 @@ import { ALL_REALM_MODES, normalizeRealmMode, type RealmGameMode } from '../nova
 const PLAYER_DATA_DIRECTORY = 'NovaJS-data';
 const PLAYER_DATA_FILE = 'players.json';
 const PLAYER_SAVE_DEBOUNCE_MS = 1_500;
+const PLAYER_STORE_SCHEMA_VERSION = '1';
 export const MAX_PLAYER_SNAPSHOTS = 10;
 
 /**
@@ -168,10 +175,10 @@ export class PlayerDataFileQuarantinedError extends Error {
 }
 
 /**
- * Debounced JSON persistence for player state.
+ * SQLite WAL-backed persistence for player state with a hot in-memory cache
+ * and debounced dirty-key row-level transactions.
  *
- * The file is replaced with rename(2) after every debounce window. The
- * in-memory map is keyed by the client-provided persistent token; transport
+ * The in-memory map is keyed by the client-provided persistent token; transport
  * peer IDs are tracked separately and are never written as player identity.
  */
 function cloneInstalledOutfitsRecord(
@@ -187,9 +194,122 @@ function cloneInstalledOutfitsRecord(
     return out;
 }
 
+type DecodedPlayerRecordResult =
+    | { kind: 'valid'; player: StoredPlayer }
+    | { kind: 'quarantined'; reason: 'future-schema' | 'invalid-record'; raw: unknown };
+
+function decodeStoredPlayerRecord(token: string, value: unknown): DecodedPlayerRecordResult {
+    const pilotRef = publicPilotId(token);
+    const migration = migratePlayerRecord(value);
+    if (migration.kind === 'future') {
+        console.error(`Quarantining player record '${pilotRef}': `
+            + `schema version ${migration.version} is newer than `
+            + `${CURRENT_PLAYER_RECORD_SCHEMA_VERSION}`);
+        return { kind: 'quarantined', reason: 'future-schema', raw: value };
+    }
+    if (migration.kind === 'invalid-version'
+        || !migration.value
+        || typeof migration.value !== 'object'
+        || Array.isArray(migration.value)) {
+        console.warn(`Quarantining invalid player record '${pilotRef}'`);
+        return { kind: 'quarantined', reason: 'invalid-record', raw: value };
+    }
+    const migrated = migration.value as Record<string, unknown>;
+    const snapshots: PlayerSnapshot[] = [];
+    if (Array.isArray(migrated.snapshots)) {
+        for (const [index, snapshot] of migrated.snapshots.entries()) {
+            const decodedSnapshot = PlayerSnapshotCodec.decode(snapshot);
+            if (decodedSnapshot._tag === 'Right') {
+                snapshots.push(cloneSnapshot(decodedSnapshot.right));
+            } else {
+                console.warn(`Dropping invalid snapshot ${index} `
+                    + `from player record '${pilotRef}'`);
+            }
+        }
+    }
+    const decoded = StoredPlayerCodec.decode({
+        ...migrated,
+        snapshots: Array.isArray(migrated.snapshots)
+            ? snapshots
+            : migrated.snapshots,
+    });
+    if (decoded._tag === 'Right') {
+        return { kind: 'valid', player: normalizePlayer(decoded.right) };
+    }
+    console.warn(`Quarantining invalid player record '${pilotRef}'`);
+    return { kind: 'quarantined', reason: 'invalid-record', raw: value };
+}
+
+function toSafeInteger(value: number | undefined): number {
+    if (value === undefined || !Number.isFinite(value)) {
+        return 0;
+    }
+    return Math.trunc(value);
+}
+
+function initializePlayerSchema(db: Database): void {
+    db.exec(`
+        CREATE TABLE IF NOT EXISTS store_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS players (
+            token TEXT PRIMARY KEY,
+            pilot_name TEXT NOT NULL,
+            public_id TEXT NOT NULL,
+            realm_mode TEXT NOT NULL,
+            credits INTEGER NOT NULL,
+            kills INTEGER NOT NULL,
+            schema_version INTEGER NOT NULL,
+            revision INTEGER NOT NULL,
+            saved_at INTEGER NOT NULL,
+            payload_json TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_players_realm_credits
+            ON players (realm_mode, credits DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_players_public_id
+            ON players (public_id);
+
+        CREATE TABLE IF NOT EXISTS quarantined_players (
+            token TEXT PRIMARY KEY,
+            raw_json TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            quarantined_at INTEGER NOT NULL
+        );
+    `);
+    db.run(
+        'INSERT OR IGNORE INTO store_meta (key, value) VALUES (?, ?)',
+        'schema_version',
+        PLAYER_STORE_SCHEMA_VERSION,
+    );
+}
+
+function bindPlayerUpsert(stmt: Statement, token: string, player: StoredPlayer): void {
+    stmt.run(
+        token,
+        player.pilotName || 'Unknown Pilot',
+        publicPilotId(token),
+        normalizeRealmMode(player.gameMode),
+        toSafeInteger(player.credits),
+        toSafeInteger(player.kills),
+        player.schemaVersion,
+        toSafeInteger(player.revision),
+        toSafeInteger(player.savedAt),
+        JSON.stringify(player),
+    );
+}
+
 export class PlayerStore implements PlayerStorePort {
     readonly filePath: string;
+    readonly dbPath: string;
     readonly ready: Promise<void>;
+    private readonly legacyJsonPath?: string;
+    private db?: Database;
+    private upsertPlayerStmt?: Statement;
+    private deletePlayerStmt?: Statement;
     private players = new Map<string, StoredPlayer>();
     // A flight save may rebase over combat-only revisions, never another
     // whole-state writer (reconnect, snapshot restore, or pilot replacement).
@@ -197,15 +317,20 @@ export class PlayerStore implements PlayerStorePort {
     private lastServerHoldsRevision = new Map<string, number>();
     private quarantinedPlayers = new Map<string, unknown>();
     private peerTokens = new Map<string, string>();
+    private dirtyTokens = new Set<string>();
+    private deletedTokens = new Set<string>();
     private saveTimer?: NodeJS.Timeout;
     private writePromise: Promise<void> = Promise.resolve();
-    private dirty = false;
     private fileQuarantined = false;
+    private closed = false;
     private snapshotSequence = 0;
 
     constructor(filePath = defaultPlayerDataPath(),
         private startingStateFactory?: StartingStateFactory) {
-        this.filePath = path.resolve(filePath);
+        const resolved = resolveSqliteStorePaths(filePath);
+        this.filePath = resolved.filePath;
+        this.dbPath = resolved.dbPath;
+        this.legacyJsonPath = resolved.legacyJsonPath;
         this.ready = this.load();
     }
 
@@ -226,16 +351,107 @@ export class PlayerStore implements PlayerStorePort {
     }
 
     private async load() {
-        await fs.mkdir(path.dirname(this.filePath), { recursive: true });
+        let db: Database;
+        try {
+            db = await openWalSqliteDatabase(this.dbPath);
+            initializePlayerSchema(db);
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            if (/not a database|malformed|corrupt/i.test(message)) {
+                this.fileQuarantined = true;
+                console.error(`Quarantining invalid player database '${this.dbPath}'`, error);
+                return;
+            }
+            throw error;
+        }
+        this.db = db;
+        this.upsertPlayerStmt = db.prepare(`
+            INSERT INTO players (
+                token, pilot_name, public_id, realm_mode, credits, kills,
+                schema_version, revision, saved_at, payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(token) DO UPDATE SET
+                pilot_name = excluded.pilot_name,
+                public_id = excluded.public_id,
+                realm_mode = excluded.realm_mode,
+                credits = excluded.credits,
+                kills = excluded.kills,
+                schema_version = excluded.schema_version,
+                revision = excluded.revision,
+                saved_at = excluded.saved_at,
+                payload_json = excluded.payload_json
+        `);
+        this.deletePlayerStmt = db.prepare('DELETE FROM players WHERE token = ?');
+
+        const playerCount = db
+            .query<{ count: number }>('SELECT COUNT(*) AS count FROM players')
+            .get()?.count ?? 0;
+        const quarantinedCount = db
+            .query<{ count: number }>('SELECT COUNT(*) AS count FROM quarantined_players')
+            .get()?.count ?? 0;
+        const migratedMarker = db
+            .query<{ value: string }>('SELECT value FROM store_meta WHERE key = ?')
+            .get('legacy_json_migrated_at');
+
+        if (playerCount === 0 && quarantinedCount === 0 && !migratedMarker && this.legacyJsonPath) {
+            const migrated = await this.migrateLegacyJson(db, this.legacyJsonPath);
+            if (migrated || this.fileQuarantined) {
+                return;
+            }
+        }
+
+        const rows = db
+            .query<{ token: string; payload_json: string }>(
+                'SELECT token, payload_json FROM players',
+            )
+            .all();
+        for (const row of rows) {
+            let parsed: unknown;
+            try {
+                parsed = JSON.parse(row.payload_json) as unknown;
+            } catch {
+                console.warn(`Quarantining invalid player record '${publicPilotId(row.token)}'`);
+                this.quarantinedPlayers.set(row.token, row.payload_json);
+                continue;
+            }
+            const decoded = decodeStoredPlayerRecord(row.token, parsed);
+            if (decoded.kind === 'valid') {
+                if (!this.dirtyTokens.has(row.token) && !this.deletedTokens.has(row.token)) {
+                    this.players.set(row.token, decoded.player);
+                }
+            } else {
+                this.quarantinedPlayers.set(row.token, decoded.raw);
+            }
+        }
+
+        const quarantinedRows = db
+            .query<{ token: string; raw_json: string }>(
+                'SELECT token, raw_json FROM quarantined_players',
+            )
+            .all();
+        for (const row of quarantinedRows) {
+            let parsed: unknown = row.raw_json;
+            try {
+                parsed = JSON.parse(row.raw_json) as unknown;
+            } catch {
+                // Keep raw string when stored quarantine payload is not valid JSON.
+            }
+            this.quarantinedPlayers.set(row.token, parsed);
+        }
+    }
+
+    private async migrateLegacyJson(db: Database, legacyJsonPath: string): Promise<boolean> {
         let serialized: string;
         try {
-            serialized = await fs.readFile(this.filePath, 'utf8');
+            serialized = await fs.readFile(legacyJsonPath, 'utf8');
         } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-                throw error;
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+                return false;
             }
-            await this.writeFile();
-            return;
+            throw error;
+        }
+        if (serialized.trim().length === 0) {
+            return false;
         }
 
         let raw: unknown;
@@ -245,61 +461,80 @@ export class PlayerStore implements PlayerStorePort {
             this.fileQuarantined = true;
             console.error(`Quarantining invalid player data file `
                 + `'${this.filePath}'`);
-            return;
+            return false;
         }
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
             this.fileQuarantined = true;
             console.error(`Quarantining invalid player data file `
                 + `'${this.filePath}'`);
-            return;
+            return false;
         }
 
+        const validEntries: Array<[string, StoredPlayer]> = [];
+        const quarantinedEntries: Array<{
+            token: string;
+            reason: 'future-schema' | 'invalid-record';
+            raw: unknown;
+        }> = [];
+
         for (const [token, value] of Object.entries(raw)) {
-            const pilotRef = publicPilotId(token);
-            const migration = migratePlayerRecord(value);
-            if (migration.kind === 'future') {
-                console.error(`Quarantining player record '${pilotRef}': `
-                    + `schema version ${migration.version} is newer than `
-                    + `${CURRENT_PLAYER_RECORD_SCHEMA_VERSION}`);
-                this.quarantinedPlayers.set(token, value);
-                continue;
-            }
-            if (migration.kind === 'invalid-version'
-                || !migration.value
-                || typeof migration.value !== 'object'
-                || Array.isArray(migration.value)) {
-                console.warn(`Quarantining invalid player record '${pilotRef}'`);
-                this.quarantinedPlayers.set(token, value);
-                continue;
-            }
-            const migrated = migration.value as Record<string, unknown>;
-            const snapshots: PlayerSnapshot[] = [];
-            if (Array.isArray(migrated.snapshots)) {
-                for (const [index, snapshot] of
-                    migrated.snapshots.entries()) {
-                    const decodedSnapshot =
-                        PlayerSnapshotCodec.decode(snapshot);
-                    if (decodedSnapshot._tag === 'Right') {
-                        snapshots.push(cloneSnapshot(decodedSnapshot.right));
-                    } else {
-                        console.warn(`Dropping invalid snapshot ${index} `
-                            + `from player record '${pilotRef}'`);
-                    }
-                }
-            }
-            const decoded = StoredPlayerCodec.decode({
-                ...migrated,
-                snapshots: Array.isArray(migrated.snapshots)
-                    ? snapshots
-                    : migrated.snapshots,
-            });
-            if (decoded._tag === 'Right') {
-                this.players.set(token, normalizePlayer(decoded.right));
+            const decoded = decodeStoredPlayerRecord(token, value);
+            if (decoded.kind === 'valid') {
+                validEntries.push([token, decoded.player]);
             } else {
-                console.warn(`Quarantining invalid player record '${pilotRef}'`);
-                this.quarantinedPlayers.set(token, value);
+                quarantinedEntries.push({
+                    token,
+                    reason: decoded.reason,
+                    raw: decoded.raw,
+                });
             }
         }
+
+        const upsertStmt = this.upsertPlayerStmt!;
+        const upsertQuarantinedStmt = db.prepare(`
+            INSERT OR REPLACE INTO quarantined_players (
+                token, raw_json, reason, quarantined_at
+            ) VALUES (?, ?, ?, ?)
+        `);
+        const upsertMetaStmt = db.prepare(
+            'INSERT OR REPLACE INTO store_meta (key, value) VALUES (?, ?)',
+        );
+        const migratedAt = Date.now();
+        const migrateTx = db.transaction(() => {
+            for (const [token, player] of validEntries) {
+                bindPlayerUpsert(upsertStmt, token, player);
+            }
+            for (const entry of quarantinedEntries) {
+                upsertQuarantinedStmt.run(
+                    entry.token,
+                    JSON.stringify(entry.raw),
+                    entry.reason,
+                    migratedAt,
+                );
+            }
+            upsertMetaStmt.run('legacy_json_migrated_at', String(migratedAt));
+            upsertMetaStmt.run('legacy_json_source', legacyJsonPath);
+        });
+        migrateTx();
+
+        for (const [token, player] of validEntries) {
+            if (!this.dirtyTokens.has(token) && !this.deletedTokens.has(token)) {
+                this.players.set(token, player);
+            }
+        }
+        for (const entry of quarantinedEntries) {
+            this.quarantinedPlayers.set(entry.token, entry.raw);
+        }
+
+        const archivePath = `${legacyJsonPath}.migrated.${migratedAt}`;
+        await fs.rename(legacyJsonPath, archivePath).catch(error => {
+            console.warn(
+                `Migrated legacy player store '${legacyJsonPath}' into '${this.dbPath}', `
+                + `but could not archive legacy JSON to '${archivePath}':`,
+                error,
+            );
+        });
+        return true;
     }
 
     async get(token: string): Promise<StoredPlayer | undefined> {
@@ -316,14 +551,14 @@ export class PlayerStore implements PlayerStorePort {
             this.assertWritable(token);
             if (!this.players.has(token)) {
                 this.players.set(token, initialPlayerState(starting));
-                this.scheduleSave();
+                this.markDirty(token);
             }
         }
         let player = this.players.get(token);
         if (!player) {
             player = initialPlayerState();
             this.players.set(token, player);
-            this.scheduleSave();
+            this.markDirty(token);
         }
         return clonePlayer(player);
     }
@@ -422,7 +657,7 @@ export class PlayerStore implements PlayerStorePort {
             revision: next,
         });
         this.lastWholeStateRevision.set(token, next);
-        this.scheduleSave();
+        this.markDirty(token);
         return next;
     }
 
@@ -447,7 +682,7 @@ export class PlayerStore implements PlayerStorePort {
         });
         this.lastWholeStateRevision.set(token, (previous?.revision ?? 0) + 1);
         this.lastServerHoldsRevision.delete(token);
-        this.scheduleSave();
+        this.markDirty(token);
     }
 
     async listAllPlayers(): Promise<Array<{ token: string; state: StoredPlayer }>> {
@@ -487,7 +722,7 @@ export class PlayerStore implements PlayerStorePort {
         });
         this.lastWholeStateRevision.set(token, nextRevision);
         this.lastServerHoldsRevision.delete(token);
-        this.scheduleSave();
+        this.markDirty(token);
         return nextRevision;
     }
 
@@ -564,7 +799,7 @@ export class PlayerStore implements PlayerStorePort {
         player.fuel = balance.fuel;
         player.shipId = balance.shipId;
         this.players.set(token, player);
-        this.scheduleSave();
+        this.markDirty(token);
         return player.revision;
     }
 
@@ -604,7 +839,7 @@ export class PlayerStore implements PlayerStorePort {
             ...player.snapshots,
             snapshot,
         ].slice(-MAX_PLAYER_SNAPSHOTS);
-        this.scheduleSave();
+        this.markDirty(token);
         return cloneSnapshot(snapshot);
     }
 
@@ -640,7 +875,7 @@ export class PlayerStore implements PlayerStorePort {
             ...player.snapshots,
             snapshot,
         ].slice(-MAX_PLAYER_SNAPSHOTS);
-        this.scheduleSave();
+        this.markDirty(token);
         return cloneSnapshot(snapshot);
     }
 
@@ -742,7 +977,7 @@ export class PlayerStore implements PlayerStorePort {
                 : { ship: restoredShip }),
         });
         this.lastWholeStateRevision.set(token, (player.revision ?? 0) + 1);
-        this.scheduleSave();
+        this.markDirty(token);
         return clonePlayer(this.players.get(token)!);
     }
 
@@ -791,17 +1026,23 @@ export class PlayerStore implements PlayerStorePort {
         return this.peerTokens.get(peerId);
     }
 
+    private markDirty(token: string) {
+        this.deletedTokens.delete(token);
+        this.dirtyTokens.add(token);
+        this.scheduleSave();
+    }
+
     private scheduleSave() {
-        this.dirty = true;
-        if (this.saveTimer !== undefined) {
+        if (this.saveTimer !== undefined || this.closed) {
             return;
         }
         this.saveTimer = setTimeout(() => {
             this.saveTimer = undefined;
             void this.flush().catch(error => {
-                console.error(`Failed to save player data to ${this.filePath}`, error);
+                console.error(`Failed to save player data to ${this.dbPath}`, error);
             });
         }, PLAYER_SAVE_DEBOUNCE_MS);
+        this.saveTimer.unref?.();
     }
 
     async flush() {
@@ -811,47 +1052,82 @@ export class PlayerStore implements PlayerStorePort {
                 clearTimeout(this.saveTimer);
                 this.saveTimer = undefined;
             }
-            if (!this.dirty) {
+            if (this.dirtyTokens.size === 0 && this.deletedTokens.size === 0) {
                 await this.writePromise;
-                if (!this.dirty) {
+                if (this.dirtyTokens.size === 0 && this.deletedTokens.size === 0) {
                     return;
                 }
                 continue;
             }
-            this.dirty = false;
-            const write = this.writePromise.then(() => this.writeFile());
+            const tokensToUpsert = [...this.dirtyTokens];
+            const tokensToDelete = [...this.deletedTokens];
+            this.dirtyTokens.clear();
+            this.deletedTokens.clear();
+            const write = this.writePromise.then(() =>
+                this.writeBatch(tokensToUpsert, tokensToDelete));
             this.writePromise = write.catch(() => {
-                this.dirty = true;
+                for (const token of tokensToUpsert) {
+                    if (!this.deletedTokens.has(token)) {
+                        this.dirtyTokens.add(token);
+                    }
+                }
+                for (const token of tokensToDelete) {
+                    if (!this.dirtyTokens.has(token)) {
+                        this.deletedTokens.add(token);
+                    }
+                }
             });
             await write;
         }
     }
 
-    private async writeFile() {
+    private async writeBatch(tokensToUpsert: string[], tokensToDelete: string[]) {
         if (this.fileQuarantined) {
             throw new PlayerDataFileQuarantinedError(this.filePath);
         }
-        await fs.mkdir(path.dirname(this.filePath), { recursive: true });
-        const records: Record<string, unknown> =
-            Object.fromEntries(this.quarantinedPlayers);
-        for (const [token, player] of this.players) {
-            records[token] = player;
+        if (this.closed || !this.db || !this.upsertPlayerStmt || !this.deletePlayerStmt) {
+            throw new Error(`PlayerStore '${this.dbPath}' is closed`);
         }
-        const contents = JSON.stringify(records) + '\n';
-        const temporaryPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
-        let renamed = false;
+        const upsertStmt = this.upsertPlayerStmt;
+        const deleteStmt = this.deletePlayerStmt;
+        const commitBatch = this.db.transaction(() => {
+            for (const token of tokensToUpsert) {
+                const player = this.players.get(token);
+                if (player) {
+                    bindPlayerUpsert(upsertStmt, token, player);
+                }
+            }
+            for (const token of tokensToDelete) {
+                deleteStmt.run(token);
+            }
+        });
+        commitBatch();
+    }
+
+    async close(): Promise<void> {
+        if (this.closed) {
+            return;
+        }
+        if (this.saveTimer !== undefined) {
+            clearTimeout(this.saveTimer);
+            this.saveTimer = undefined;
+        }
         try {
-            await fs.writeFile(temporaryPath, contents, {
-                encoding: 'utf8',
-                mode: 0o600,
-            });
-            await fs.rename(temporaryPath, this.filePath);
-            renamed = true;
+            await this.ready;
+            if (!this.fileQuarantined
+                && (this.dirtyTokens.size > 0 || this.deletedTokens.size > 0)) {
+                await this.flush();
+            } else {
+                await this.writePromise;
+            }
         } finally {
-            if (!renamed) {
-                await fs.rm(temporaryPath, { force: true }).catch(() => {
-                    // Cleanup must not replace the persistence failure.
-                });
+            this.closed = true;
+            const db = this.db;
+            this.db = undefined;
+            this.upsertPlayerStmt = undefined;
+            this.deletePlayerStmt = undefined;
+            if (db) {
+                checkpointAndCloseDatabase(db);
             }
         }
     }

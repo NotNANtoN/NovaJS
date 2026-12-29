@@ -1,4 +1,5 @@
 import 'jasmine';
+import { Database } from 'bun:sqlite';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -249,6 +250,76 @@ describe('ArenaStateStore and persistent FFA worlds', () => {
         expect(afterAdminReset.roster.every(b => b.tier === 0 && b.gatheredCredits === 0)).toBeTrue();
 
         await s2.rootWorld.removeAllPlugins();
-        await playerStore.flush();
+        await arenaStore3.close();
+        await arenaStore2.close();
+        await arenaStore1.close();
+        await playerStore.close();
+    });
+
+    it('migrates legacy arena_state.json once, writes only dirty realms, and checkpoints WAL on close()', async () => {
+        const filePath = path.join(tmpDir, 'arena_state.json');
+        const megaCtrl = new ConquestMatchController({ ruleset: 'ffa_mega' }, 1_000);
+        const conquestCtrl = new ConquestMatchController({ ruleset: 'conquest' }, 1_000);
+        const megaState = megaCtrl.exportPersistentState(2_000);
+        const conquestState = conquestCtrl.exportPersistentState(2_000);
+        conquestState.matchNumber = 7;
+
+        await fs.writeFile(filePath, JSON.stringify({
+            schemaVersion: megaState.schemaVersion,
+            realms: {
+                ffa_mega: megaState,
+                conquest: conquestState,
+            },
+        }), 'utf8');
+
+        const store = new ArenaStateStore(filePath);
+        await store.ready;
+        expect(store.filePath).toBe(filePath);
+        expect(store.dbPath).toBe(path.join(tmpDir, 'arena_state.sqlite'));
+        expect(store.getRealm('conquest')?.matchNumber).toBe(7);
+        expect(store.getRealm('ffa_mega')?.ruleset).toBe('ffa_mega');
+
+        // Legacy JSON was archived after atomic migration into SQLite.
+        const files = await fs.readdir(tmpDir);
+        expect(files).not.toContain('arena_state.json');
+        expect(files.some(f => f.startsWith('arena_state.json.migrated.'))).toBeTrue();
+
+        // Install an AFTER UPDATE audit trigger to prove saving only ffa_mega does not touch conquest row.
+        const auditDb = new Database(store.dbPath);
+        auditDb.exec(`
+            CREATE TABLE arena_update_audit (realm TEXT NOT NULL);
+            CREATE TRIGGER audit_arena_updates
+            AFTER UPDATE ON arena_realms
+            BEGIN
+                INSERT INTO arena_update_audit (realm) VALUES (NEW.realm);
+            END;
+        `);
+        auditDb.close();
+
+        const updatedMega = megaCtrl.exportPersistentState(9_000);
+        updatedMega.matchNumber = 3;
+        store.saveRealm('ffa_mega', updatedMega);
+        await store.flush();
+        await store.close();
+
+        const walStat = await fs.stat(`${store.dbPath}-wal`).catch(() => undefined);
+        expect(walStat === undefined || walStat.size === 0).toBeTrue();
+
+        const verifyDb = new Database(store.dbPath, { readonly: true });
+        try {
+            const updatedRealms = verifyDb
+                .query<{ realm: string }>('SELECT realm FROM arena_update_audit')
+                .all()
+                .map(r => r.realm);
+            expect(updatedRealms).toEqual(['ffa_mega']);
+        } finally {
+            verifyDb.close();
+        }
+
+        const reopened = new ArenaStateStore(filePath);
+        await reopened.ready;
+        expect(reopened.getRealm('ffa_mega')?.matchNumber).toBe(3);
+        expect(reopened.getRealm('conquest')?.matchNumber).toBe(7);
+        await reopened.close();
     });
 });

@@ -181,6 +181,9 @@ test_backup_retention() {
     local old_url
     local recent_url
 
+    local old_sqlite_url
+    local recent_sqlite_url
+
     mkdir -p "$fake_bin"
     old_date="$(
         date -u -v-20d +%F 2>/dev/null \
@@ -192,6 +195,8 @@ test_backup_retention() {
     )"
     old_url='s3://novajs-assets/novajs/player-backups/players-old.json'
     recent_url='s3://novajs-assets/novajs/player-backups/players-recent.json'
+    old_sqlite_url='s3://novajs-assets/novajs/player-backups/players-old.sqlite'
+    recent_sqlite_url='s3://novajs-assets/novajs/player-backups/players-recent.sqlite'
     cat >"$env_file" <<'EOF'
 LINODE_BASE_URL=https://us-east-1.linodeobjects.com
 LINODE_REGION=us-east-1
@@ -208,6 +213,8 @@ for argument in "$@"; do
     if [[ "$argument" == 'ls' ]]; then
         printf '%s 03:17 100 %s\n' "$OLD_DATE" "$OLD_URL"
         printf '%s 03:17 100 %s\n' "$RECENT_DATE" "$RECENT_URL"
+        printf '%s 03:17 100 %s\n' "$OLD_DATE" "$OLD_SQLITE_URL"
+        printf '%s 03:17 100 %s\n' "$RECENT_DATE" "$RECENT_SQLITE_URL"
         exit 0
     fi
     if [[ "$argument" == 'rm' ]]; then
@@ -222,11 +229,152 @@ EOF
     PATH="${fake_bin}:${PATH}" \
         NOVA_ENV_FILE="$env_file" \
         OLD_DATE="$old_date" RECENT_DATE="$recent_date" \
-        OLD_URL="$old_url" RECENT_URL="$recent_url" S3_LOG="$s3_log" \
+        OLD_URL="$old_url" RECENT_URL="$recent_url" \
+        OLD_SQLITE_URL="$old_sqlite_url" RECENT_SQLITE_URL="$recent_sqlite_url" \
+        S3_LOG="$s3_log" \
         "$repo_root/deploy/backup_player_data.sh" --prune-only \
         >/dev/null
     assert_contains "$s3_log" "$old_url"
+    assert_contains "$s3_log" "$old_sqlite_url"
     assert_not_contains "$s3_log" "$recent_url"
+    assert_not_contains "$s3_log" "$recent_sqlite_url"
+    ((tests_run += 1))
+}
+
+test_backup_sqlite_and_legacy_fallback() {
+    local fake_bin="${work_dir}/backup-sqlite-bin"
+    local env_file="${work_dir}/backup-sqlite.env"
+    local data_sqlite="${work_dir}/data-sqlite"
+    local data_legacy="${work_dir}/data-legacy"
+    local s3_put_log="${work_dir}/s3-put.log"
+    local docker_log="${work_dir}/backup-docker.log"
+    local uploaded_copy="${work_dir}/uploaded-snapshot.sqlite"
+
+    mkdir -p "$fake_bin" "$data_sqlite" "$data_legacy"
+    cat >"$env_file" <<'EOF'
+NOVA_IMAGE=ghcr.io/notnanton/novajs:latest
+LINODE_BASE_URL=https://us-east-1.linodeobjects.com
+LINODE_REGION=us-east-1
+LINODE_BUCKET_NAME=novajs-assets
+LINODE_BUCKET_KEY=test-key
+LINODE_SECRET_KEY=test-secret
+NOVA_PLAYER_BACKUP_RETENTION_DAYS=14
+NOVA_PLAYER_BACKUP_PREFIX=novajs/player-backups
+EOF
+
+    cat >"${fake_bin}/s3cmd" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+for argument in "$@"; do
+    if [[ "$argument" == 'ls' ]]; then
+        exit 0
+    fi
+    if [[ "$argument" == 'put' ]]; then
+        # Last two args are <local_path> <object_url>
+        local_path="${*: -2:1}"
+        object_url="${*: -1}"
+        printf '%s -> %s\n' "$local_path" "$object_url" >>"$S3_PUT_LOG"
+        if [[ -n "${CAPTURE_UPLOAD:-}" ]]; then
+            cp "$local_path" "$CAPTURE_UPLOAD"
+        fi
+        exit 0
+    fi
+done
+exit 0
+EOF
+    cat >"${fake_bin}/docker" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+printf '%s\n' "$*" >>"$DOCKER_LOG"
+backup_host_dir=''
+script_code=''
+snapshot_ts=''
+while (( $# > 0 )); do
+    case "$1" in
+        -v)
+            if [[ "$2" == *':/backup' ]]; then
+                backup_host_dir="${2%:/backup}"
+            fi
+            shift 2
+            ;;
+        -e)
+            script_code="$2"
+            snapshot_ts="$3"
+            shift 3
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+if command -v bun >/dev/null 2>&1; then
+    NOVA_BACKUP_DATA_DIR="$FAKE_DATA_DIR" \
+        NOVA_BACKUP_OUT_DIR="$backup_host_dir" \
+        bun -e "$script_code" "$snapshot_ts"
+else
+    if [[ -f "${FAKE_DATA_DIR}/players.sqlite" ]]; then
+        cp "${FAKE_DATA_DIR}/players.sqlite" "${backup_host_dir}/players-${snapshot_ts}.sqlite"
+        printf 'players-%s.sqlite\n' "$snapshot_ts" >"${backup_host_dir}/.snapshot_name"
+    else
+        cp "${FAKE_DATA_DIR}/players.json" "${backup_host_dir}/players-${snapshot_ts}.json"
+        printf 'players-%s.json\n' "$snapshot_ts" >"${backup_host_dir}/.snapshot_name"
+    fi
+fi
+EOF
+    chmod +x "${fake_bin}/s3cmd" "${fake_bin}/docker"
+
+    # 1. SQLite WAL backup: create a live WAL DB with uncheckpointed data
+    if command -v bun >/dev/null 2>&1; then
+        bun -e "
+            import { Database } from 'bun:sqlite';
+            const db = new Database(process.argv[1], { create: true });
+            db.run('PRAGMA journal_mode = WAL;');
+            db.run('CREATE TABLE players (token TEXT PRIMARY KEY, payload_json TEXT NOT NULL);');
+            db.run('INSERT INTO players VALUES (?, ?);', 'pilot-wal', JSON.stringify({ credits: 42000 }));
+            // Leave WAL uncheckpointed to verify VACUUM INTO captures WAL pages.
+            db.close();
+        " "${data_sqlite}/players.sqlite"
+    else
+        printf 'fake-sqlite' >"${data_sqlite}/players.sqlite"
+    fi
+
+    PATH="${fake_bin}:${PATH}" \
+        NOVA_ENV_FILE="$env_file" \
+        FAKE_DATA_DIR="$data_sqlite" \
+        S3_PUT_LOG="$s3_put_log" \
+        DOCKER_LOG="$docker_log" \
+        CAPTURE_UPLOAD="$uploaded_copy" \
+        "$repo_root/deploy/backup_player_data.sh" >/dev/null
+
+    assert_contains "$docker_log" '--network none'
+    assert_contains "$docker_log" '--entrypoint bun'
+    assert_contains "$docker_log" 'novajs_player_data:/data'
+    assert_contains "$s3_put_log" 's3://novajs-assets/novajs/player-backups/players-'
+    assert_contains "$s3_put_log" '.sqlite'
+    if command -v bun >/dev/null 2>&1; then
+        bun -e "
+            import { Database } from 'bun:sqlite';
+            const db = new Database(process.argv[1], { readonly: true });
+            const row = db.query('SELECT payload_json FROM players WHERE token = ?').get('pilot-wal');
+            db.close();
+            if (!row || JSON.parse(row.payload_json).credits !== 42000) {
+                throw new Error('Uploaded SQLite backup missing WAL pilot row');
+            }
+        " "$uploaded_copy"
+    fi
+
+    # 2. Legacy players.json fallback when players.sqlite does not exist yet
+    : >"$s3_put_log"
+    printf '{"legacyPilot":{"credits":5000}}\n' >"${data_legacy}/players.json"
+    PATH="${fake_bin}:${PATH}" \
+        NOVA_ENV_FILE="$env_file" \
+        FAKE_DATA_DIR="$data_legacy" \
+        S3_PUT_LOG="$s3_put_log" \
+        DOCKER_LOG="$docker_log" \
+        CAPTURE_UPLOAD='' \
+        "$repo_root/deploy/backup_player_data.sh" >/dev/null
+
+    assert_contains "$s3_put_log" '.json'
     ((tests_run += 1))
 }
 
@@ -675,6 +823,7 @@ test_caddy_rendering
 test_asset_validation_rejects_bad_compose
 test_hostname_detection
 test_backup_retention
+test_backup_sqlite_and_legacy_fallback
 test_backup_env_overrides
 test_fetch_nova_data_preserves_existing_on_failure
 test_updater_skips_self_overwrite_and_rolls_back

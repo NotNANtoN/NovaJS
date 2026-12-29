@@ -28,6 +28,7 @@ set +a
 
 retention_days="${NOVA_PLAYER_BACKUP_RETENTION_DAYS:-14}"
 object_prefix="${NOVA_PLAYER_BACKUP_PREFIX:-novajs/player-backups}"
+backup_image="${NOVA_BACKUP_IMAGE:-${NOVA_IMAGE:-oven/bun:1.4.3-slim}}"
 
 if [[ ! "$retention_days" =~ ^[1-9][0-9]*$ ]]; then
     printf '%s\n' \
@@ -103,7 +104,8 @@ prune_backups() {
         if [[ ! "$modified_date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ \
             || ! "$modified_time" =~ ^[0-9]{2}:[0-9]{2}$ \
             || ! "$object_size" =~ ^[0-9]+$ \
-            || "$object_url" != "${storage_root}/players-"*.json ]]; then
+            || ( "$object_url" != "${storage_root}/players-"*.sqlite \
+                && "$object_url" != "${storage_root}/players-"*.json ) ]]; then
             continue
         fi
         modified_epoch="$(
@@ -133,26 +135,93 @@ command -v docker >/dev/null 2>&1 || {
     printf '%s\n' 'docker is required for player backups.' >&2
     exit 1
 }
-command -v jq >/dev/null 2>&1 || {
-    printf '%s\n' 'jq is required to validate player backups.' >&2
-    exit 1
-}
 
 work_dir="$(mktemp -d)"
-snapshot_name="players-$(date -u +%Y-%m-%dT%H-%M-%SZ).json"
-snapshot_path="${work_dir}/${snapshot_name}"
-object_url="${storage_root}/${snapshot_name}"
+backup_out_dir="${work_dir}/out"
+mkdir -p "$backup_out_dir"
+# work_dir is 0700 root-only; allow the non-root bun user inside the container
+# to write the snapshot into /backup without widening host-side access.
+chmod 0777 "$backup_out_dir"
 
-# PlayerStore publishes only completed files with rename(2). Opening the
-# current path in this read-only mount therefore copies one complete inode.
+snapshot_ts="$(date -u +%Y-%m-%dT%H-%M-%SZ)"
+
+read -r -d '' backup_script <<'EOF' || true
+import { Database } from "bun:sqlite";
+import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+
+const ts = process.argv[1];
+const dataDir = process.env.NOVA_BACKUP_DATA_DIR || "/data";
+const outDir = process.env.NOVA_BACKUP_OUT_DIR || "/backup";
+const sqlitePath = path.join(dataDir, "players.sqlite");
+const jsonPath = path.join(dataDir, "players.json");
+
+if (existsSync(sqlitePath)) {
+    const name = `players-${ts}.sqlite`;
+    const dest = path.join(outDir, name);
+    const src = new Database(sqlitePath, { readonly: true });
+    try {
+        src.run("PRAGMA busy_timeout = 5000;");
+        src.run("VACUUM INTO ?;", dest);
+    } finally {
+        src.close();
+    }
+    const verify = new Database(dest, { readonly: true });
+    try {
+        const integrity = verify.query("PRAGMA integrity_check;").get();
+        if (!integrity || integrity.integrity_check !== "ok") {
+            throw new Error(`SQLite backup failed integrity_check: ${JSON.stringify(integrity)}`);
+        }
+        const playersTable = verify
+            .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'players';")
+            .get();
+        if (!playersTable) {
+            throw new Error("SQLite backup is missing players table");
+        }
+    } finally {
+        verify.close();
+    }
+    writeFileSync(path.join(outDir, ".snapshot_name"), `${name}\n`, "utf8");
+} else if (existsSync(jsonPath)) {
+    const name = `players-${ts}.json`;
+    const dest = path.join(outDir, name);
+    copyFileSync(jsonPath, dest);
+    const parsed = JSON.parse(readFileSync(dest, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Legacy players.json backup is not a JSON object");
+    }
+    writeFileSync(path.join(outDir, ".snapshot_name"), `${name}\n`, "utf8");
+} else {
+    throw new Error(`Neither ${sqlitePath} nor ${jsonPath} exists`);
+}
+EOF
+
+# Mount novajs_player_data read-write (as the image's non-root bun user) so
+# SQLite WAL read-only handles can map/lock the -shm index without mutating
+# database pages, then emit a self-contained ACID snapshot via VACUUM INTO.
 docker run --rm --network none \
-    -v novajs_player_data:/data:ro \
-    -v "${work_dir}:/backup" \
-    alpine:3.22 \
-    sh -c 'test -f /data/players.json \
-        && cp /data/players.json "/backup/$1"' sh "$snapshot_name"
+    --entrypoint bun \
+    -v novajs_player_data:/data \
+    -v "${backup_out_dir}:/backup" \
+    "$backup_image" \
+    -e "$backup_script" "$snapshot_ts"
 
-jq -e 'type == "object"' "$snapshot_path" >/dev/null
+if [[ ! -f "${backup_out_dir}/.snapshot_name" ]]; then
+    printf '%s\n' 'Backup container did not produce a snapshot name.' >&2
+    exit 1
+fi
+snapshot_name="$(cat "${backup_out_dir}/.snapshot_name")"
+if [[ ! "$snapshot_name" =~ ^players-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z\.(sqlite|json)$ ]]; then
+    printf 'Unexpected snapshot filename: %s\n' "$snapshot_name" >&2
+    exit 1
+fi
+snapshot_path="${backup_out_dir}/${snapshot_name}"
+if [[ ! -s "$snapshot_path" ]]; then
+    printf 'Backup snapshot is missing or empty: %s\n' "$snapshot_path" >&2
+    exit 1
+fi
+
+object_url="${storage_root}/${snapshot_name}"
 chmod 0600 "$snapshot_path"
 "${s3cmd[@]}" put "$snapshot_path" "$object_url"
 printf 'Uploaded consistent player backup to %s.\n' "$object_url"

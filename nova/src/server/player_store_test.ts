@@ -1,3 +1,4 @@
+import { Database } from 'bun:sqlite';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -421,15 +422,28 @@ describe('player data safety', () => {
 
             await store.save('pilot', stateFor(78));
             await store.flush();
-            const written = JSON.parse(
-                await fs.readFile(filePath, 'utf8')) as Record<string, {
-                    schemaVersion?: number,
-                    credits?: number,
-                    ship?: EncodedEntity,
-                }>;
-            expect(written.pilot.schemaVersion)
-                .toBe(CURRENT_PLAYER_RECORD_SCHEMA_VERSION);
-            expect(written.pilot.ship).toEqual(ship);
+            await store.close();
+
+            const db = new Database(store.dbPath, { readonly: true });
+            try {
+                const row = db
+                    .query<{ schema_version: number; payload_json: string }>(
+                        'SELECT schema_version, payload_json FROM players WHERE token = ?',
+                    )
+                    .get('pilot');
+                expect(row).not.toBeNull();
+                expect(row!.schema_version).toBe(CURRENT_PLAYER_RECORD_SCHEMA_VERSION);
+                const written = JSON.parse(row!.payload_json) as {
+                    schemaVersion?: number;
+                    credits?: number;
+                    ship?: EncodedEntity;
+                };
+                expect(written.schemaVersion)
+                    .toBe(CURRENT_PLAYER_RECORD_SCHEMA_VERSION);
+                expect(written.ship).toEqual(ship);
+            } finally {
+                db.close();
+            }
             await fs.rm(directory, { recursive: true, force: true });
         });
 
@@ -535,15 +549,32 @@ describe('player data safety', () => {
 
         await store.save('healthyPilot', stateFor(9));
         await store.flush();
+        await store.close();
 
-        const persisted = JSON.parse(
-            await fs.readFile(filePath, 'utf8'),
-        ) as Record<string, unknown>;
-        expect(persisted.damagedPilot).toEqual(quarantined);
-        expect(persisted.healthyPilot).toEqual(jasmine.objectContaining({
-            schemaVersion: CURRENT_PLAYER_RECORD_SCHEMA_VERSION,
-            gameDate: 9,
-        }));
+        const db = new Database(store.dbPath, { readonly: true });
+        try {
+            const quarantinedRow = db
+                .query<{ raw_json: string }>('SELECT raw_json FROM quarantined_players WHERE token = ?')
+                .get('damagedPilot');
+            const healthyRow = db
+                .query<{ payload_json: string }>('SELECT payload_json FROM players WHERE token = ?')
+                .get('healthyPilot');
+            expect(quarantinedRow).not.toBeNull();
+            expect(JSON.parse(quarantinedRow!.raw_json)).toEqual(quarantined);
+            expect(healthyRow).not.toBeNull();
+            expect(JSON.parse(healthyRow!.payload_json)).toEqual(jasmine.objectContaining({
+                schemaVersion: CURRENT_PLAYER_RECORD_SCHEMA_VERSION,
+                gameDate: 9,
+            }));
+        } finally {
+            db.close();
+        }
+
+        const reloaded = new PlayerStore(filePath);
+        await reloaded.ready;
+        expect(await reloaded.quarantine('damagedPilot')).toBe('record');
+        expect((await reloaded.get('healthyPilot'))?.gameDate).toBe(9);
+        await reloaded.close();
         await fs.rm(directory, { recursive: true, force: true });
     });
 
@@ -570,34 +601,65 @@ describe('player data safety', () => {
             .toBeRejectedWithError(PlayerRecordQuarantinedError);
         await store.save('healthyPilot', stateFor(2));
         await store.flush();
+        await store.close();
 
-        const persisted = JSON.parse(
-            await fs.readFile(filePath, 'utf8'),
-        ) as Record<string, unknown>;
-        expect(persisted.futurePilot).toEqual(future);
+        const db = new Database(store.dbPath, { readonly: true });
+        try {
+            const row = db
+                .query<{ raw_json: string }>('SELECT raw_json FROM quarantined_players WHERE token = ?')
+                .get('futurePilot');
+            expect(row).not.toBeNull();
+            expect(JSON.parse(row!.raw_json)).toEqual(future);
+        } finally {
+            db.close();
+        }
+
+        const reloaded = new PlayerStore(filePath);
+        await reloaded.ready;
+        expect(await reloaded.quarantine('futurePilot')).toBe('record');
+        expect(await reloaded.get('futurePilot')).toBeUndefined();
+        expect((await reloaded.get('healthyPilot'))?.gameDate).toBe(2);
+        await reloaded.close();
         await fs.rm(directory, { recursive: true, force: true });
     });
 
-    it('recovers the write chain after a failed atomic rename', async () => {
+    it('recovers the write chain after a failed SQLite transaction', async () => {
         const { directory, filePath } = await temporaryFile(
             'novajs-player-store-retry-');
         const store = new PlayerStore(filePath);
         await store.ready;
-        const rename = spyOn(fs, 'rename').and.rejectWith(
-            new Error('simulated rename failure'));
+
+        const faultDb = new Database(store.dbPath);
+        faultDb.exec(`
+            CREATE TRIGGER fail_player_insert
+            BEFORE INSERT ON players
+            BEGIN
+                SELECT RAISE(ABORT, 'simulated sqlite write failure');
+            END;
+        `);
+        faultDb.close();
 
         await store.save('pilot', stateFor(1));
         await expectAsync(store.flush()).toBeRejectedWithError(
-            'simulated rename failure');
-        rename.and.callThrough();
+            /simulated sqlite write failure/);
+
+        const fixDb = new Database(store.dbPath);
+        fixDb.exec('DROP TRIGGER fail_player_insert;');
+        fixDb.close();
+
+        // Dirty tokens were restored on failure, so flushing again persists stateFor(1).
+        await store.flush();
+        const reloaded1 = new PlayerStore(filePath);
+        expect((await reloaded1.get('pilot'))?.gameDate).toBe(1);
+        await reloaded1.close();
+
         await store.save('pilot', stateFor(2));
         await store.flush();
+        await store.close();
 
-        const reloaded = new PlayerStore(filePath);
-        expect((await reloaded.get('pilot'))?.gameDate).toBe(2);
-        const temporaryFiles = (await fs.readdir(directory))
-            .filter(name => name.endsWith('.tmp'));
-        expect(temporaryFiles).toEqual([]);
+        const reloaded2 = new PlayerStore(filePath);
+        expect((await reloaded2.get('pilot'))?.gameDate).toBe(2);
+        await reloaded2.close();
         await fs.rm(directory, { recursive: true, force: true });
     });
 
@@ -606,34 +668,16 @@ describe('player data safety', () => {
             'novajs-player-store-drain-');
         const store = new PlayerStore(filePath);
         await store.ready;
-        const actualRename = fs.rename.bind(fs);
-        let releaseRename: () => void = () => undefined;
-        let markRenameStarted: () => void = () => undefined;
-        const renameStarted = new Promise<void>(resolve => {
-            markRenameStarted = resolve;
-        });
-        const allowRename = new Promise<void>(resolve => {
-            releaseRename = resolve;
-        });
-        let delayNextRename = true;
-        spyOn(fs, 'rename').and.callFake(async (from, to) => {
-            if (delayNextRename) {
-                delayNextRename = false;
-                markRenameStarted();
-                await allowRename;
-            }
-            await actualRename(from, to);
-        });
 
         await store.save('pilot', stateFor(1));
         const flushing = store.flush();
-        await renameStarted;
         await store.save('pilot', stateFor(2));
-        releaseRename();
         await flushing;
+        await store.close();
 
         const reloaded = new PlayerStore(filePath);
         expect((await reloaded.get('pilot'))?.gameDate).toBe(2);
+        await reloaded.close();
         await fs.rm(directory, { recursive: true, force: true });
     });
 
@@ -842,11 +886,20 @@ describe('player data safety', () => {
             expect(restoredMatching?.ship).toEqual(matchingShip);
 
             await store.flush();
-            const rawDisk = await fs.readFile(filePath, 'utf8');
-            // Compact JSON: single line ending with '\n' (no pretty-print indentation).
-            expect(rawDisk.trimEnd().includes('\n')).toBeFalse();
+            await store.close();
+            const db = new Database(store.dbPath, { readonly: true });
+            try {
+                const row = db
+                    .query<{ payload_json: string }>('SELECT payload_json FROM players WHERE token = ?')
+                    .get('pilot-dup');
+                expect(row).not.toBeNull();
+                // Compact JSON payload (no pretty-print indentation).
+                expect(row!.payload_json.includes('\n')).toBeFalse();
+            } finally {
+                db.close();
+            }
         } finally {
-            await store.flush();
+            await store.close();
             await fs.rm(directory, { recursive: true, force: true });
         }
     });
@@ -944,8 +997,162 @@ describe('player data safety', () => {
             const afterSnapRestore = await reloaded.restoreSnapshot('pilot-story-escort', snapWith2Drones.id);
             expect(afterSnapRestore?.cargoCapacity).toBe(20);
             expect(afterSnapRestore?.escorts).toEqual([hiredEscorts[0]!]);
+            await reloaded.close();
         } finally {
+            await store.close();
+            await fs.rm(directory, { recursive: true, force: true });
+        }
+    });
+});
+
+describe('SQLite WAL persistence', () => {
+    it('resolves .json paths to sibling .sqlite and opens .sqlite/.db directly with WAL mode and indexes', async () => {
+        const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'novajs-sqlite-paths-'));
+        try {
+            const jsonConfigured = path.join(directory, 'players.json');
+            const storeFromJson = new PlayerStore(jsonConfigured);
+            await storeFromJson.ready;
+            expect(storeFromJson.filePath).toBe(jsonConfigured);
+            expect(storeFromJson.dbPath).toBe(path.join(directory, 'players.sqlite'));
+            await storeFromJson.save('p1', { ...stateFor(1), pilotName: 'Alpha', credits: 50_000, kills: 7, gameMode: 'ffa_mega' });
+            await storeFromJson.close();
+
+            const db = new Database(storeFromJson.dbPath, { readonly: true });
+            try {
+                const journal = db.query<{ journal_mode: string }>('PRAGMA journal_mode;').get();
+                expect(journal?.journal_mode.toLowerCase()).toBe('wal');
+
+                const indexes = db
+                    .query<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'players'")
+                    .all()
+                    .map(r => r.name);
+                expect(indexes).toContain('idx_players_realm_credits');
+                expect(indexes).toContain('idx_players_public_id');
+
+                const row = db
+                    .query<{
+                        token: string;
+                        pilot_name: string;
+                        public_id: string;
+                        realm_mode: string;
+                        credits: number;
+                        kills: number;
+                        schema_version: number;
+                        revision: number;
+                    }>('SELECT token, pilot_name, public_id, realm_mode, credits, kills, schema_version, revision FROM players WHERE token = ?')
+                    .get('p1');
+                expect(row).toEqual({
+                    token: 'p1',
+                    pilot_name: 'Alpha',
+                    public_id: publicPilotId('p1'),
+                    realm_mode: 'ffa_mega',
+                    credits: 50_000,
+                    kills: 7,
+                    schema_version: CURRENT_PLAYER_RECORD_SCHEMA_VERSION,
+                    revision: 1,
+                });
+            } finally {
+                db.close();
+            }
+
+            // Direct .sqlite and .db paths open directly without appending another suffix
+            const directPath = path.join(directory, 'custom.db');
+            const directStore = new PlayerStore(directPath);
+            await directStore.ready;
+            expect(directStore.filePath).toBe(directPath);
+            expect(directStore.dbPath).toBe(directPath);
+            await directStore.save('p2', stateFor(2));
+            await directStore.close();
+
+            const reopenedDirect = new PlayerStore(directPath);
+            expect((await reopenedDirect.get('p2'))?.gameDate).toBe(2);
+            await reopenedDirect.close();
+        } finally {
+            await fs.rm(directory, { recursive: true, force: true });
+        }
+    });
+
+    it('batches dirty-token writes so modifying 1 pilot does not rewrite untouched rows', async () => {
+        const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'novajs-sqlite-dirty-'));
+        const filePath = path.join(directory, 'players.sqlite');
+        const store = new PlayerStore(filePath);
+        try {
+            await store.ready;
+            await store.save('pilot-a', { ...stateFor(1), pilotName: 'Pilot A', credits: 1_000 });
+            await store.save('pilot-b', { ...stateFor(1), pilotName: 'Pilot B', credits: 2_000 });
+            await store.save('pilot-c', { ...stateFor(1), pilotName: 'Pilot C', credits: 3_000 });
             await store.flush();
+
+            // Install an SQLite AFTER UPDATE audit trigger to prove untouched rows are never updated.
+            const auditDb = new Database(store.dbPath);
+            auditDb.exec(`
+                CREATE TABLE update_audit (token TEXT NOT NULL);
+                CREATE TRIGGER audit_player_updates
+                AFTER UPDATE ON players
+                BEGIN
+                    INSERT INTO update_audit (token) VALUES (NEW.token);
+                END;
+            `);
+            auditDb.close();
+
+            await store.save('pilot-b', { ...stateFor(2), pilotName: 'Pilot B', credits: 9_999 });
+            await store.flush();
+            await store.close();
+
+            const verifyDb = new Database(store.dbPath, { readonly: true });
+            try {
+                const updatedTokens = verifyDb
+                    .query<{ token: string }>('SELECT token FROM update_audit')
+                    .all()
+                    .map(r => r.token);
+                expect(updatedTokens).toEqual(['pilot-b']);
+            } finally {
+                verifyDb.close();
+            }
+        } finally {
+            await store.close();
+            await fs.rm(directory, { recursive: true, force: true });
+        }
+    });
+
+    it('migrates legacy players.json once, archives it, and checkpoints WAL cleanly on close()', async () => {
+        const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'novajs-sqlite-migrate-once-'));
+        const filePath = path.join(directory, 'players.json');
+        try {
+            await fs.writeFile(filePath, JSON.stringify({
+                'pilot-1': { ...stateFor(12), pilotName: 'Migrated One', credits: 44_000, snapshots: [] },
+                'pilot-2': { ...stateFor(15), pilotName: 'Migrated Two', credits: 88_000, snapshots: [] },
+            }));
+
+            const store = new PlayerStore(filePath);
+            await store.ready;
+            expect((await store.get('pilot-1'))?.credits).toBe(44_000);
+            expect((await store.get('pilot-2'))?.credits).toBe(88_000);
+
+            // Legacy JSON file was archived after atomic SQLite migration.
+            const filesAfterMigrate = await fs.readdir(directory);
+            expect(filesAfterMigrate).not.toContain('players.json');
+            expect(filesAfterMigrate.some(f => f.startsWith('players.json.migrated.'))).toBeTrue();
+            expect(filesAfterMigrate).toContain('players.sqlite');
+
+            // Update pilot-1 and close -> WAL checkpoint truncates cleanly.
+            await store.save('pilot-1', { ...stateFor(20), pilotName: 'Migrated One', credits: 99_000 });
+            await store.close();
+
+            const walPath = `${store.dbPath}-wal`;
+            const walStat = await fs.stat(walPath).catch(() => undefined);
+            expect(walStat === undefined || walStat.size === 0).toBeTrue();
+
+            // Even if an old players.json is later dropped back in place, already-populated SQLite wins (no double-migration).
+            await fs.writeFile(filePath, JSON.stringify({
+                'pilot-1': { ...stateFor(1), pilotName: 'Stale Old JSON', credits: 1, snapshots: [] },
+            }));
+            const reloaded = new PlayerStore(filePath);
+            await reloaded.ready;
+            expect((await reloaded.get('pilot-1'))?.credits).toBe(99_000);
+            expect((await reloaded.get('pilot-2'))?.credits).toBe(88_000);
+            await reloaded.close();
+        } finally {
             await fs.rm(directory, { recursive: true, force: true });
         }
     });

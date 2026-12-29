@@ -508,19 +508,20 @@ the retail data or `novajs_player_data`.
 ## Back up and restore player data
 
 `novajs-player-backup.timer` runs nightly at 03:17 UTC with up to 15 minutes
-of jitter. It mounts `novajs_player_data` read-only in a short-lived
-`alpine:3.22` container, copies `players.json` to a private temporary
-directory, validates that it is a JSON object, and uploads a key such as:
+of jitter. It mounts `novajs_player_data` in a short-lived offline Bun
+container (`--network none`), opens `players.sqlite` read-only in WAL mode,
+emits an ACID-consistent single-file snapshot with `VACUUM INTO`, verifies
+`PRAGMA integrity_check`, and uploads a key such as:
 
 ```text
-novajs/player-backups/players-2026-08-27T03-22-14Z.json
+novajs/player-backups/players-2026-08-27T03-22-14Z.sqlite
 ```
 
-`PlayerStore` writes a new temporary file and publishes it with atomic
-`rename(2)`. The backup opens only the published path, so it reads one
-complete old or new inode, never a file being modified. It does not stop or
-restart the game. Backups older than 14 days are deleted after each successful
-upload. Inspect success, upload errors, and pruning in journald:
+(If a host has not migrated from legacy `players.json` yet, the script falls
+back to backing up and validating `players.json`.) It does not stop or restart
+the game. Backups older than 14 days (both `.sqlite` and legacy `.json`) are
+deleted after each successful upload. Inspect success, upload errors, and
+pruning in journald:
 
 ```bash
 systemctl status novajs-player-backup.timer
@@ -536,8 +537,8 @@ NOVA_PLAYER_BACKUP_RETENTION_DAYS=14
 ```
 
 To restore, select and download a backup to a root-only host path, stop the
-Compose application, replace the file through a one-shot volume mount, and
-start the application again:
+Compose application, replace the database through a one-shot volume mount
+(removing any stale `-wal` / `-shm` sidecars), and start the application again:
 
 ```bash
 cd /opt/novajs
@@ -553,17 +554,17 @@ s3cmd --host="$endpoint_host" \
   --secret_key="$LINODE_SECRET_KEY" \
   --region="${LINODE_REGION:-us-east-1}" \
   get \
-  "s3://${LINODE_BUCKET_NAME}/novajs/player-backups/players-TIMESTAMP.json" \
-  /var/backups/novajs-restore/players.json
-jq -e 'type == "object"' /var/backups/novajs-restore/players.json
+  "s3://${LINODE_BUCKET_NAME}/novajs/player-backups/players-TIMESTAMP.sqlite" \
+  /var/backups/novajs-restore/players.sqlite
 docker compose stop novajs caddy
 docker run --rm \
   -v novajs_player_data:/data \
   -v /var/backups/novajs-restore:/restore:ro \
   alpine:3.22 \
-  sh -c 'cp /restore/players.json /data/players.json \
-    && chmod 0600 /data/players.json \
-    && chown 1000:1000 /data/players.json'
+  sh -c 'rm -f /data/players.sqlite-wal /data/players.sqlite-shm \
+    && cp /restore/players.sqlite /data/players.sqlite \
+    && chmod 0600 /data/players.sqlite \
+    && chown 1000:1000 /data/players.sqlite'
 docker compose up -d
 rm -rf /var/backups/novajs-restore
 ```
