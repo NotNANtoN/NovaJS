@@ -289,6 +289,7 @@ interface BotTraj {
     lastKills: number;
     lastDeaths: number;
     lastHpRatio: number;
+    lastScratchPhi: number;
     lastPortWarn: boolean;
     lastPortAggro: boolean;
     lastEntityUuid: string;
@@ -317,6 +318,7 @@ function makeBotTraj(flatFlightStride = 0, initCap = 0): BotTraj {
         lastKills: 0,
         lastDeaths: 0,
         lastHpRatio: 1,
+        lastScratchPhi: 0,
         lastPortWarn: false,
         lastPortAggro: false,
         lastEntityUuid: '',
@@ -1044,6 +1046,7 @@ async function runPpoRollout(
         turnStd?: number;
         bernTemp?: number;
         shopTemp?: number;
+        scratchPotentialScale?: number;
         deterministic?: boolean;
     },
     retailGameData: MockGameData,
@@ -1057,7 +1060,25 @@ async function runPpoRollout(
     const turnStd = req.turnStd ?? 0.35;
     const bernTemp = Math.max(0.2, req.bernTemp ?? 1.0);
     const shopTemp = Math.max(0.2, req.shopTemp ?? 1.0);
+    const scratchPotentialScale = Math.max(0, req.scratchPotentialScale ?? 0);
     const deterministic = Boolean(req.deterministic);
+    const computeScratchPhi = (o: Float32Array): number => {
+        const wantsDock = (o[19]! >= 0.45)
+            || (o[21]! >= 0.5)
+            || (o[16]! >= 0.25 && o[22]! >= 0.5)
+            || (o[5]! < 0.45);
+        if (wantsDock) {
+            return (1 - clamp(o[30]! / 1.5, 0, 1)) + 0.35 * o[31]!;
+        }
+        if (o[16]! < 0.25) {
+            if (o[53]! < 1.49) return 0.65 + 0.55 * (1 - clamp(o[53]! / 1.5, 0, 1));
+            if (o[50]! < 1.49) return 0.28 + 0.32 * (1 - clamp(o[50]! / 1.5, 0, 1)) + 0.08 * Math.max(0, o[49]!);
+            return 0.25 * (1 - clamp(o[40]! / 1.5, 0, 1)) + 0.20 * (o[65] ?? 0);
+        }
+        if (o[53]! < 1.49) return 0.45 + 0.35 * (1 - clamp(o[53]! / 1.5, 0, 1));
+        if (o[47]! > 0.5) return 0.40 + 0.15 * Math.max(0, o[46]!);
+        return 0.20 * (1 - clamp(o[30]! / 1.5, 0, 1));
+    };
     const rng = mulberry32(seed);
     const actRng = mulberry32(req.actSeed ?? seed);
 
@@ -1652,6 +1673,7 @@ async function runPpoRollout(
                             tr.lastTier = rb0.tier;
                             tr.lastOutfits = outfitCnt0;
                             tr.lastHpRatio = 0.5 * (obs[3]! + obs[4]!);
+                            tr.lastScratchPhi = scratchPotentialScale > 0 ? computeScratchPhi(obs) : 0;
                             tr.lastPortWarn = false;
                             tr.lastPortAggro = false;
                             pendingKillRew.set(botId, 0);
@@ -1732,6 +1754,15 @@ async function runPpoRollout(
                             if (obs[26]! > 0.99) hazardPen -= 0.04;
                             if (obs[27]! > 0.99) hazardPen -= 0.04;
 
+                            // Optional strictly zero-bias Ng et al. potential-based exploration bridge (from-scratch only!)
+                            let scratchPhiRew = 0;
+                            if (scratchPotentialScale > 0) {
+                                const phiNow = computeScratchPhi(obs);
+                                const gammaPhi = Math.exp(-dtSec / 25);
+                                scratchPhiRew = scratchPotentialScale * (gammaPhi * phiNow - tr.lastScratchPhi);
+                                tr.lastScratchPhi = phiNow;
+                            }
+
                             // Sharper damage-taken penalty on warships tracking incoming projectiles (obs[projCntOff] > 0)
                             // drives true missile/bolt dodging through the boosted p1/p2 projectile encoder!
                             const dodgeHpMult = (flat[prevBase + 16]! >= 0.25 && flat[prevBase + projCntOff]! > 0.5) ? 0.42 : 0.22;
@@ -1742,6 +1773,7 @@ async function runPpoRollout(
                                 + dmgBonus
                                 + astDmgBonus
                                 + leadLockBonus
+                                + scratchPhiRew
                                 + (dHp < -0.005 ? dHp * dodgeHpMult : 0)
                                 + disciplinePen
                                 + hazardPen;
@@ -1903,14 +1935,13 @@ async function runPpoRollout(
                         flat.set(src.length === shopDim ? src : src.subarray(0, shopDim), c * shopDim);
                     }
                     // Exact per-decision immediate shop reward/depreciation (aligned with fwd_ret_shop[f_idx+1]):
-                    // - Hull upgrades earn strong step credit (+ Tier 7-8 capital bonus for 10M-50M Raven/Carriers/Thunderforge/Kestrel/Javelin!)
-                    // - Tier 0-2 starter hulls keep anti-junk depreciation so Shuttles rush cleanly into real ships
-                    // - Tier 3-8 warships & capitals earn FAIR POSITIVE credit for real weapons, turrets, bays, shields, armor, reactors, Mass Expansions, Cloaks & Vell-os licenses!
+                    // Zero-churn invariant: max(regular outfit buy) + max(sell) <= 0.28 - 0.55 = -0.27 < 0 ALWAYS!
+                    // Eliminates Buy->Sell 75%-refund credit burning while letting DTVB-SMDP reward real loadouts & capitals.
                     let shopImmRew = 0;
                     if (act === 0 || chosen[0]! > 0.5) {
                         const saveProg = chosen[3] ?? 0;
-                        if (saveProg > 0.20 && saveProg < 0.99) {
-                            shopImmRew = 0.05;
+                        if (saveProg > 0.15 && saveProg < 0.99) {
+                            shopImmRew = 0.08;
                         }
                     } else if (act > 0 && chosen[1]! > 0.5) {
                         const curTierEst = (chosen[12] ?? 0) * 7;
@@ -1928,24 +1959,25 @@ async function runPpoRollout(
                             shopImmRew = 0.35 + 0.45 * statGain + capStep;
                         }
                     } else if (act > 0 && shopDim >= 30 && (chosen[22] ?? 0) > 0.5) {
-                        // v13 outfit selling: neutral/tiny positive when freeing constrained mounts/mass, slight drag if plenty of free room
+                        // v15c zero-churn sell cost: reflects the REAL 75% refund credit loss so Buy->Sell can never be farmed!
                         const tight = (chosen[25] ?? 1) < 0.05 || (chosen[24] ?? 1) < 0.25;
-                        shopImmRew = tight ? 0.04 : -0.05;
+                        shopImmRew = tight ? -0.55 : -0.85;
                     } else if (act > 0 && chosen[0]! < 0.5) {
                         const curTierEst = (chosen[12] ?? 0) * 7;
                         if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[18] ?? 0) > 0.5 && curTierEst >= 0.85) {
                             // Escape Pod: on Tier 4+ warships & Capitals, re-insuring a 2M-15M hull beats buying a 4th gun!
-                            shopImmRew = curTierEst >= 4.0 ? 0.95 : 0.35;
+                            shopImmRew = curTierEst >= 4.0 ? 0.65 : 0.30;
                         } else if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[19] ?? 0) > 0.5) {
-                            shopImmRew = 0.55; // Cloaking Device / Cloak Organ
+                            shopImmRew = 0.40; // Cloaking Device / Cloak Organ (Buy+Sell = 0.40 - 0.55 = -0.15 < 0)
                         } else if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[19] ?? 0) < -0.5) {
-                            shopImmRew = 0.85; // Vell-os Attunement License
+                            shopImmRew = 0.75; // Vell-os Attunement License (non-sellable)
                         } else if (curTierEst < 2.5) {
                             // Tier 0-2 starter hulls: discourage junk-outfit spam, neutral on mining gear
                             const isMiningGear = (chosen[9] ?? 0) > 0.5 || (chosen[10] ?? 0) > 0.5;
                             shopImmRew = isMiningGear ? 0.0 : (-0.08 - 0.30 * clamp(chosen[2] ?? 0, 0, 1));
                         } else {
-                            // Tier 3-8 warships & capitals: reward real weapons, fighter bays, defenses, reactors, speed & Mass Expansion!
+                            // Tier 3-8 warships & capitals: bounded positive credit (<= 0.28) so Buy+Sell <= -0.27 < 0,
+                            // letting DTVB-SMDP drive genuine full-arsenal outfitting & capital saving!
                             const outGain = clamp(
                                 Math.max(0, chosen[4] ?? 0)
                                 + Math.max(0, chosen[5] ?? 0)
@@ -1959,11 +1991,9 @@ async function runPpoRollout(
                             );
                             const dupFrac = clamp(chosen[13] ?? 0, 0, 1);
                             if (curTierEst >= 5.5) {
-                                // Endgame Tier 6-8 ships (200-518t free mass): strongly reward decking out full arsenals!
-                                shopImmRew = 0.22 + 0.52 * outGain - 0.14 * dupFrac;
+                                shopImmRew = clamp(0.04 + 0.14 * outGain - 0.14 * dupFrac, -0.15, 0.28);
                             } else {
-                                // Mid-tier Tier 3-5 warships: reward strong weapon/defense upgrades while preserving capital savings
-                                shopImmRew = 0.06 + 0.34 * outGain - 0.16 * clamp(chosen[2] ?? 0, 0, 1) - 0.10 * dupFrac;
+                                shopImmRew = clamp(0.02 + 0.12 * outGain - 0.14 * clamp(chosen[2] ?? 0, 0, 1) - 0.12 * dupFrac, -0.20, 0.24);
                             }
                         }
                     }

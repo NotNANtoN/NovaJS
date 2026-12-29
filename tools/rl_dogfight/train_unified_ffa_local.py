@@ -840,6 +840,15 @@ class UnifiedFfaPureBitNet(nn.Module):
             else:
                 self.v_aux.reset_parameters()
 
+    @torch.no_grad()
+    def reset_shop_critic(self) -> None:
+        self.vsh_in.reset_parameters()
+        if self.hl_gauss:
+            nn.init.normal_(self.vsh_out.weight, std=0.02)
+            nn.init.zeros_(self.vsh_out.bias)
+        else:
+            self.vsh_out.reset_parameters()
+
     def export_w1a1_json(self, path: Path, meta: dict[str, Any]) -> int:
         def q16(t: torch.Tensor):
             arr = t.detach().cpu().numpy().astype(np.float32).ravel()
@@ -1730,6 +1739,9 @@ def run_phase1_ppo(
                 act_seed = world_seed
             req_phases.append(phase_to_id[phase])
             slot_paths = pfsp_pool.sample_slots(league_pool_paths, n_slots=4) if (pfsp_pool is not None and opp_m == "pure_rl_league" and league_pool_paths) else []
+            cur_scratch_phi = 0.0
+            if args.scratch_potential_scale > 0.0 and args.scratch_potential_decay_upd > 0:
+                cur_scratch_phi = args.scratch_potential_scale * max(0.0, 1.0 - (rel_upd - 1) / float(args.scratch_potential_decay_upd))
             reqs.append({
                 "cmd": "rollout",
                 "weightsPath": str(live_weights_path),
@@ -1742,6 +1754,7 @@ def run_phase1_ppo(
                 "startPhase": phase,
                 **({"leaguePoolPaths": league_pool_paths} if opp_m == "pure_rl_league" and league_pool_paths else {}),
                 **({"leagueSlotPaths": slot_paths} if slot_paths else {}),
+                **({"scratchPotentialScale": cur_scratch_phi} if cur_scratch_phi > 1e-4 else {}),
                 "turnStd": turn_std,
                 "bernTemp": bern_temp,
                 "shopTemp": bern_temp,
@@ -3059,6 +3072,9 @@ def main():
     ap.add_argument("--tau-lam-ret-slow", type=float, default=35.0)
     ap.add_argument("--simbav2-critics", action="store_true")
     ap.add_argument("--reset-critics", action="store_true")
+    ap.add_argument("--reset-shop-critic", action="store_true")
+    ap.add_argument("--scratch-potential-scale", type=float, default=0.0, help="Optional zero-bias Ng et al. potential-based exploration bridge for from-scratch RL (decays linearly to 0)")
+    ap.add_argument("--scratch-potential-decay-upd", type=int, default=72, help="Updates over which scratch-potential-scale decays to 0")
     ap.add_argument("--space-critic-buf", type=int, default=2)
     ap.add_argument("--shop-replay-updates", type=int, default=3)
     ap.add_argument("--anchor-ema-tau", type=float, default=0.96)
@@ -3660,6 +3676,9 @@ def main():
     if args.reset_critics:
         model.reset_all_critics()
         print("[CriticsReset] Re-initialized all space/dock/shop critics cleanly (SimBaV2 fresh start!)", flush=True)
+    elif args.reset_shop_critic:
+        model.reset_shop_critic()
+        print("[ShopCriticReset] Re-initialized shop critic (vsh_in/vsh_out) cleanly for updated economy rewards!", flush=True)
 
     if args.reset_shopper_head:
         with torch.no_grad():

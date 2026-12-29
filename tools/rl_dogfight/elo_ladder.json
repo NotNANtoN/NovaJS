@@ -210,8 +210,20 @@
       "deployed_live": true,
       "is_current_live": true,
       "gauntlet": "",
-      "weights_path": "nova/src/nova_plugin/conquest/unified_ffa_weights.json",
+      "weights_path": "tools/rl_dogfight/runs/v15b_endgame_sovereign/cand_u072.json",
       "highlight": "LIVE CHAMP: Softcap(3.0) AttnRes4 Endgame-Heavy (2281 Early #1, 0 pD, 1% dead rows)"
+    },
+    "v15c_u060": {
+      "label": "v15c-u060",
+      "generation": 11,
+      "date": "2026-12-29",
+      "deployed_live": false,
+      "is_current_live": false,
+      "gauntlet": "",
+      "weights_path": "tools/rl_dogfight/runs/v15c_clean_economy/cand_u060.json",
+      "highlight": "Zero-churn shopImmRew (sell X 547->9) + Softcap(3.0) + AttnRes4 + DualRouter + 131k fl/upd",
+      "live": true,
+      "prev_live": false
     }
   },
   "matches": [
@@ -1228,6 +1240,130 @@
           "tm_b": 7.0,
           "w1_a": 5,
           "w1_b": 7
+        },
+        "endgame": {
+          "n": 12,
+          "tm_a": 7.0,
+          "tm_b": 5.0,
+          "w1_a": 7,
+          "w1_b": 5
+        }
+      }
+    },
+    {
+      "id": "v15c_u060_vs_v15b_u072_20261229",
+      "date": "2026-12-29",
+      "bot_a": "v15c_u060",
+      "bot_b": "v15b_u072",
+      "ruleset": "ffa_mega_v13_3state_sentry",
+      "mirrored": true,
+      "phases": {
+        "early": {
+          "n": 12,
+          "tm_a": 3.5,
+          "tm_b": 8.5,
+          "w1_a": 4,
+          "w1_b": 8
+        },
+        "midgame": {
+          "n": 12,
+          "tm_a": 5.0,
+          "tm_b": 7.0,
+          "w1_a": 9,
+          "w1_b": 3
+        },
+        "endgame": {
+          "n": 12,
+          "tm_a": 5.0,
+          "tm_b": 7.0,
+          "w1_a": 6,
+          "w1_b": 6
+        }
+      }
+    },
+    {
+      "id": "v15c_u060_vs_v14c_u024_20261229",
+      "date": "2026-12-29",
+      "bot_a": "v15c_u060",
+      "bot_b": "v14c_u024",
+      "ruleset": "ffa_mega_v13_3state_sentry",
+      "mirrored": true,
+      "phases": {
+        "early": {
+          "n": 12,
+          "tm_a": 9.0,
+          "tm_b": 3.0,
+          "w1_a": 7,
+          "w1_b": 5
+        },
+        "midgame": {
+          "n": 12,
+          "tm_a": 6.0,
+          "tm_b": 6.0,
+          "w1_a": 9,
+          "w1_b": 3
+        },
+        "endgame": {
+          "n": 12,
+          "tm_a": 8.0,
+          "tm_b": 4.0,
+          "w1_a": 9,
+          "w1_b": 3
+        }
+      }
+    },
+    {
+      "id": "v15c_u060_vs_v13f_u048_20261229",
+      "date": "2026-12-29",
+      "bot_a": "v15c_u060",
+      "bot_b": "v13f_u048",
+      "ruleset": "ffa_mega_v13_3state_sentry",
+      "mirrored": true,
+      "phases": {
+        "early": {
+          "n": 12,
+          "tm_a": 10.0,
+          "tm_b": 2.0,
+          "w1_a": 9,
+          "w1_b": 3
+        },
+        "midgame": {
+          "n": 12,
+          "tm_a": 5.0,
+          "tm_b": 7.0,
+          "w1_a": 6,
+          "w1_b": 6
+        },
+        "endgame": {
+          "n": 12,
+          "tm_a": 8.0,
+          "tm_b": 4.0,
+          "w1_a": 9,
+          "w1_b": 3
+        }
+      }
+    },
+    {
+      "id": "v15c_u060_vs_v14d_u060_20261229",
+      "date": "2026-12-29",
+      "bot_a": "v15c_u060",
+      "bot_b": "v14d_u060",
+      "ruleset": "ffa_mega_v13_3state_sentry",
+      "mirrored": true,
+      "phases": {
+        "early": {
+          "n": 12,
+          "tm_a": 10.0,
+          "tm_b": 2.0,
+          "w1_a": 9,
+          "w1_b": 3
+        },
+        "midgame": {
+          "n": 12,
+          "tm_a": 7.0,
+          "tm_b": 5.0,
+          "w1_a": 6,
+          "w1_b": 6
         },
         "endgame": {
           "n": 12,
