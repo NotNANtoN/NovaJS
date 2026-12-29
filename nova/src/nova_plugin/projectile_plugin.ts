@@ -375,6 +375,7 @@ class ProjectileWeaponEntry extends WeaponEntry {
                 id: this.data.sound,
                 loop: this.data.loopSound,
                 position: movementState.position,
+                velocity: movementState.velocity,
             });
         }
 

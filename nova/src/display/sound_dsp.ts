@@ -22,6 +22,18 @@ export const HEAVY_EXPLOSION_SOUND_IDS: ReadonlySet<string> = new Set([
     'nova:303', // Ship exploding
 ]);
 
+/** High-energy / heavy ordnance cues that gain a subtle distant-space reflection tail. */
+export const HEAVY_WEAPON_SOUND_IDS: ReadonlySet<string> = new Set([
+    'nova:202', // Fusion Pulse Cannon
+    'nova:210', // Polaron Cannon
+    'nova:215', // 200mm Railgun
+    'nova:217', // Raven / Hellhound heavy salvo
+    'nova:224', // Thunderhead / Graviton Lance
+    'nova:227', // EMP Torpedo / Orbital disruptor
+    'nova:235', // Winter Tempest
+    'nova:236', // Heavy BioRelay / Capacitor beam
+]);
+
 export const CLOAK_DSP_SOUND_IDS: ReadonlySet<string> = new Set([
     'nova:380', // Cloak Off
     'nova:381', // Cloak On
@@ -49,6 +61,7 @@ export interface SfxDspBus {
     readonly masterGain: GainNode;
     readonly empFilter?: BiquadFilterNode;
     readonly explosionSend?: GainNode;
+    readonly heavyWeaponSend?: GainNode;
     readonly cloakSend?: GainNode;
     readonly dockingSend?: GainNode;
     lastVolume: number;
@@ -97,6 +110,26 @@ export function explosionDelaySendGain(id: string, attenuation: number): number 
     // Distance factor peaks around medium-far distance (attenuation ~0.25..0.55)
     const distanceFactor = 0.14 + (1 - safeAtten) * 0.26;
     return Math.min(0.42, distanceFactor * sizeScale);
+}
+
+/**
+ * Computes wet send gain for heavy ordnance & energy lances: stays tight and
+ * crisp at point-blank range while blooming subtly into a distant stereo echo
+ * tail for mid-to-far skirmishes.
+ */
+export function heavyWeaponDelaySendGain(id: string, attenuation: number): number {
+    if (!HEAVY_WEAPON_SOUND_IDS.has(id)) {
+        return 0;
+    }
+    const safeAtten = Math.max(0, Math.min(1, attenuation));
+    if (safeAtten <= 0.01) {
+        return 0;
+    }
+    const weaponScale = id === 'nova:215' || id === 'nova:227' || id === 'nova:235'
+        ? 1.0
+        : 0.78;
+    const distanceFactor = 0.07 + (1 - safeAtten) * 0.22;
+    return Math.min(0.30, distanceFactor * weaponScale);
 }
 
 /**
@@ -173,6 +206,60 @@ function buildExplosionDelaySend(ctx: AudioContext, masterGain: GainNode): GainN
         delayB.connect(fbB);
         fbB.connect(delayB);
         delayB.connect(wet);
+
+        wet.connect(masterGain);
+        return send;
+    } catch {
+        return undefined;
+    }
+}
+
+function buildHeavyWeaponEchoSend(ctx: AudioContext, masterGain: GainNode): GainNode | undefined {
+    if (typeof ctx.createDelay !== 'function' || typeof ctx.createBiquadFilter !== 'function') {
+        return undefined;
+    }
+    try {
+        const send = ctx.createGain();
+        const bp = ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.frequency.setValueAtTime(950, ctx.currentTime);
+        bp.Q.setValueAtTime(0.8, ctx.currentTime);
+
+        const delayL = ctx.createDelay(0.4);
+        delayL.delayTime.setValueAtTime(0.068, ctx.currentTime);
+        const fbL = ctx.createGain();
+        fbL.gain.setValueAtTime(0.18, ctx.currentTime);
+
+        const delayR = ctx.createDelay(0.4);
+        delayR.delayTime.setValueAtTime(0.112, ctx.currentTime);
+        const fbR = ctx.createGain();
+        fbR.gain.setValueAtTime(0.16, ctx.currentTime);
+
+        const wet = ctx.createGain();
+        wet.gain.setValueAtTime(0.26, ctx.currentTime);
+
+        send.connect(bp);
+        bp.connect(delayL);
+        delayL.connect(fbL);
+        fbL.connect(delayL);
+
+        bp.connect(delayR);
+        delayR.connect(fbR);
+        fbR.connect(delayR);
+
+        if (typeof ctx.createStereoPanner === 'function') {
+            const panL = ctx.createStereoPanner();
+            panL.pan.setValueAtTime(-0.4, ctx.currentTime);
+            const panR = ctx.createStereoPanner();
+            panR.pan.setValueAtTime(0.4, ctx.currentTime);
+            delayL.connect(panL);
+            panL.connect(wet);
+            delayR.connect(panR);
+            panR.connect(wet);
+        } else {
+            delayL.connect(wet);
+            delayR.connect(wet);
+        }
 
         wet.connect(masterGain);
         return send;
@@ -321,6 +408,7 @@ export function getOrCreateSfxDspBus(ctx: AudioContext, initialMasterVolume: num
     masterGain.connect(ctx.destination);
 
     const explosionSend = buildExplosionDelaySend(ctx, masterGain);
+    const heavyWeaponSend = buildHeavyWeaponEchoSend(ctx, masterGain);
     const cloakSend = buildCloakEchoSend(ctx, masterGain);
     const dockingSend = buildDockingReverbSend(ctx, masterGain);
 
@@ -330,6 +418,7 @@ export function getOrCreateSfxDspBus(ctx: AudioContext, initialMasterVolume: num
         masterGain,
         empFilter,
         explosionSend,
+        heavyWeaponSend,
         cloakSend,
         dockingSend,
         lastVolume: safeVolume,
@@ -445,6 +534,15 @@ export function connectVoiceToDspBus(params: {
         gainNode.connect(sendGain);
         sendGain.connect(bus.dockingSend);
         return sendGain;
+    } else if (route === 'world' && bus.heavyWeaponSend && HEAVY_WEAPON_SOUND_IDS.has(id)) {
+        const wetLevel = heavyWeaponDelaySendGain(id, attenuation);
+        if (wetLevel > 0.01) {
+            const sendGain = ctx.createGain();
+            sendGain.gain.setValueAtTime(wetLevel, ctx.currentTime);
+            gainNode.connect(sendGain);
+            sendGain.connect(bus.heavyWeaponSend);
+            return sendGain;
+        }
     }
 
     return undefined;
@@ -516,4 +614,260 @@ export function playSpaceportCueViaDspBus(
         }
         return false;
     }
+}
+
+export interface AmbientSpaceAudioParams {
+    /** Normalized ship speed ratio [0, 1]. */
+    readonly speedRatio: number;
+    /** Normalized solar corona proximity [0, 1] (0 outside solar heat zone). */
+    readonly solarProximity: number;
+    /** True when the local pilot is flying a Vell-os psychic projection hull. */
+    readonly isVellos: boolean;
+    /** True when Spaceport UI is open / docked. */
+    readonly spaceportOpen: boolean;
+    /** True when the local pilot ship is active in space (not dead/absent). */
+    readonly playerPresent: boolean;
+}
+
+export interface AmbientSpaceAudioHandle {
+    update(params: AmbientSpaceAudioParams): void;
+    dispose(): void;
+}
+
+const ambientByContext = new WeakMap<AudioContext, AmbientSpaceAudioHandle>();
+
+/**
+ * Synthesizes a deterministic 2-second seamless stereo brown/pink noise buffer
+ * for subtle solar-corona rumble and docked Spaceport air-circulation ambience.
+ */
+export function buildAmbientNoiseBuffer(ctx: AudioContext): AudioBuffer | undefined {
+    if (typeof ctx.createBuffer !== 'function') {
+        return undefined;
+    }
+    const sampleRate = Number.isFinite(ctx.sampleRate) && ctx.sampleRate > 0 ? ctx.sampleRate : 44_100;
+    const durationSec = 2.0;
+    const length = Math.max(512, Math.floor(sampleRate * durationSec));
+    const buffer = ctx.createBuffer(2, length, sampleRate);
+    let seed = 0x243f6a88;
+    const nextRand = (): number => {
+        seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0;
+        return (seed / 0xffffffff) * 2 - 1;
+    };
+    const fadeLen = Math.min(2048, Math.floor(length / 8));
+    const raw = new Float32Array(length + fadeLen);
+    for (let ch = 0; ch < 2; ch++) {
+        const data = buffer.getChannelData(ch);
+        let acc = 0;
+        for (let i = 0; i < length + fadeLen; i++) {
+            // Leaky brown-noise integrator for warm, non-harsh low-end texture
+            acc = (acc + 0.045 * nextRand()) * 0.96;
+            raw[i] = Math.max(-1, Math.min(1, acc * 2.4));
+        }
+        // Overlap-crossfade extra tail into head so loop boundary is seamless
+        for (let i = 0; i < fadeLen; i++) {
+            const alpha = i / fadeLen;
+            data[i] = raw[i]! * alpha + raw[length + i]! * (1 - alpha);
+        }
+        for (let i = fadeLen; i < length; i++) {
+            data[i] = raw[i]!;
+        }
+    }
+    return buffer;
+}
+
+/**
+ * Lazily creates a lightweight procedural WebAudio ambient bed (hull speed hum,
+ * solar corona rumble, and docked Spaceport murmur) routed through `bus.masterGain`
+ * so master volume & muting apply uniformly. Never starts on a suspended context.
+ */
+export function getOrCreateAmbientSpaceAudio(
+    ctx: AudioContext,
+    bus: SfxDspBus,
+): AmbientSpaceAudioHandle | undefined {
+    const existing = ambientByContext.get(ctx);
+    if (existing) {
+        return existing;
+    }
+    if (
+        ctx.state !== 'running'
+        || typeof ctx.createOscillator !== 'function'
+        || typeof ctx.createBufferSource !== 'function'
+        || typeof ctx.createBiquadFilter !== 'function'
+        || typeof ctx.createGain !== 'function'
+    ) {
+        return undefined;
+    }
+    const noiseBuffer = buildAmbientNoiseBuffer(ctx);
+    if (!noiseBuffer) {
+        return undefined;
+    }
+
+    let noiseSource: AudioBufferSourceNode | undefined;
+    let coronaFilter: BiquadFilterNode | undefined;
+    let coronaGain: GainNode | undefined;
+    let hangarFilter: BiquadFilterNode | undefined;
+    let hangarGain: GainNode | undefined;
+    let oscA: OscillatorNode | undefined;
+    let oscB: OscillatorNode | undefined;
+    let hullFilter: BiquadFilterNode | undefined;
+    let hullGain: GainNode | undefined;
+
+    try {
+        const now = ctx.currentTime;
+
+        noiseSource = ctx.createBufferSource();
+        noiseSource.buffer = noiseBuffer;
+        noiseSource.loop = true;
+
+        coronaFilter = ctx.createBiquadFilter();
+        coronaFilter.type = 'lowpass';
+        coronaFilter.frequency.setValueAtTime(120, now);
+        coronaFilter.Q.setValueAtTime(0.9, now);
+
+        coronaGain = ctx.createGain();
+        coronaGain.gain.setValueAtTime(0, now);
+
+        noiseSource.connect(coronaFilter);
+        coronaFilter.connect(coronaGain);
+        coronaGain.connect(bus.masterGain);
+
+        hangarFilter = ctx.createBiquadFilter();
+        hangarFilter.type = 'bandpass';
+        hangarFilter.frequency.setValueAtTime(280, now);
+        hangarFilter.Q.setValueAtTime(1.4, now);
+
+        hangarGain = ctx.createGain();
+        hangarGain.gain.setValueAtTime(0, now);
+
+        noiseSource.connect(hangarFilter);
+        hangarFilter.connect(hangarGain);
+        hangarGain.connect(bus.masterGain);
+
+        oscA = ctx.createOscillator();
+        oscA.type = 'sine';
+        oscA.frequency.setValueAtTime(56, now);
+
+        oscB = ctx.createOscillator();
+        oscB.type = 'triangle';
+        oscB.frequency.setValueAtTime(84, now);
+
+        hullFilter = ctx.createBiquadFilter();
+        hullFilter.type = 'lowpass';
+        hullFilter.frequency.setValueAtTime(150, now);
+        hullFilter.Q.setValueAtTime(0.8, now);
+
+        hullGain = ctx.createGain();
+        hullGain.gain.setValueAtTime(0, now);
+
+        oscA.connect(hullFilter);
+        oscB.connect(hullFilter);
+        hullFilter.connect(hullGain);
+        hullGain.connect(bus.masterGain);
+
+        noiseSource.start(now);
+        oscA.start(now);
+        oscB.start(now);
+
+        let disposed = false;
+        const handle: AmbientSpaceAudioHandle = {
+            update(params: AmbientSpaceAudioParams) {
+                if (disposed || ctx.state !== 'running') {
+                    return;
+                }
+                const t = ctx.currentTime;
+                const speed = Math.max(0, Math.min(1, Number.isFinite(params.speedRatio) ? params.speedRatio : 0));
+                const solar = Math.max(0, Math.min(1, Number.isFinite(params.solarProximity) ? params.solarProximity : 0));
+                const inFlight = params.playerPresent && !params.spaceportOpen;
+
+                const targetCoronaGain = inFlight && solar > 0.01 ? Math.pow(solar, 1.4) * 0.065 : 0;
+                const targetCoronaHz = 115 + solar * 305;
+
+                const targetHangarGain = params.spaceportOpen ? 0.018 : 0;
+
+                const baseFreq = params.isVellos ? 148 : 56;
+                const pitchLift = params.isVellos ? 1 + speed * 0.28 : 1 + speed * 0.42;
+                const targetOscA = baseFreq * pitchLift;
+                const targetOscB = targetOscA * 1.5;
+                const targetHullHz = params.isVellos ? 320 + speed * 420 : 140 + speed * 140;
+                const targetHullGain = inFlight && speed > 0.03
+                    ? Math.pow(speed, 1.25) * (params.isVellos ? 0.020 : 0.024)
+                    : 0;
+
+                try {
+                    coronaGain?.gain.setTargetAtTime(targetCoronaGain, t, 0.14);
+                    coronaFilter?.frequency.setTargetAtTime(targetCoronaHz, t, 0.14);
+                    hangarGain?.gain.setTargetAtTime(targetHangarGain, t, 0.22);
+                    oscA?.frequency.setTargetAtTime(targetOscA, t, 0.12);
+                    oscB?.frequency.setTargetAtTime(targetOscB, t, 0.12);
+                    hullFilter?.frequency.setTargetAtTime(targetHullHz, t, 0.12);
+                    hullGain?.gain.setTargetAtTime(targetHullGain, t, 0.16);
+                } catch {
+                    // Ignore closed context
+                }
+            },
+            dispose() {
+                if (disposed) {
+                    return;
+                }
+                disposed = true;
+                ambientByContext.delete(ctx);
+                for (const node of [noiseSource, oscA, oscB]) {
+                    try {
+                        node?.stop();
+                    } catch {
+                        // Already stopped
+                    }
+                }
+                for (const node of [
+                    noiseSource,
+                    coronaFilter,
+                    coronaGain,
+                    hangarFilter,
+                    hangarGain,
+                    oscA,
+                    oscB,
+                    hullFilter,
+                    hullGain,
+                ]) {
+                    try {
+                        node?.disconnect();
+                    } catch {
+                        // Already disconnected
+                    }
+                }
+            },
+        };
+        ambientByContext.set(ctx, handle);
+        return handle;
+    } catch {
+        for (const node of [noiseSource, oscA, oscB]) {
+            try {
+                node?.stop();
+            } catch {
+                // Ignore
+            }
+        }
+        for (const node of [
+            noiseSource,
+            coronaFilter,
+            coronaGain,
+            hangarFilter,
+            hangarGain,
+            oscA,
+            oscB,
+            hullFilter,
+            hullGain,
+        ]) {
+            try {
+                node?.disconnect();
+            } catch {
+                // Ignore
+            }
+        }
+        return undefined;
+    }
+}
+
+export function disposeAmbientSpaceAudio(ctx: AudioContext): void {
+    ambientByContext.get(ctx)?.dispose();
 }

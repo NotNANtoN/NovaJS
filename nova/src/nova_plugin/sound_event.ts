@@ -64,6 +64,7 @@ export interface SoundEventData {
     loop?: boolean;
     stop?: boolean;
     position?: { x: number, y: number };
+    velocity?: { x: number, y: number };
 }
 
 class SoundEcsEvent extends EcsEvent<SoundEventData> {
@@ -76,6 +77,9 @@ class SoundEcsEvent extends EcsEvent<SoundEventData> {
         const snapshot = { ...data };
         if (data.position !== undefined) {
             snapshot.position = { x: data.position.x, y: data.position.y };
+        }
+        if (data.velocity !== undefined) {
+            snapshot.velocity = { x: data.velocity.x, y: data.velocity.y };
         }
         emit(this, snapshot);
     }

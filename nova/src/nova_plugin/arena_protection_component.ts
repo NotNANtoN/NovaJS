@@ -1,6 +1,6 @@
 import * as t from 'io-ts';
 import { Component } from 'nova_ecs/component';
-import { wrappedDistSq } from 'nova_ecs/datatypes/position';
+import { BOUNDARY, wrappedDistSq } from 'nova_ecs/datatypes/position';
 import { Entity } from 'nova_ecs/entity';
 import { EntityMap } from 'nova_ecs/entity_map';
 import { MultiplayerData, replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
@@ -969,6 +969,61 @@ export function findInhabitedPortWithinRadius(
     return best;
 }
 
+export interface BeamDischargeSegment {
+    readonly startX: number;
+    readonly startY: number;
+    readonly endX: number;
+    readonly endY: number;
+}
+
+/**
+ * Finds the closest inhabited port whose `radius` perimeter intersects the
+ * directed beam segment `(start -> end)`, handling toroidal wrapping across
+ * `±BOUNDARY` by unwrapping each port relative to `start`.
+ */
+export function findInhabitedPortIntersectingSegment(
+    ports: readonly InhabitedPortRef[],
+    segment: BeamDischargeSegment,
+    radius: number,
+): InhabitedPortRef | undefined {
+    const { startX, startY, endX, endY } = segment;
+    if (
+        !Number.isFinite(startX)
+        || !Number.isFinite(startY)
+        || !Number.isFinite(endX)
+        || !Number.isFinite(endY)
+    ) {
+        return undefined;
+    }
+    const dx = endX - startX;
+    const dy = endY - startY;
+    const lenSq = dx * dx + dy * dy;
+    const rSq = radius * radius;
+    const span = BOUNDARY * 2;
+    let best: InhabitedPortRef | undefined;
+    let bestDistSq = rSq;
+    for (let i = 0; i < ports.length; i++) {
+        const port = ports[i]!;
+        let px = port.x - startX;
+        if (px > BOUNDARY) px -= span;
+        else if (px < -BOUNDARY) px += span;
+        let py = port.y - startY;
+        if (py > BOUNDARY) py -= span;
+        else if (py < -BOUNDARY) py += span;
+        const t = lenSq > 1e-9
+            ? Math.max(0, Math.min(1, (px * dx + py * dy) / lenSq))
+            : 0;
+        const cx = t * dx;
+        const cy = t * dy;
+        const distSq = (px - cx) * (px - cx) + (py - cy) * (py - cy);
+        if (distSq <= bestDistSq) {
+            bestDistSq = distSq;
+            best = port;
+        }
+    }
+    return best;
+}
+
 export type PortDefenseOutcome =
     | { kind: 'none' }
     | { kind: 'warning_emp'; port: InhabitedPortRef }
@@ -987,6 +1042,7 @@ export function evaluatePortDefenseOnWeaponDischarge(
         targetUuid?: string;
         targetProtected?: boolean;
         pairShooterUuid?: string;
+        beamSegment?: BeamDischargeSegment;
     },
 ): PortDefenseOutcome {
     const port = findInhabitedPortWithinRadius(
@@ -994,6 +1050,14 @@ export function evaluatePortDefenseOnWeaponDischarge(
         shooterX,
         shooterY,
         ARENA_PORT_DEFENSE_ORBIT_RADIUS,
+    ) ?? (
+        opts?.beamSegment
+            ? findInhabitedPortIntersectingSegment(
+                ports,
+                opts.beamSegment,
+                ARENA_PORT_DEFENSE_ORBIT_RADIUS,
+            )
+            : undefined
     );
     if (!port) {
         return { kind: 'none' };

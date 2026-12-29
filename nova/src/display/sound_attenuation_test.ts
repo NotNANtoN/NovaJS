@@ -4,9 +4,15 @@ import {
     distanceAttenuation,
     worldSoundVolume,
     worldSoundPan,
+    worldSoundDopplerRate,
+    proximityLowShelfGainDb,
     SOUND_FULL_VOLUME_RADIUS,
     SOUND_SILENCE_RADIUS,
     SOUND_FALLOFF_EXPONENT,
+    SOUND_DOPPLER_MIN_RATE,
+    SOUND_DOPPLER_MAX_RATE,
+    SOUND_PROXIMITY_WEIGHT_RADIUS,
+    SOUND_PROXIMITY_MAX_BOOST_DB,
 } from './sound_attenuation';
 import { BOUNDARY } from 'nova_ecs/datatypes/position';
 
@@ -60,5 +66,61 @@ describe('sound_attenuation', () => {
         const source = { x: BOUNDARY - 100, y: 0 };
         // Source is 200 units to the left across the wrap
         expect(worldSoundPan(source, listener, 1000)).toBeCloseTo(-0.2, 2);
+    });
+
+    it('computes velocity-based Doppler pitch shift with toroidal wrap and safe clamps', () => {
+        // Stationary relative velocity -> unity pitch
+        expect(worldSoundDopplerRate({ x: 300, y: 0 }, { x: 0, y: 0 }, { x: 0, y: 0 }, { x: 0, y: 0 })).toBe(1);
+        // Approaching fast from right (-vx toward listener at origin) -> higher pitch
+        const approaching = worldSoundDopplerRate(
+            { x: 400, y: 0 },
+            { x: -300, y: 0 },
+            { x: 0, y: 0 },
+            { x: 0, y: 0 },
+        );
+        expect(approaching).toBeGreaterThan(1.05);
+        expect(approaching).toBeLessThanOrEqual(SOUND_DOPPLER_MAX_RATE);
+
+        // Receding fast to right (+vx away from listener) -> lower pitch
+        const receding = worldSoundDopplerRate(
+            { x: 400, y: 0 },
+            { x: 300, y: 0 },
+            { x: 0, y: 0 },
+            { x: 0, y: 0 },
+        );
+        expect(receding).toBeLessThan(0.95);
+        expect(receding).toBeGreaterThanOrEqual(SOUND_DOPPLER_MIN_RATE);
+
+        // Extreme speeds stay clamped within musical bounds
+        expect(worldSoundDopplerRate(
+            { x: 400, y: 0 },
+            { x: -99_000, y: 0 },
+            { x: 0, y: 0 },
+            { x: 0, y: 0 },
+        )).toBe(SOUND_DOPPLER_MAX_RATE);
+        expect(worldSoundDopplerRate(
+            { x: 400, y: 0 },
+            { x: 99_000, y: 0 },
+            { x: 0, y: 0 },
+            { x: 0, y: 0 },
+        )).toBe(SOUND_DOPPLER_MIN_RATE);
+
+        // Across toroidal wrap seam: source at +BOUNDARY-100 moving east (+vx) approaches listener at -BOUNDARY+100
+        const wrappedApproach = worldSoundDopplerRate(
+            { x: BOUNDARY - 100, y: 0 },
+            { x: 300, y: 0 },
+            { x: -BOUNDARY + 100, y: 0 },
+            { x: 0, y: 0 },
+        );
+        expect(wrappedApproach).toBeGreaterThan(1.05);
+    });
+
+    it('scales proximity low-shelf sub-bass boost smoothly inside 280u and zeros outside', () => {
+        expect(proximityLowShelfGainDb(0)).toBeCloseTo(SOUND_PROXIMITY_MAX_BOOST_DB, 4);
+        expect(proximityLowShelfGainDb(140)).toBeGreaterThan(1);
+        expect(proximityLowShelfGainDb(140)).toBeLessThan(SOUND_PROXIMITY_MAX_BOOST_DB);
+        expect(proximityLowShelfGainDb(SOUND_PROXIMITY_WEIGHT_RADIUS)).toBe(0);
+        expect(proximityLowShelfGainDb(600)).toBe(0);
+        expect(proximityLowShelfGainDb(NaN)).toBe(0);
     });
 });

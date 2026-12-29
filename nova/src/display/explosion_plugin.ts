@@ -81,6 +81,7 @@ export const ExplosionSystem = new System({
                 SoundEvent.emit(emit, {
                     id: explosionData.sound,
                     position: movement.position,
+                    velocity: movement.velocity,
                 });
             }
         }

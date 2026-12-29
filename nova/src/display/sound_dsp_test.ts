@@ -17,17 +17,27 @@ import {
 } from '../nova_plugin/weapon_plugin';
 import { WeaponsStateComponent } from '../nova_plugin/weapons_state';
 import {
+    buildAmbientNoiseBuffer,
     buildDockingImpulseBuffer,
     classifySoundDspRoute,
     connectVoiceToDspBus,
+    disposeAmbientSpaceAudio,
     EMP_MUFFLE_IDLE_HZ,
     EMP_MUFFLE_LOW_HZ,
     explosionDelaySendGain,
+    getOrCreateAmbientSpaceAudio,
     getOrCreateSfxDspBus,
+    heavyWeaponDelaySendGain,
     playSpaceportCueViaDspBus,
     triggerEmpAudioMuffle,
 } from './sound_dsp';
 import { SoundPlugin, VolumeResource } from './sound_plugin';
+import { MovementPhysicsComponent, MovementStateComponent, MovementType } from 'nova_ecs/plugins/movement_plugin';
+import { Position } from 'nova_ecs/datatypes/position';
+import { Vector } from 'nova_ecs/datatypes/vector';
+import { Angle } from 'nova_ecs/datatypes/angle';
+import { ShipComponent } from '../nova_plugin/ship_component';
+import { RealmModeResource } from '../nova_plugin/realm';
 
 interface MockAudioParam {
     value: number;
@@ -164,6 +174,7 @@ function makeMockAudioContext(options: {
                 type: 'lowpass',
                 frequency: makeParam(20_000),
                 Q: makeParam(0.7),
+                gain: makeParam(0),
             });
             created.push(n);
             return n;
@@ -190,6 +201,16 @@ function makeMockAudioContext(options: {
             return n;
         };
     }
+    ctx.createOscillator = () => {
+        const n = makeNode('oscillator', {
+            type: 'sine',
+            frequency: makeParam(60),
+            start: () => undefined,
+            stop: () => undefined,
+        });
+        created.push(n);
+        return n;
+    };
     return {
         ctx: ctx as unknown as AudioContext,
         created,
@@ -479,5 +500,150 @@ describe('sound_dsp WebAudio immersion pipeline', () => {
         expect(soundIds).toEqual([]);
 
         world.removePlugin(SoundPlugin);
+    });
+
+    it('routes heavy ordnance & energy lances through the distant heavyWeaponSend reflection bus', () => {
+        expect(heavyWeaponDelaySendGain('nova:215', 0.35)).toBeGreaterThan(heavyWeaponDelaySendGain('nova:215', 1.0));
+        expect(heavyWeaponDelaySendGain('nova:200', 0.5)).toBe(0);
+
+        const { ctx } = makeMockAudioContext();
+        const bus = getOrCreateSfxDspBus(ctx, 0.7);
+        expect(bus.heavyWeaponSend).toBeDefined();
+
+        const railGain = ctx.createGain();
+        const railSend = connectVoiceToDspBus({
+            ctx,
+            bus,
+            gainNode: railGain,
+            id: 'nova:215',
+            attenuation: 0.45,
+            hasPosition: true,
+            spaceportOpen: false,
+            loop: false,
+        });
+        expect(railSend).toBeDefined();
+        expect((railSend as unknown as MockNode).connections).toContain(bus.heavyWeaponSend as unknown as MockNode);
+
+        // Light blaster stays dry without heavyWeaponSend
+        const lightGain = ctx.createGain();
+        const lightSend = connectVoiceToDspBus({
+            ctx,
+            bus,
+            gainNode: lightGain,
+            id: 'nova:200',
+            attenuation: 0.45,
+            hasPosition: true,
+            spaceportOpen: false,
+            loop: false,
+        });
+        expect(lightSend).toBeUndefined();
+    });
+
+    it('synthesizes seamless ambient space audio (hull speed, solar corona, Spaceport hangar) and disposes cleanly', () => {
+        const { ctx, created } = makeMockAudioContext();
+        const noiseBuf = buildAmbientNoiseBuffer(ctx)!;
+        expect(noiseBuf.numberOfChannels).toBe(2);
+        const ch0 = noiseBuf.getChannelData(0);
+        // Seamless loop boundary check: no sharp jump across wrap seam
+        expect(Math.abs(ch0[0]! - ch0[ch0.length - 1]!)).toBeLessThan(0.25);
+
+        const bus = getOrCreateSfxDspBus(ctx, 0.6);
+        const ambient = getOrCreateAmbientSpaceAudio(ctx, bus)!;
+        expect(ambient).toBeDefined();
+
+        const oscNodes = created.filter(n => n.kind === 'oscillator');
+        expect(oscNodes.length).toBe(2);
+
+        // Standard hull flying near solar corona
+        ambient.update({
+            speedRatio: 0.8,
+            solarProximity: 0.9,
+            isVellos: false,
+            spaceportOpen: false,
+            playerPresent: true,
+        });
+        expect(oscNodes[0]!.frequency!.value).toBeLessThan(100);
+
+        // Vell-os hull shifts up to crystalline harmonic register
+        ambient.update({
+            speedRatio: 0.8,
+            solarProximity: 0,
+            isVellos: true,
+            spaceportOpen: false,
+            playerPresent: true,
+        });
+        expect(oscNodes[0]!.frequency!.value).toBeGreaterThan(140);
+
+        disposeAmbientSpaceAudio(ctx);
+        for (const osc of oscNodes) {
+            expect(osc.disconnected).toBeTrue();
+        }
+    });
+
+    it('applies velocity Doppler pitch shift and proximity low-shelf weight in SoundPlugin and tears down ambient bed on remove', () => {
+        const { ctx, created } = makeMockAudioContext();
+        const fakeBuffer = ctx.createBuffer(1, 64, 44_100);
+        const fakeSound = {
+            media: { buffer: fakeBuffer, context: { audioContext: ctx } },
+            play: () => undefined,
+            stop: () => undefined,
+            volume: 1,
+        };
+
+        const world = new World('audio-depth-e2e');
+        world.resources.set(RealmModeResource, 'ffa_mega');
+        world.resources.set(GameDataResource, {
+            data: {
+                Sound: {
+                    getCached: () => fakeSound,
+                    get: () => Promise.resolve(fakeSound),
+                },
+            },
+        } as never);
+        world.addPlugin(SoundPlugin);
+        world.resources.get(VolumeResource)!.volume = 0.6;
+
+        const player = new Entity('player');
+        player.components.set(PlayerShipSelector, undefined);
+        player.components.set(ShipComponent, { id: 'nova:174' });
+        player.components.set(MovementStateComponent, {
+            position: new Position(500, 0),
+            velocity: new Vector(0, 0),
+            rotation: new Angle(0),
+            accelerating: 0,
+            turning: 0,
+            turnBack: false,
+        });
+        player.components.set(MovementPhysicsComponent, {
+            acceleration: 600,
+            maxVelocity: 600,
+            turnRate: 6,
+            movementType: MovementType.INERTIALESS,
+        });
+        world.entities.set('p1', player);
+
+        // Emit a close heavy explosion approaching the player fast -> Doppler > 1 + lowshelf proximity node!
+        SoundEvent.emit(world.emit.bind(world), {
+            id: 'nova:300',
+            position: { x: 600, y: 0 },
+            velocity: { x: -450, y: 0 },
+        });
+        world.step();
+
+        const sources = created.filter(n => n.kind === 'source' && !n.loop);
+        expect(sources.length).toBe(1);
+        expect(sources[0]!.playbackRate!.value).toBeGreaterThan(1.05);
+
+        const lowShelves = created.filter(n => n.kind === 'biquad' && n.type === 'lowshelf');
+        expect(lowShelves.length).toBe(1);
+        expect(lowShelves[0]!.gain!.value).toBeGreaterThan(2.0);
+
+        // AmbientSpaceAudioSystem spun up oscillators on the active context and cleans them up on removePlugin
+        const oscs = created.filter(n => n.kind === 'oscillator');
+        expect(oscs.length).toBe(2);
+        world.removePlugin(SoundPlugin);
+        for (const osc of oscs) {
+            expect(osc.disconnected).toBeTrue();
+        }
     });
 });

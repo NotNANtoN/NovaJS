@@ -7,7 +7,7 @@ import { Component } from 'nova_ecs/component';
 import { DisabledComponent, PlayerDeathComponent } from '../nova_plugin/death_plugin';
 import { Plugin } from 'nova_ecs/plugin';
 import { Resource } from 'nova_ecs/resource';
-import { MovementState, MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
+import { MovementPhysicsComponent, MovementState, MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { Query } from 'nova_ecs/query';
 import { System } from 'nova_ecs/system';
 import { SingletonComponent, World } from 'nova_ecs/world';
@@ -18,6 +18,9 @@ import { LandEvent, LandingResultEvent } from '../nova_plugin/planet_plugin';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { OwnerComponent, VulnerableToPD } from '../nova_plugin/fire_weapon_plugin';
 import { ShipComponent } from '../nova_plugin/ship_plugin';
+import { isVellosHullId } from '../nova_plugin/fuel';
+import { MEGA_STAR_CORONA_RADIUS } from '../nova_plugin/mega_system_layout';
+import { isFfaMegaRealmMode, RealmModeResource } from '../nova_plugin/realm';
 import { headingError } from '../nova_plugin/flight_controller';
 import { ActiveSecondaryWeapon, ChangeSecondaryEvent } from '../nova_plugin/weapon_plugin';
 import { ArenaProtectionComponent } from '../nova_plugin/arena_protection_component';
@@ -38,10 +41,13 @@ import {
 } from '../nova_plugin/sound_event';
 import {
     distanceAttenuation,
+    proximityLowShelfGainDb,
     SOUND_LOWPASS_MAX_HZ,
     SOUND_MAX_STEREO_PAN,
     SOUND_MIN_AUDIBLE_ATTENUATION,
+    SOUND_PROXIMITY_SHELF_HZ,
     soundDistance,
+    worldSoundDopplerRate,
     worldSoundLowpassHz,
     worldSoundPan,
 } from './sound_attenuation';
@@ -54,7 +60,11 @@ import {
 } from './music';
 import {
     connectVoiceToDspBus,
+    disposeAmbientSpaceAudio,
+    getOrCreateAmbientSpaceAudio,
     getOrCreateSfxDspBus,
+    HEAVY_EXPLOSION_SOUND_IDS,
+    HEAVY_WEAPON_SOUND_IDS,
     syncSfxDspMasterVolume,
     triggerEmpAudioMuffle,
 } from './sound_dsp';
@@ -85,7 +95,7 @@ interface ActiveVoice {
     readonly startedAt: number;
     currentAttenuation: number;
     stop(fadeSec?: number): void;
-    updateSpatial?(attenuation: number, pan: number, lowpassHz: number): void;
+    updateSpatial?(attenuation: number, pan: number, lowpassHz: number, dopplerRate?: number): void;
 }
 
 interface PendingPlaySpec {
@@ -94,6 +104,8 @@ interface PendingPlaySpec {
     attenuation: number;
     pan: number;
     lowpassHz: number;
+    dopplerRate: number;
+    proximityBoostDb: number;
     hasPosition: boolean;
     requestedAt: number;
 }
@@ -107,6 +119,7 @@ interface SoundMixerState {
     readonly weaponLoopLastSeen: Map<string, number>;
     wasEmpJammed: boolean;
     lastListenerPos?: { x: number; y: number };
+    lastListenerVel?: { x: number; y: number };
     unsubscribeMasterVolume?: () => void;
 }
 
@@ -237,6 +250,12 @@ const PlayerMovementQuery = new Query([
     PlayerShipSelector,
     MovementStateComponent,
 ] as const);
+const PlayerAmbientQuery = new Query([
+    PlayerShipSelector,
+    MovementStateComponent,
+    Optional(ShipComponent),
+    Optional(MovementPhysicsComponent),
+] as const, 'PlayerAmbientAudio');
 const PlayerPresenceQuery = new Query([
     PlayerShipSelector,
 ] as const);
@@ -346,6 +365,8 @@ function playLoadedSound(params: {
     attenuation: number;
     pan: number;
     lowpassHz: number;
+    dopplerRate?: number;
+    proximityBoostDb?: number;
     hasPosition: boolean;
     spaceportOpen: boolean;
     masterVolume: number;
@@ -359,6 +380,8 @@ function playLoadedSound(params: {
         attenuation,
         pan,
         lowpassHz,
+        dopplerRate = 1,
+        proximityBoostDb = 0,
         hasPosition,
         spaceportOpen,
         masterVolume,
@@ -373,7 +396,7 @@ function playLoadedSound(params: {
             // loudness so a distant NPC firing the same beam cannot momentarily duck the player's
             // closer beam before LoopingSoundTrackerSystem steps.
             if (!hasPosition || attenuation >= existingLoop.currentAttenuation) {
-                existingLoop.updateSpatial?.(attenuation, pan, lowpassHz);
+                existingLoop.updateSpatial?.(attenuation, pan, lowpassHz, dopplerRate);
             }
             return;
         }
@@ -424,6 +447,7 @@ function playLoadedSound(params: {
         const { ctx, buffer } = webAudio;
         let source: AudioBufferSourceNode | undefined;
         let filterNode: BiquadFilterNode | undefined;
+        let shelfNode: BiquadFilterNode | undefined;
         let pannerNode: StereoPannerNode | undefined;
         let gainNode: GainNode | undefined;
         let sendGainNode: GainNode | undefined;
@@ -442,6 +466,7 @@ function playLoadedSound(params: {
             try {
                 source?.disconnect();
                 filterNode?.disconnect();
+                shelfNode?.disconnect();
                 pannerNode?.disconnect();
                 gainNode?.disconnect();
                 sendGainNode?.disconnect();
@@ -456,8 +481,15 @@ function playLoadedSound(params: {
             source = ctx.createBufferSource();
             source.buffer = buffer;
             source.loop = loop;
-            if (!loop && hasPosition) {
-                source.playbackRate.value = 0.96 + Math.random() * 0.08;
+            if (hasPosition) {
+                if (loop) {
+                    source.playbackRate.value = dopplerRate;
+                } else {
+                    const jitter = Math.abs(dopplerRate - 1) > 0.005
+                        ? 0.98 + Math.random() * 0.04
+                        : 0.96 + Math.random() * 0.08;
+                    source.playbackRate.value = dopplerRate * jitter;
+                }
             }
 
             gainNode = ctx.createGain();
@@ -478,6 +510,18 @@ function playLoadedSound(params: {
                 filterNode.Q.setValueAtTime(0.7, nowAudio);
                 head.connect(filterNode);
                 head = filterNode;
+            }
+
+            if (!loop && proximityBoostDb > 0.25 && typeof ctx.createBiquadFilter === 'function') {
+                const candidate = ctx.createBiquadFilter();
+                if (candidate.gain && typeof candidate.gain.setValueAtTime === 'function') {
+                    shelfNode = candidate;
+                    shelfNode.type = 'lowshelf';
+                    shelfNode.frequency.setValueAtTime(SOUND_PROXIMITY_SHELF_HZ, nowAudio);
+                    shelfNode.gain.setValueAtTime(proximityBoostDb, nowAudio);
+                    head.connect(shelfNode);
+                    head = shelfNode;
+                }
             }
 
             if ((loop || Math.abs(pan) > 0.01) && typeof ctx.createStereoPanner === 'function') {
@@ -531,7 +575,7 @@ function playLoadedSound(params: {
                         cleanup();
                     }
                 },
-                updateSpatial(nextAtten: number, nextPan: number, nextLowpassHz: number) {
+                updateSpatial(nextAtten: number, nextPan: number, nextLowpassHz: number, nextDopplerRate = 1) {
                     if (stopped) return;
                     const clampedAtten = Math.max(0, Math.min(1, nextAtten));
                     createdVoice.currentAttenuation = clampedAtten;
@@ -544,6 +588,15 @@ function playLoadedSound(params: {
                         );
                         activePanner?.pan.setTargetAtTime(nextPan, t, LOOP_SMOOTH_TIME_CONSTANT_S);
                         activeFilter?.frequency.setTargetAtTime(nextLowpassHz, t, LOOP_SMOOTH_TIME_CONSTANT_S);
+                        if (typeof activeSource.playbackRate?.setTargetAtTime === 'function') {
+                            activeSource.playbackRate.setTargetAtTime(
+                                nextDopplerRate,
+                                t,
+                                LOOP_SMOOTH_TIME_CONSTANT_S,
+                            );
+                        } else if (activeSource.playbackRate) {
+                            activeSource.playbackRate.value = nextDopplerRate;
+                        }
                     } catch {
                         // Ignore closed context
                     }
@@ -671,7 +724,7 @@ const SoundSystem = new System({
     args: [SoundEvent, GameDataResource, LoopingSounds, LoadedSounds,
         PendingSounds, FailedSounds, VolumeResource, PlayerMovementQuery,
         SingletonComponent, SoundMixerResource, GetWorld] as const,
-    step({ id, loop = false, stop = false, position }, gameData, loopingSounds, loadedSounds,
+    step({ id, loop = false, stop = false, position, velocity }, gameData, loopingSounds, loadedSounds,
         pendingSounds, failedSounds, volumeResource, players, _singleton, mixer, world) {
         if (stop) {
             stopSoundById(id, loopingSounds, loadedSounds, pendingSounds, mixer);
@@ -681,11 +734,13 @@ const SoundSystem = new System({
             return;
         }
 
-        const liveListener = players[0]?.[2].position;
-        if (liveListener) {
-            mixer.lastListenerPos = { x: liveListener.x, y: liveListener.y };
+        const liveMovement = players[0]?.[2];
+        if (liveMovement) {
+            mixer.lastListenerPos = { x: liveMovement.position.x, y: liveMovement.position.y };
+            mixer.lastListenerVel = { x: liveMovement.velocity.x, y: liveMovement.velocity.y };
         }
-        const listener = liveListener ?? mixer.lastListenerPos;
+        const listener = liveMovement?.position ?? mixer.lastListenerPos;
+        const listenerVel = liveMovement?.velocity ?? mixer.lastListenerVel;
         const hasPosition = position !== undefined;
 
         const spaceportOpen = isSpaceportOpen(world);
@@ -696,6 +751,8 @@ const SoundSystem = new System({
         let attenuation = 1;
         let pan = 0;
         let lowpassHz = SOUND_LOWPASS_MAX_HZ;
+        let dopplerRate = 1;
+        let proximityBoostDb = 0;
         if (hasPosition && listener) {
             const dist = soundDistance(position, listener);
             attenuation = distanceAttenuation(dist);
@@ -704,6 +761,12 @@ const SoundSystem = new System({
             }
             pan = worldSoundPan(position, listener, 1400, SOUND_MAX_STEREO_PAN);
             lowpassHz = worldSoundLowpassHz(dist);
+            if (velocity && listenerVel) {
+                dopplerRate = worldSoundDopplerRate(position, velocity, listener, listenerVel);
+            }
+            if (HEAVY_EXPLOSION_SOUND_IDS.has(id) || HEAVY_WEAPON_SOUND_IDS.has(id)) {
+                proximityBoostDb = proximityLowShelfGainDb(dist);
+            }
         }
 
         const masterVolume = volumeResource.volume;
@@ -721,6 +784,8 @@ const SoundSystem = new System({
                 attenuation,
                 pan,
                 lowpassHz,
+                dopplerRate,
+                proximityBoostDb,
                 hasPosition,
                 spaceportOpen,
                 masterVolume,
@@ -737,6 +802,8 @@ const SoundSystem = new System({
                 existingSpec.attenuation = attenuation;
                 existingSpec.pan = pan;
                 existingSpec.lowpassHz = lowpassHz;
+                existingSpec.dopplerRate = dopplerRate;
+                existingSpec.proximityBoostDb = proximityBoostDb;
                 existingSpec.hasPosition = existingSpec.hasPosition && hasPosition;
             }
             existingSpec.requestedAt = Date.now();
@@ -751,6 +818,8 @@ const SoundSystem = new System({
             attenuation,
             pan,
             lowpassHz,
+            dopplerRate,
+            proximityBoostDb,
             hasPosition,
             requestedAt: Date.now(),
         };
@@ -780,6 +849,8 @@ const SoundSystem = new System({
                 attenuation: spec.attenuation,
                 pan: spec.pan,
                 lowpassHz: spec.lowpassHz,
+                dopplerRate: spec.dopplerRate,
+                proximityBoostDb: spec.proximityBoostDb,
                 hasPosition: spec.hasPosition,
                 spaceportOpen: nowSpaceportOpen,
                 masterVolume: currentMasterVolume,
@@ -1232,7 +1303,7 @@ export function stopHyperjumpSounds(world?: { resources: { get: (res: any) => an
     }
 }
 
-const nearestLoopPosScratch = new Map<string, { dist: number; x: number; y: number }>();
+const nearestLoopPosScratch = new Map<string, { dist: number; x: number; y: number; vx: number; vy: number }>();
 
 const LoopingSoundTrackerSystem = new System({
     name: 'LoopingSoundTrackerSystem',
@@ -1264,11 +1335,13 @@ const LoopingSoundTrackerSystem = new System({
         mixer,
         world,
     ) {
-        const liveListener = players[0]?.[2].position;
-        if (liveListener) {
-            mixer.lastListenerPos = { x: liveListener.x, y: liveListener.y };
+        const liveMovement = players[0]?.[2];
+        if (liveMovement) {
+            mixer.lastListenerPos = { x: liveMovement.position.x, y: liveMovement.position.y };
+            mixer.lastListenerVel = { x: liveMovement.velocity.x, y: liveMovement.velocity.y };
         }
-        const listener = liveListener ?? mixer.lastListenerPos;
+        const listener = liveMovement?.position ?? mixer.lastListenerPos;
+        const listenerVel = liveMovement?.velocity ?? mixer.lastListenerVel;
         if (
             beams.length === 0
             && projectiles.length === 0
@@ -1289,22 +1362,27 @@ const LoopingSoundTrackerSystem = new System({
         const now = Date.now();
         nearestLoopPosScratch.clear();
 
-        const considerEmitter = (soundId: string | undefined, loopSound: boolean | undefined, pos: { x: number; y: number }) => {
+        const considerEmitter = (
+            soundId: string | undefined,
+            loopSound: boolean | undefined,
+            pos: { x: number; y: number },
+            vel: { x: number; y: number },
+        ) => {
             if (!soundId || !loopSound) return;
             const dist = listener ? soundDistance(pos, listener) : 0;
             const prev = nearestLoopPosScratch.get(soundId);
             if (!prev || dist < prev.dist) {
-                nearestLoopPosScratch.set(soundId, { dist, x: pos.x, y: pos.y });
+                nearestLoopPosScratch.set(soundId, { dist, x: pos.x, y: pos.y, vx: vel.x, vy: vel.y });
             }
         };
 
         for (let i = 0; i < beams.length; i++) {
             const [bData, mov] = beams[i]!;
-            considerEmitter(bData.sound, bData.loopSound, mov.position);
+            considerEmitter(bData.sound, bData.loopSound, mov.position, mov.velocity);
         }
         for (let i = 0; i < projectiles.length; i++) {
             const [pData, mov] = projectiles[i]!;
-            considerEmitter(pData.sound, pData.loopSound, mov.position);
+            considerEmitter(pData.sound, pData.loopSound, mov.position, mov.velocity);
         }
 
         for (const [soundId, nearest] of nearestLoopPosScratch) {
@@ -1321,8 +1399,16 @@ const LoopingSoundTrackerSystem = new System({
                 ? worldSoundPan(nearest, listener, 1400, SOUND_MAX_STEREO_PAN)
                 : 0;
             const lowpassHz = worldSoundLowpassHz(nearest.dist);
+            const dopplerRate = listener && listenerVel
+                ? worldSoundDopplerRate(
+                    nearest,
+                    { x: nearest.vx, y: nearest.vy },
+                    listener,
+                    listenerVel,
+                )
+                : 1;
             if (existing) {
-                existing.updateSpatial?.(attenuation, pan, lowpassHz);
+                existing.updateSpatial?.(attenuation, pan, lowpassHz, dopplerRate);
             } else if (!failedSounds.has(soundId)) {
                 const cached = loadedSounds.get(soundId) ?? (gameData as GameData).data.Sound.getCached(soundId);
                 if (cached) {
@@ -1334,6 +1420,7 @@ const LoopingSoundTrackerSystem = new System({
                         attenuation,
                         pan,
                         lowpassHz,
+                        dopplerRate,
                         hasPosition: true,
                         spaceportOpen,
                         masterVolume: volumeResource.volume,
@@ -1391,6 +1478,75 @@ export const EmpAudioMuffleSystem = new System({
             }
         }
         mixer.wasEmpJammed = isJammed;
+    },
+});
+
+const SOLAR_AUDIO_OUTER_RADIUS = MEGA_STAR_CORONA_RADIUS + 420;
+const SOLAR_AUDIO_INNER_RADIUS = 320;
+
+/**
+ * Drives the subtle procedural WebAudio spatial bed (hull speed harmonic hum,
+ * solar corona proximity rumble, and docked Spaceport hangar murmur) across
+ * active running AudioContexts without creating any external audio requests.
+ */
+export const AmbientSpaceAudioSystem = new System({
+    name: 'AmbientSpaceAudioSystem',
+    args: [
+        SingletonComponent,
+        PlayerAmbientQuery,
+        SoundMixerResource,
+        VolumeResource,
+        Optional(RealmModeResource),
+        GetWorld,
+    ] as const,
+    step(_singleton, players, mixer, volumeResource, realmMode, world) {
+        if (mixer.activeContexts.size === 0) {
+            return;
+        }
+        const spaceportOpen = isSpaceportOpen(world);
+        const player = players[0];
+        const playerPresent = Boolean(player);
+        let speedRatio = 0;
+        let solarProximity = 0;
+        let isVellos = false;
+        if (player) {
+            const [, mov, ship, physics] = player;
+            const maxVel = Math.max(200, physics?.maxVelocity ?? 400);
+            const speed = Math.hypot(mov.velocity.x, mov.velocity.y);
+            speedRatio = Math.max(0, Math.min(1, speed / maxVel));
+            isVellos = isVellosHullId(ship?.id);
+            if (isFfaMegaRealmMode(realmMode)) {
+                const sunDist = Math.hypot(mov.position.x, mov.position.y);
+                if (sunDist < SOLAR_AUDIO_OUTER_RADIUS) {
+                    solarProximity = Math.max(
+                        0,
+                        Math.min(
+                            1,
+                            (SOLAR_AUDIO_OUTER_RADIUS - sunDist)
+                                / (SOLAR_AUDIO_OUTER_RADIUS - SOLAR_AUDIO_INNER_RADIUS),
+                        ),
+                    );
+                }
+            }
+        }
+        const masterVol = volumeResource.volume;
+        if (masterVol <= 0) {
+            return;
+        }
+        for (const ctx of mixer.activeContexts) {
+            if (ctx.state !== 'running') {
+                continue;
+            }
+            const bus = getOrCreateSfxDspBus(ctx, masterVol);
+            const ambient = getOrCreateAmbientSpaceAudio(ctx, bus);
+            ambient?.update({
+                speedRatio,
+                solarProximity,
+                isVellos,
+                spaceportOpen,
+                playerPresent,
+            });
+        }
     },
 });
 
@@ -1455,6 +1611,7 @@ export const SoundPlugin: Plugin = {
         });
         world.addSystem(SoundSystem);
         world.addSystem(LoopingSoundTrackerSystem);
+        world.addSystem(AmbientSpaceAudioSystem);
         world.addSystem(VolumeControlSystem);
         world.addSystem(TargetSelectionSoundSystem);
         world.addSystem(SecondaryCycleSoundSystem);
@@ -1476,6 +1633,10 @@ export const SoundPlugin: Plugin = {
         const pendingSounds = world.resources.get(PendingSounds);
         if (mixer && loopingSounds && loadedSounds && pendingSounds) {
             stopSoundById(undefined, loopingSounds, loadedSounds, pendingSounds, mixer);
+            for (const ctx of mixer.activeContexts) {
+                disposeAmbientSpaceAudio(ctx);
+            }
+            mixer.activeContexts.clear();
             mixer.unsubscribeMasterVolume?.();
         } else if (loopingSounds) {
             for (const sound of loopingSounds.values()) {
@@ -1484,6 +1645,7 @@ export const SoundPlugin: Plugin = {
         }
         world.removeSystem(SoundSystem);
         world.removeSystem(LoopingSoundTrackerSystem);
+        world.removeSystem(AmbientSpaceAudioSystem);
         world.removeSystem(VolumeControlSystem);
         world.removeSystem(TargetSelectionSoundSystem);
         world.removeSystem(SecondaryCycleSoundSystem);

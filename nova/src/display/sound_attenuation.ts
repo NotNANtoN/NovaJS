@@ -41,6 +41,16 @@ export const SOUND_LOWPASS_START_RADIUS = 420;
 export const SOUND_LOWPASS_MAX_HZ = 18_000;
 export const SOUND_LOWPASS_MIN_HZ = 2_800;
 
+/** Effective wave speed (u/s) for subtle space-opera Doppler pitch shifts. */
+export const SOUND_DOPPLER_SPEED = 2_400;
+export const SOUND_DOPPLER_MIN_RATE = 0.90;
+export const SOUND_DOPPLER_MAX_RATE = 1.12;
+
+/** Close-range radius inside which heavy detonations gain subtle sub-bass hull weight. */
+export const SOUND_PROXIMITY_WEIGHT_RADIUS = 280;
+export const SOUND_PROXIMITY_MAX_BOOST_DB = 5.5;
+export const SOUND_PROXIMITY_SHELF_HZ = 160;
+
 function wrappedAxisDistance(a: number, b: number): number {
     const direct = Math.abs(a - b);
     return Math.min(direct, BOUNDARY * 2 - direct);
@@ -125,4 +135,62 @@ export function worldSoundPan(
     const pan = dx / panWidth;
     const limit = Math.max(0, Math.min(1, maxPan));
     return Math.max(-limit, Math.min(limit, pan));
+}
+
+/**
+ * Computes a subtle, clamped playback-rate multiplier for velocity-based
+ * Doppler shift between a moving sound emitter and the listener across the
+ * wrapping system plane. Approaching emitters shift gently higher; receding
+ * emitters shift gently lower.
+ */
+export function worldSoundDopplerRate(
+    sourcePos: VectorLike | undefined,
+    sourceVel: VectorLike | undefined,
+    listenerPos: VectorLike | undefined,
+    listenerVel: VectorLike | undefined,
+): number {
+    if (!sourcePos || !sourceVel || !listenerPos || !listenerVel) {
+        return 1;
+    }
+    if (
+        !Number.isFinite(sourcePos.x) || !Number.isFinite(sourcePos.y)
+        || !Number.isFinite(sourceVel.x) || !Number.isFinite(sourceVel.y)
+        || !Number.isFinite(listenerPos.x) || !Number.isFinite(listenerPos.y)
+        || !Number.isFinite(listenerVel.x) || !Number.isFinite(listenerVel.y)
+    ) {
+        return 1;
+    }
+    let dx = listenerPos.x - sourcePos.x;
+    if (dx > BOUNDARY) dx -= BOUNDARY * 2;
+    else if (dx < -BOUNDARY) dx += BOUNDARY * 2;
+    let dy = listenerPos.y - sourcePos.y;
+    if (dy > BOUNDARY) dy -= BOUNDARY * 2;
+    else if (dy < -BOUNDARY) dy += BOUNDARY * 2;
+
+    const dist = Math.hypot(dx, dy);
+    if (dist < 1e-3) {
+        return 1;
+    }
+    const relVx = sourceVel.x - listenerVel.x;
+    const relVy = sourceVel.y - listenerVel.y;
+    // Positive closingSpeed means source is moving toward listener -> higher pitch.
+    const closingSpeed = (relVx * dx + relVy * dy) / dist;
+    if (Math.abs(closingSpeed) < 1e-3) {
+        return 1;
+    }
+    const denom = Math.max(SOUND_DOPPLER_SPEED * 0.5, SOUND_DOPPLER_SPEED - closingSpeed);
+    const rawRate = SOUND_DOPPLER_SPEED / denom;
+    return Math.max(SOUND_DOPPLER_MIN_RATE, Math.min(SOUND_DOPPLER_MAX_RATE, rawRate));
+}
+
+/**
+ * Subtle low-shelf boost (dB) for close-range heavy impacts and detonations
+ * so nearby explosions carry visceral hull-conducted bass weight.
+ */
+export function proximityLowShelfGainDb(distance: number): number {
+    if (!Number.isFinite(distance) || distance < 0 || distance >= SOUND_PROXIMITY_WEIGHT_RADIUS) {
+        return 0;
+    }
+    const t = 1 - distance / SOUND_PROXIMITY_WEIGHT_RADIUS;
+    return Math.pow(t, 1.5) * SOUND_PROXIMITY_MAX_BOOST_DB;
 }

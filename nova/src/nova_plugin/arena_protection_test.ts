@@ -16,10 +16,15 @@ import { getDefaultShipData } from 'novadatainterface/ShipData';
 import { getDefaultSystemData } from 'novadatainterface/SystemData';
 import { getDefaultBeamWeaponData, getDefaultProjectileWeaponData } from 'novadatainterface/WeaponData';
 import { DefaultMap } from 'nova_ecs/utils';
-import { BeamDataComponent, BeamStateComponent, BeamSystem } from './beam_plugin';
+import { AnimationComponent } from './animation_plugin';
+import { BeamDataComponent, BeamPlugin, BeamStateComponent, BeamSystem } from './beam_plugin';
+import { EntityBudgetPlugin } from './entity_budget';
+import { GameDataResource } from './game_data_resource';
+import { MovementPhysicsComponent, MovementType } from 'nova_ecs/plugins/movement_plugin';
 import { CreateTime } from './create_time';
 import {
     FireSubs,
+    FireWeaponPlugin,
     getDefaultWeaponLocalState,
     OwnerComponent,
     SourceComponent,
@@ -28,7 +33,7 @@ import {
     WeaponsComponent,
 } from './fire_weapon_plugin';
 import { FireIntentComponent } from './fire_sync';
-import { ServerFireIntentSystem, WeaponsSystem } from './weapon_plugin';
+import { ServerFireIntentSystem, WeaponPlugin, WeaponsSystem } from './weapon_plugin';
 import {
     ARENA_PORT_AGGRO_DURATION_MS,
     ARENA_PORT_DEFENSE_DISENGAGE_RADIUS,
@@ -45,6 +50,7 @@ import {
     createArenaProtectionState,
     evaluatePortDefenseOnShipAttack,
     evaluatePortDefenseOnWeaponDischarge,
+    findInhabitedPortIntersectingSegment,
     isArenaShipProtected,
     isPlanetHostileToStatus,
     isShipWeaponsJammed,
@@ -1977,5 +1983,193 @@ describe('PR #40 balance, spawn protection, port defense, and diegetic Kuiper ri
         world.step();
         expect(protState.portWarningsByKey.has('nova:128:pilot-warn')).toBeFalse();
         expect(pilot.components.get(ArenaProtectionComponent)?.portWarnPlanetId).toBeUndefined();
+    });
+
+    it('detects beam discharge segments crossing into an inhabited port perimeter (including chords and toroidal wrap seams)', () => {
+        const earth = { id: 'nova:128', name: 'Earth', x: 1_450, y: 0 };
+        const seamPort = { id: 'nova:158', name: 'Mars', x: -9_950, y: 0 };
+        const ports = [earth, seamPort];
+
+        // 1. Beam fired from outside 220u (r=320u) straight INTO Earth's 220u perimeter (380u Winter Tempest)
+        expect(findInhabitedPortIntersectingSegment(
+            ports,
+            { startX: 1_770, startY: 0, endX: 1_390, endY: 0 },
+            ARENA_PORT_DEFENSE_ORBIT_RADIUS,
+        )?.id).toBe('nova:128');
+
+        // 2. Chord crossing through Earth's 220u perimeter while BOTH endpoints stay outside 220u
+        expect(findInhabitedPortIntersectingSegment(
+            ports,
+            { startX: 1_250, startY: 150, endX: 1_650, endY: 150 },
+            ARENA_PORT_DEFENSE_ORBIT_RADIUS,
+        )?.id).toBe('nova:128');
+
+        // 3. Beam fired AWAY from Earth from outside 220u must NOT trigger
+        expect(findInhabitedPortIntersectingSegment(
+            ports,
+            { startX: 1_770, startY: 0, endX: 2_150, endY: 0 },
+            ARENA_PORT_DEFENSE_ORBIT_RADIUS,
+        )).toBeUndefined();
+
+        // 4. Beam crossing the ±10,000 toroidal wrap seam into Mars's 220u perimeter
+        expect(findInhabitedPortIntersectingSegment(
+            ports,
+            { startX: 9_800, startY: 0, endX: 10_180, endY: 0 },
+            ARENA_PORT_DEFENSE_ORBIT_RADIUS,
+        )?.id).toBe('nova:158');
+    });
+
+    it('triggers port defenses when Vell-os beams fire inside 220u or sweep from outside into a planet safety perimeter', async () => {
+        const gameData = new MockGameData();
+        const flower = {
+            ...getDefaultBeamWeaponData(),
+            id: 'nova:171',
+            name: 'Flower of Spring',
+            guidance: 'beam' as const,
+            ammoType: ['energy', 2] as ['energy', number],
+            reload: 0,
+            shotDuration: 33.333333333333336,
+            fireSimultaneously: false,
+            fireGroup: 'secondary' as const,
+            beamAnimation: { ...getDefaultBeamWeaponData().beamAnimation, length: 260, width: 1 },
+        };
+        const winter = {
+            ...flower,
+            id: 'nova:174',
+            name: 'Winter Tempest',
+            ammoType: ['energy', 15] as ['energy', number],
+            beamAnimation: { ...flower.beamAnimation, length: 380, width: 2 },
+        };
+        gameData.data.Weapon.map.set(flower.id, flower);
+        gameData.data.Weapon.map.set(winter.id, winter);
+
+        const world = new World('nova:130');
+        world.resources.set(GameDataResource, gameData);
+        world.addPlugin(DeltaPlugin);
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(RealmModeResource, 'ffa_mega');
+        const timeRes = { time: 40_000, delta_s: 0.016, delta_ms: 16, frame: 1 };
+        world.resources.set(TimeResource, timeRes);
+        world.addPlugin(EntityBudgetPlugin);
+        await world.addPlugin(FireWeaponPlugin);
+        await world.addPlugin(BeamPlugin);
+        await world.addPlugin(WeaponPlugin);
+        await world.addPlugin(ArenaProtectionPlugin);
+        await world.addPlugin(DeathPlugin);
+
+        const entries = world.resources.get(WeaponEntries)!;
+        await entries.get('nova:171');
+        await entries.get('nova:174');
+
+        const earth = new Entity('earth');
+        earth.components.set(PlanetComponent, { id: 'nova:128', name: 'Earth', canLand: true, inhabited: true });
+        earth.components.set(MovementStateComponent, {
+            position: new Position(1_450, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        world.entities.set('earth', earth);
+
+        const makeVellosPlayer = (id: string, x: number, y: number, rotAngle: number) => {
+            const p = new Entity(id);
+            const state = { ...createInitialPlayerState(), gameMode: 'ffa_mega' as const, shipId: 'nova:174', fuel: 700, kills: 1 };
+            p.components.set(PlayerStateComponent, state);
+            p.components.set(ShipComponent, { id: 'nova:174' });
+            p.components.set(MultiplayerData, { owner: `client-${id}` });
+            p.components.set(MovementStateComponent, {
+                position: new Position(x, y), velocity: new Vector(0, 0), rotation: new Angle(rotAngle),
+                accelerating: 0, turning: 0, turnBack: false,
+            });
+            p.components.set(MovementPhysicsComponent, {
+                acceleration: 600, maxVelocity: 600, turnRate: 6, movementType: MovementType.INERTIALESS,
+            });
+            p.components.set(AnimationComponent, getDefaultShipData().animation);
+            p.components.set(ShieldComponent, new Stat({ current: 990, max: 990, min: 0, recharge: 0 }));
+            p.components.set(ArmorComponent, new Stat({ current: 100, max: 100, min: 0, recharge: 0 }));
+            p.components.set(WeaponsStateComponent, new Map([
+                ['nova:171', { count: 1, firing: false }],
+                ['nova:174', { count: 1, firing: false }],
+            ]));
+            const ledger = new CombatLedger({ get: async () => undefined } as unknown as PlayerStorePort, gameData);
+            const auth = new CombatAuthority(ledger, `tok-${id}`, { shipId: 'nova:174', fuel: 700, ammo: {}, revision: 1 }, state);
+            p.components.set(CombatAuthorityComponent, auth);
+            return p;
+        };
+
+        // Player A: inside 220u (r = 100u) firing Flower of Spring
+        const pInside = makeVellosPlayer('vellos-inside', 1_550, 0, 0);
+        // Player B: outside 220u (r = 320u) firing 380u Winter Tempest straight west (-PI/2) INTO Earth's 220u perimeter
+        const pOutsideInto = makeVellosPlayer('vellos-into', 1_770, 0, -Math.PI / 2);
+        // Player C: outside 220u (r = 320u) firing 380u Winter Tempest east (+PI/2) AWAY from Earth
+        const pOutsideAway = makeVellosPlayer('vellos-away', 1_770, 0, Math.PI / 2);
+
+        world.entities.set('vellos-inside', pInside);
+        world.entities.set('vellos-into', pOutsideInto);
+        world.entities.set('vellos-away', pOutsideAway);
+
+        // First shot on the very first tick (verifying ArenaProtectionTickSystem runs before weapon fire)
+        pInside.components.set(FireIntentComponent, {
+            shots: [{
+                seq: 1, weaponId: 'nova:171', seed: 1, exitIndex: 0,
+                at: 40_000, position: new Position(1_550, 0), rotation: new Angle(0),
+                sourceVelocity: new Vector(0, 0), inaccuracy: 0,
+            }],
+        });
+        pOutsideInto.components.set(FireIntentComponent, {
+            shots: [{
+                seq: 1, weaponId: 'nova:174', seed: 2, exitIndex: 0,
+                at: 40_000, position: new Position(1_770, 0), rotation: new Angle(-Math.PI / 2),
+                sourceVelocity: new Vector(0, 0), inaccuracy: 0,
+            }],
+        });
+        pOutsideAway.components.set(FireIntentComponent, {
+            shots: [{
+                seq: 1, weaponId: 'nova:174', seed: 3, exitIndex: 0,
+                at: 40_000, position: new Position(1_770, 0), rotation: new Angle(Math.PI / 2),
+                sourceVelocity: new Vector(0, 0), inaccuracy: 0,
+            }],
+        });
+        world.step();
+
+        const prot = world.resources.get(ArenaProtectionStateResource)!;
+        // Inside 220u: immediate EMP warning + 1s weapon jam
+        expect(prot.portWarningsByKey.has('nova:128:vellos-inside')).toBeTrue();
+        expect(isShipWeaponsJammed(prot, pInside, 'vellos-inside', 40_000)).toBeTrue();
+        expect(pInside.components.get(ArenaProtectionComponent)?.portBeamEmp).toBeTrue();
+
+        // Outside 220u firing beam INTO 220u: warning logged without firing sentry outside 220u
+        expect(prot.portWarningsByKey.has('nova:128:vellos-into')).toBeTrue();
+        expect(pOutsideInto.components.get(ArenaProtectionComponent)?.portWarnPlanetId).toBe('nova:128');
+        expect(pOutsideInto.components.get(ArenaProtectionComponent)?.portBeamSeq).toBeUndefined();
+
+        // Outside 220u firing beam AWAY from Earth: untouched
+        expect(prot.portWarningsByKey.has('nova:128:vellos-away')).toBeFalse();
+        expect(pOutsideAway.components.get(ArenaProtectionComponent)?.portWarnPlanetId).toBeUndefined();
+
+        // After 1s EMP stun expires, repeat Vell-os beam escalates BOTH offenders to 15s red aggro
+        timeRes.time = 41_100;
+        pInside.components.set(FireIntentComponent, {
+            shots: [{
+                seq: 2, weaponId: 'nova:171', seed: 4, exitIndex: 0,
+                at: 41_100, position: new Position(1_550, 0), rotation: new Angle(0),
+                sourceVelocity: new Vector(0, 0), inaccuracy: 0,
+            }],
+        });
+        pOutsideInto.components.set(FireIntentComponent, {
+            shots: [{
+                seq: 2, weaponId: 'nova:174', seed: 5, exitIndex: 0,
+                at: 41_100, position: new Position(1_770, 0), rotation: new Angle(-Math.PI / 2),
+                sourceVelocity: new Vector(0, 0), inaccuracy: 0,
+            }],
+        });
+        world.step();
+
+        expect(prot.portAggroByKey.has('nova:128:vellos-inside')).toBeTrue();
+        expect(pInside.components.get(ArenaProtectionComponent)?.portAggroSec).toBe(15);
+        expect(pInside.components.get(ShieldComponent)!.current).toBeLessThan(990);
+
+        expect(prot.portAggroByKey.has('nova:128:vellos-into')).toBeTrue();
+        expect(pOutsideInto.components.get(ArenaProtectionComponent)?.portAggroSec).toBe(15);
+        // Sentries do not fire outside 220u until offender enters perimeter
+        expect(pOutsideInto.components.get(ShieldComponent)!.current).toBe(990);
     });
 });

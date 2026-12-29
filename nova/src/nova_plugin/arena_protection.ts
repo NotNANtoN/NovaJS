@@ -4,7 +4,7 @@ import { EntityMap } from 'nova_ecs/entity_map';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
-import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
+import { MovementStateComponent, MovementSystem } from 'nova_ecs/plugins/movement_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { Query } from 'nova_ecs/query';
 import { System } from 'nova_ecs/system';
@@ -49,6 +49,7 @@ import { PlatformResource } from './platform_plugin';
 import { PlayerStateComponent } from './player_state';
 import { isArenaRealmMode, RealmModeResource } from './realm';
 import { ShipComponent } from './ship_component';
+import { WeaponsSystem } from './weapon_plugin';
 
 export * from './arena_protection_component';
 
@@ -94,6 +95,8 @@ const ArenaPlanetsQuery = new Query([
 
 const ArenaProtectionTickSystem = new System({
     name: 'ArenaProtectionTickSystem',
+    after: [MovementSystem],
+    before: [WeaponsSystem],
     args: [
         SingletonComponent,
         ArenaShipsQuery,

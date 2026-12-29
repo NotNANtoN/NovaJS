@@ -346,6 +346,7 @@ class BeamWeaponEntry extends WeaponEntry {
                 id: this.data.sound,
                 loop: this.data.loopSound,
                 position,
+                ...(_sourceVelocity ? { velocity: _sourceVelocity } : {}),
             });
         }
         return beam;

@@ -38,6 +38,7 @@ import {
     applyPortDefenseResponseToWorld,
     ArenaProtectionState,
     ArenaProtectionStateResource,
+    BeamDischargeSegment,
     evaluatePortDefenseOnWeaponDischarge,
     isShipProtectedByEntity,
     isShipWeaponsJammed,
@@ -652,6 +653,26 @@ function addShotsOwed(weapon: WeaponData, state: WeaponState,
         Math.max(0, localState.shotsOwed ?? 1) + added);
 }
 
+function computeBeamDischargeSegment(
+    weaponData: WeaponData,
+    shot: FiredShot,
+): BeamDischargeSegment | undefined {
+    if (weaponData.type !== 'BeamWeaponData') {
+        return undefined;
+    }
+    const len = weaponData.beamAnimation?.length ?? 0;
+    if (!Number.isFinite(len) || len <= 0) {
+        return undefined;
+    }
+    const dir = shot.rotation.getUnitVector();
+    return {
+        startX: shot.position.x,
+        startY: shot.position.y,
+        endX: shot.position.x + dir.x * len,
+        endY: shot.position.y + dir.y * len,
+    };
+}
+
 function handleArenaPortWeaponDischarge(params: {
     protectionState: ArenaProtectionState | undefined;
     uuid: string;
@@ -661,6 +682,7 @@ function handleArenaPortWeaponDischarge(params: {
     emit: (event: any, data: any, entities?: string[]) => void;
     realmMode?: RealmGameMode;
     targetUuid?: string;
+    beamSegment?: BeamDischargeSegment;
 }): boolean {
     const {
         protectionState,
@@ -671,6 +693,7 @@ function handleArenaPortWeaponDischarge(params: {
         emit,
         realmMode,
         targetUuid,
+        beamSegment,
     } = params;
     if (!protectionState || protectionState.inhabitedPorts.length === 0 || !entities) {
         return false;
@@ -706,6 +729,7 @@ function handleArenaPortWeaponDischarge(params: {
             targetUuid,
             targetProtected,
             pairShooterUuid: rootUuid !== uuid ? rootUuid : undefined,
+            beamSegment,
         },
     );
     if (outcome.kind === 'none') {
@@ -967,6 +991,7 @@ export const WeaponsSystem = new System({
                                         emit,
                                         realmMode,
                                         targetUuid: firedTarget,
+                                        beamSegment: computeBeamDischargeSegment(weapon.data, shot),
                                     });
                                     if (isShipWeaponsJammed(protectionState, entity, uuid, time.time, platform)) {
                                         jammedByPort = true;
@@ -1014,6 +1039,7 @@ export const WeaponsSystem = new System({
                                     emit,
                                     realmMode,
                                     targetUuid: firedTarget,
+                                    beamSegment: computeBeamDischargeSegment(weapon.data, shot),
                                 });
                                 if (isShipWeaponsJammed(protectionState, entity, uuid, time.time, platform)) {
                                     jammedByPort = true;
@@ -1555,6 +1581,7 @@ export const ServerFireIntentSystem = new System({
                         emit,
                         realmMode,
                         targetUuid: fired.target ?? shot.target ?? targetComp?.target,
+                        beamSegment: computeBeamDischargeSegment(weapon.data, fired),
                     });
                     if (isShipWeaponsJammed(protectionState, entity, uuid, time.time, platform)) {
                         jammedDuringWeaponDrain = true;
