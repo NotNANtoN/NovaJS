@@ -159,12 +159,14 @@ const jsonPath = path.join(dataDir, "players.json");
 if (existsSync(sqlitePath)) {
     const name = `players-${ts}.sqlite`;
     const dest = path.join(outDir, name);
-    const src = new Database(sqlitePath, { readonly: true });
+    // Open readwrite (create: false) so SQLite WAL can map/create the -shm
+    // shared-memory index when absent while VACUUM INTO emits an isolated snapshot.
+    const src = new Database(sqlitePath, { readwrite: true, create: false });
     try {
         src.run("PRAGMA busy_timeout = 5000;");
         src.run("VACUUM INTO ?;", dest);
     } finally {
-        src.close();
+        src.close(true);
     }
     const verify = new Database(dest, { readonly: true });
     try {
@@ -179,7 +181,7 @@ if (existsSync(sqlitePath)) {
             throw new Error("SQLite backup is missing players table");
         }
     } finally {
-        verify.close();
+        verify.close(true);
     }
     writeFileSync(path.join(outDir, ".snapshot_name"), `${name}\n`, "utf8");
 } else if (existsSync(jsonPath)) {
@@ -196,10 +198,11 @@ if (existsSync(sqlitePath)) {
 }
 EOF
 
-# Mount novajs_player_data read-write (as the image's non-root bun user) so
-# SQLite WAL read-only handles can map/lock the -shm index without mutating
-# database pages, then emit a self-contained ACID snapshot via VACUUM INTO.
+# Mount novajs_player_data read-write as UID/GID 1000:1000 (matching the
+# runtime container's non-root bun user) so SQLite WAL can map/create the -shm
+# index without leaving root-owned files, then emit an ACID snapshot via VACUUM INTO.
 docker run --rm --network none \
+    --user 1000:1000 \
     --entrypoint bun \
     -v novajs_player_data:/data \
     -v "${backup_out_dir}:/backup" \

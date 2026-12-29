@@ -347,6 +347,7 @@ EOF
         "$repo_root/deploy/backup_player_data.sh" >/dev/null
 
     assert_contains "$docker_log" '--network none'
+    assert_contains "$docker_log" '--user 1000:1000'
     assert_contains "$docker_log" '--entrypoint bun'
     assert_contains "$docker_log" 'novajs_player_data:/data'
     assert_contains "$s3_put_log" 's3://novajs-assets/novajs/player-backups/players-'
@@ -356,9 +357,33 @@ EOF
             import { Database } from 'bun:sqlite';
             const db = new Database(process.argv[1], { readonly: true });
             const row = db.query('SELECT payload_json FROM players WHERE token = ?').get('pilot-wal');
-            db.close();
+            db.close(true);
             if (!row || JSON.parse(row.payload_json).credits !== 42000) {
                 throw new Error('Uploaded SQLite backup missing WAL pilot row');
+            }
+        " "$uploaded_copy"
+    fi
+
+    # 1b. SQLite WAL backup when -wal and -shm sidecars are absent (cleanly closed DB)
+    rm -f "${data_sqlite}/players.sqlite-wal" "${data_sqlite}/players.sqlite-shm" "$uploaded_copy"
+    : >"$s3_put_log"
+    PATH="${fake_bin}:${PATH}" \
+        NOVA_ENV_FILE="$env_file" \
+        FAKE_DATA_DIR="$data_sqlite" \
+        S3_PUT_LOG="$s3_put_log" \
+        DOCKER_LOG="$docker_log" \
+        CAPTURE_UPLOAD="$uploaded_copy" \
+        "$repo_root/deploy/backup_player_data.sh" >/dev/null
+
+    assert_contains "$s3_put_log" '.sqlite'
+    if command -v bun >/dev/null 2>&1; then
+        bun -e "
+            import { Database } from 'bun:sqlite';
+            const db = new Database(process.argv[1], { readonly: true });
+            const row = db.query('SELECT payload_json FROM players WHERE token = ?').get('pilot-wal');
+            db.close(true);
+            if (!row || JSON.parse(row.payload_json).credits !== 42000) {
+                throw new Error('Backup without -wal/-shm sidecars missing pilot row');
             }
         " "$uploaded_copy"
     fi

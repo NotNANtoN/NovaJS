@@ -6,6 +6,7 @@ import os from 'node:os';
 import * as t from 'io-ts';
 import {
     checkpointAndCloseDatabase,
+    isSqliteCorruptionError,
     openWalSqliteDatabase,
     resolveSqliteStorePaths,
 } from './sqlite_store_util';
@@ -309,7 +310,6 @@ export class PlayerStore implements PlayerStorePort {
     private readonly legacyJsonPath?: string;
     private db?: Database;
     private upsertPlayerStmt?: Statement;
-    private deletePlayerStmt?: Statement;
     private players = new Map<string, StoredPlayer>();
     // A flight save may rebase over combat-only revisions, never another
     // whole-state writer (reconnect, snapshot restore, or pilot replacement).
@@ -318,9 +318,9 @@ export class PlayerStore implements PlayerStorePort {
     private quarantinedPlayers = new Map<string, unknown>();
     private peerTokens = new Map<string, string>();
     private dirtyTokens = new Set<string>();
-    private deletedTokens = new Set<string>();
     private saveTimer?: NodeJS.Timeout;
     private writePromise: Promise<void> = Promise.resolve();
+    private closePromise?: Promise<void>;
     private fileQuarantined = false;
     private closed = false;
     private snapshotSequence = 0;
@@ -350,124 +350,221 @@ export class PlayerStore implements PlayerStorePort {
         return toPersistentPlayerState(createInitialPlayerState());
     }
 
-    private async load() {
-        let db: Database;
-        try {
-            db = await openWalSqliteDatabase(this.dbPath);
-            initializePlayerSchema(db);
-        } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            if (/not a database|malformed|corrupt/i.test(message)) {
-                this.fileQuarantined = true;
-                console.error(`Quarantining invalid player database '${this.dbPath}'`, error);
-                return;
-            }
-            throw error;
-        }
-        this.db = db;
-        this.upsertPlayerStmt = db.prepare(`
-            INSERT INTO players (
-                token, pilot_name, public_id, realm_mode, credits, kills,
-                schema_version, revision, saved_at, payload_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(token) DO UPDATE SET
-                pilot_name = excluded.pilot_name,
-                public_id = excluded.public_id,
-                realm_mode = excluded.realm_mode,
-                credits = excluded.credits,
-                kills = excluded.kills,
-                schema_version = excluded.schema_version,
-                revision = excluded.revision,
-                saved_at = excluded.saved_at,
-                payload_json = excluded.payload_json
-        `);
-        this.deletePlayerStmt = db.prepare('DELETE FROM players WHERE token = ?');
-
-        const playerCount = db
-            .query<{ count: number }>('SELECT COUNT(*) AS count FROM players')
-            .get()?.count ?? 0;
-        const quarantinedCount = db
-            .query<{ count: number }>('SELECT COUNT(*) AS count FROM quarantined_players')
-            .get()?.count ?? 0;
-        const migratedMarker = db
-            .query<{ value: string }>('SELECT value FROM store_meta WHERE key = ?')
-            .get('legacy_json_migrated_at');
-
-        if (playerCount === 0 && quarantinedCount === 0 && !migratedMarker && this.legacyJsonPath) {
-            const migrated = await this.migrateLegacyJson(db, this.legacyJsonPath);
-            if (migrated || this.fileQuarantined) {
-                return;
-            }
-        }
-
-        const rows = db
-            .query<{ token: string; payload_json: string }>(
-                'SELECT token, payload_json FROM players',
-            )
-            .all();
-        for (const row of rows) {
-            let parsed: unknown;
-            try {
-                parsed = JSON.parse(row.payload_json) as unknown;
-            } catch {
-                console.warn(`Quarantining invalid player record '${publicPilotId(row.token)}'`);
-                this.quarantinedPlayers.set(row.token, row.payload_json);
-                continue;
-            }
-            const decoded = decodeStoredPlayerRecord(row.token, parsed);
-            if (decoded.kind === 'valid') {
-                if (!this.dirtyTokens.has(row.token) && !this.deletedTokens.has(row.token)) {
-                    this.players.set(row.token, decoded.player);
-                }
-            } else {
-                this.quarantinedPlayers.set(row.token, decoded.raw);
-            }
-        }
-
-        const quarantinedRows = db
-            .query<{ token: string; raw_json: string }>(
-                'SELECT token, raw_json FROM quarantined_players',
-            )
-            .all();
-        for (const row of quarantinedRows) {
-            let parsed: unknown = row.raw_json;
-            try {
-                parsed = JSON.parse(row.raw_json) as unknown;
-            } catch {
-                // Keep raw string when stored quarantine payload is not valid JSON.
-            }
-            this.quarantinedPlayers.set(row.token, parsed);
-        }
-    }
-
-    private async migrateLegacyJson(db: Database, legacyJsonPath: string): Promise<boolean> {
+    private async readLegacyJsonFile(legacyJsonPath: string): Promise<
+        | { kind: 'missing-or-empty' }
+        | { kind: 'malformed' }
+        | { kind: 'valid'; records: Record<string, unknown> }
+    > {
         let serialized: string;
         try {
             serialized = await fs.readFile(legacyJsonPath, 'utf8');
         } catch (error) {
             if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-                return false;
+                return { kind: 'missing-or-empty' };
             }
             throw error;
         }
         if (serialized.trim().length === 0) {
-            return false;
+            return { kind: 'missing-or-empty' };
         }
-
         let raw: unknown;
         try {
             raw = JSON.parse(serialized) as unknown;
         } catch {
-            this.fileQuarantined = true;
-            console.error(`Quarantining invalid player data file `
-                + `'${this.filePath}'`);
-            return false;
+            return { kind: 'malformed' };
         }
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-            this.fileQuarantined = true;
-            console.error(`Quarantining invalid player data file `
-                + `'${this.filePath}'`);
-            return false;
+            return { kind: 'malformed' };
+        }
+        return { kind: 'valid', records: raw as Record<string, unknown> };
+    }
+
+    private async load() {
+        // Validate any legacy JSON file BEFORE creating a brand-new SQLite file,
+        // so a malformed players.json is quarantined cleanly without leaving an
+        // empty players.sqlite shadowing it on disk.
+        let preReadLegacyRecords: Record<string, unknown> | undefined;
+        if (this.legacyJsonPath) {
+            const dbExists = await fs.access(this.dbPath).then(() => true, () => false);
+            if (!dbExists) {
+                const preflight = await this.readLegacyJsonFile(this.legacyJsonPath);
+                if (preflight.kind === 'malformed') {
+                    this.fileQuarantined = true;
+                    console.error(`Quarantining invalid player data file `
+                        + `'${this.filePath}'`);
+                    return;
+                }
+                if (preflight.kind === 'valid') {
+                    preReadLegacyRecords = preflight.records;
+                }
+            }
+        }
+
+        let db: Database | undefined;
+        try {
+            db = await openWalSqliteDatabase(this.dbPath);
+            if (this.closed) {
+                checkpointAndCloseDatabase(db, this.dbPath);
+                return;
+            }
+            initializePlayerSchema(db);
+            const upsertPlayerStmt = db.query(`
+                INSERT INTO players (
+                    token, pilot_name, public_id, realm_mode, credits, kills,
+                    schema_version, revision, saved_at, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(token) DO UPDATE SET
+                    pilot_name = excluded.pilot_name,
+                    public_id = excluded.public_id,
+                    realm_mode = excluded.realm_mode,
+                    credits = excluded.credits,
+                    kills = excluded.kills,
+                    schema_version = excluded.schema_version,
+                    revision = excluded.revision,
+                    saved_at = excluded.saved_at,
+                    payload_json = excluded.payload_json
+            `);
+            this.db = db;
+            this.upsertPlayerStmt = upsertPlayerStmt;
+
+            const playerCount = db
+                .query<{ count: number }>('SELECT COUNT(*) AS count FROM players')
+                .get()?.count ?? 0;
+            const quarantinedCount = db
+                .query<{ count: number }>('SELECT COUNT(*) AS count FROM quarantined_players')
+                .get()?.count ?? 0;
+            const migratedMarker = db
+                .query<{ value: string }>('SELECT value FROM store_meta WHERE key = ?')
+                .get('legacy_json_migrated_at');
+
+            if (playerCount === 0 && quarantinedCount === 0 && !migratedMarker && this.legacyJsonPath) {
+                const migrated = await this.migrateLegacyJson(
+                    db,
+                    upsertPlayerStmt,
+                    this.legacyJsonPath,
+                    preReadLegacyRecords,
+                );
+                if (migrated || this.fileQuarantined) {
+                    return;
+                }
+            }
+
+            const rows = db
+                .query<{ token: string; payload_json: string }>(
+                    'SELECT token, payload_json FROM players',
+                )
+                .all();
+            for (const row of rows) {
+                let parsed: unknown;
+                try {
+                    parsed = JSON.parse(row.payload_json) as unknown;
+                } catch {
+                    console.warn(`Quarantining invalid player record '${publicPilotId(row.token)}'`);
+                    this.quarantinedPlayers.set(row.token, row.payload_json);
+                    continue;
+                }
+                const decoded = decodeStoredPlayerRecord(row.token, parsed);
+                if (decoded.kind === 'valid') {
+                    if (!this.dirtyTokens.has(row.token)) {
+                        this.players.set(row.token, decoded.player);
+                    }
+                } else {
+                    this.quarantinedPlayers.set(row.token, decoded.raw);
+                }
+            }
+
+            const quarantinedRows = db
+                .query<{ token: string; raw_json: string }>(
+                    'SELECT token, raw_json FROM quarantined_players',
+                )
+                .all();
+            const promotedEntries: Array<[string, StoredPlayer]> = [];
+            for (const row of quarantinedRows) {
+                let parsed: unknown = row.raw_json;
+                let parsedOk = false;
+                try {
+                    parsed = JSON.parse(row.raw_json) as unknown;
+                    parsedOk = true;
+                } catch {
+                    // Keep raw string when stored quarantine payload is not valid JSON.
+                }
+                if (parsedOk && !this.players.has(row.token)) {
+                    const rechecked = decodeStoredPlayerRecord(row.token, parsed);
+                    if (rechecked.kind === 'valid') {
+                        promotedEntries.push([row.token, rechecked.player]);
+                        continue;
+                    }
+                }
+                this.quarantinedPlayers.set(row.token, parsed);
+            }
+
+            if (promotedEntries.length > 0) {
+                const deleteQuarantinedStmt = db.query(
+                    'DELETE FROM quarantined_players WHERE token = ?',
+                );
+                const promoteTx = db.transaction(() => {
+                    for (const [token, player] of promotedEntries) {
+                        bindPlayerUpsert(upsertPlayerStmt, token, player);
+                        deleteQuarantinedStmt.run(token);
+                    }
+                });
+                promoteTx.immediate();
+                for (const [token, player] of promotedEntries) {
+                    this.quarantinedPlayers.delete(token);
+                    if (!this.dirtyTokens.has(token)) {
+                        this.players.set(token, player);
+                    }
+                }
+            }
+        } catch (error) {
+            if (isSqliteCorruptionError(error)) {
+                this.db = undefined;
+                this.upsertPlayerStmt = undefined;
+                if (db) {
+                    try {
+                        db.close(false);
+                    } catch {}
+                }
+                for (const token of [...this.players.keys()]) {
+                    if (!this.dirtyTokens.has(token)) {
+                        this.players.delete(token);
+                    }
+                }
+                this.quarantinedPlayers.clear();
+                this.fileQuarantined = true;
+                console.error(`Quarantining invalid player database '${this.dbPath}'`, error);
+                return;
+            }
+            this.db = undefined;
+            this.upsertPlayerStmt = undefined;
+            if (db) {
+                try {
+                    db.close(false);
+                } catch {}
+            }
+            throw error;
+        }
+    }
+
+    private async migrateLegacyJson(
+        db: Database,
+        upsertStmt: Statement,
+        legacyJsonPath: string,
+        preReadRecords?: Record<string, unknown>,
+    ): Promise<boolean> {
+        let records = preReadRecords;
+        if (!records) {
+            const loaded = await this.readLegacyJsonFile(legacyJsonPath);
+            if (loaded.kind === 'missing-or-empty') {
+                return false;
+            }
+            if (loaded.kind === 'malformed') {
+                this.fileQuarantined = true;
+                console.error(`Quarantining invalid player data file `
+                    + `'${this.filePath}'`);
+                return false;
+            }
+            records = loaded.records;
         }
 
         const validEntries: Array<[string, StoredPlayer]> = [];
@@ -477,7 +574,7 @@ export class PlayerStore implements PlayerStorePort {
             raw: unknown;
         }> = [];
 
-        for (const [token, value] of Object.entries(raw)) {
+        for (const [token, value] of Object.entries(records)) {
             const decoded = decodeStoredPlayerRecord(token, value);
             if (decoded.kind === 'valid') {
                 validEntries.push([token, decoded.player]);
@@ -490,13 +587,12 @@ export class PlayerStore implements PlayerStorePort {
             }
         }
 
-        const upsertStmt = this.upsertPlayerStmt!;
-        const upsertQuarantinedStmt = db.prepare(`
+        const upsertQuarantinedStmt = db.query(`
             INSERT OR REPLACE INTO quarantined_players (
                 token, raw_json, reason, quarantined_at
             ) VALUES (?, ?, ?, ?)
         `);
-        const upsertMetaStmt = db.prepare(
+        const upsertMetaStmt = db.query(
             'INSERT OR REPLACE INTO store_meta (key, value) VALUES (?, ?)',
         );
         const migratedAt = Date.now();
@@ -515,10 +611,11 @@ export class PlayerStore implements PlayerStorePort {
             upsertMetaStmt.run('legacy_json_migrated_at', String(migratedAt));
             upsertMetaStmt.run('legacy_json_source', legacyJsonPath);
         });
-        migrateTx();
+        migrateTx.immediate();
+        db.run('PRAGMA wal_checkpoint(TRUNCATE);');
 
         for (const [token, player] of validEntries) {
-            if (!this.dirtyTokens.has(token) && !this.deletedTokens.has(token)) {
+            if (!this.dirtyTokens.has(token)) {
                 this.players.set(token, player);
             }
         }
@@ -1027,13 +1124,12 @@ export class PlayerStore implements PlayerStorePort {
     }
 
     private markDirty(token: string) {
-        this.deletedTokens.delete(token);
         this.dirtyTokens.add(token);
         this.scheduleSave();
     }
 
     private scheduleSave() {
-        if (this.saveTimer !== undefined || this.closed) {
+        if (this.saveTimer !== undefined || this.closed || this.fileQuarantined) {
             return;
         }
         this.saveTimer = setTimeout(() => {
@@ -1052,44 +1148,37 @@ export class PlayerStore implements PlayerStorePort {
                 clearTimeout(this.saveTimer);
                 this.saveTimer = undefined;
             }
-            if (this.dirtyTokens.size === 0 && this.deletedTokens.size === 0) {
+            if (this.dirtyTokens.size === 0) {
                 await this.writePromise;
-                if (this.dirtyTokens.size === 0 && this.deletedTokens.size === 0) {
+                if (this.dirtyTokens.size === 0) {
                     return;
                 }
                 continue;
             }
             const tokensToUpsert = [...this.dirtyTokens];
-            const tokensToDelete = [...this.deletedTokens];
             this.dirtyTokens.clear();
-            this.deletedTokens.clear();
             const write = this.writePromise.then(() =>
-                this.writeBatch(tokensToUpsert, tokensToDelete));
+                this.writeBatch(tokensToUpsert));
             this.writePromise = write.catch(() => {
                 for (const token of tokensToUpsert) {
-                    if (!this.deletedTokens.has(token)) {
-                        this.dirtyTokens.add(token);
-                    }
+                    this.dirtyTokens.add(token);
                 }
-                for (const token of tokensToDelete) {
-                    if (!this.dirtyTokens.has(token)) {
-                        this.deletedTokens.add(token);
-                    }
+                if (!this.closed && !this.fileQuarantined) {
+                    this.scheduleSave();
                 }
             });
             await write;
         }
     }
 
-    private async writeBatch(tokensToUpsert: string[], tokensToDelete: string[]) {
+    private async writeBatch(tokensToUpsert: string[]) {
         if (this.fileQuarantined) {
             throw new PlayerDataFileQuarantinedError(this.filePath);
         }
-        if (this.closed || !this.db || !this.upsertPlayerStmt || !this.deletePlayerStmt) {
+        if (this.closed || !this.db || !this.upsertPlayerStmt) {
             throw new Error(`PlayerStore '${this.dbPath}' is closed`);
         }
         const upsertStmt = this.upsertPlayerStmt;
-        const deleteStmt = this.deletePlayerStmt;
         const commitBatch = this.db.transaction(() => {
             for (const token of tokensToUpsert) {
                 const player = this.players.get(token);
@@ -1097,14 +1186,18 @@ export class PlayerStore implements PlayerStorePort {
                     bindPlayerUpsert(upsertStmt, token, player);
                 }
             }
-            for (const token of tokensToDelete) {
-                deleteStmt.run(token);
-            }
         });
-        commitBatch();
+        commitBatch.immediate();
     }
 
-    async close(): Promise<void> {
+    close(): Promise<void> {
+        if (!this.closePromise) {
+            this.closePromise = this.performClose();
+        }
+        return this.closePromise;
+    }
+
+    private async performClose(): Promise<void> {
         if (this.closed) {
             return;
         }
@@ -1114,21 +1207,32 @@ export class PlayerStore implements PlayerStorePort {
         }
         try {
             await this.ready;
-            if (!this.fileQuarantined
-                && (this.dirtyTokens.size > 0 || this.deletedTokens.size > 0)) {
+            if (!this.fileQuarantined && this.dirtyTokens.size > 0) {
                 await this.flush();
             } else {
                 await this.writePromise;
             }
         } finally {
-            this.closed = true;
-            const db = this.db;
-            this.db = undefined;
-            this.upsertPlayerStmt = undefined;
-            this.deletePlayerStmt = undefined;
-            if (db) {
-                checkpointAndCloseDatabase(db);
-            }
+            this.forceClose();
+        }
+    }
+
+    /**
+     * Immediately stops debounce timers and checkpoints/closes any open SQLite
+     * handle without awaiting a stalled `ready` or `flush`. Used as a bounded
+     * shutdown fallback after `SHUTDOWN_TIMEOUT_MS`.
+     */
+    forceClose(): void {
+        if (this.saveTimer !== undefined) {
+            clearTimeout(this.saveTimer);
+            this.saveTimer = undefined;
+        }
+        this.closed = true;
+        const db = this.db;
+        this.db = undefined;
+        this.upsertPlayerStmt = undefined;
+        if (db) {
+            checkpointAndCloseDatabase(db, this.dbPath);
         }
     }
 

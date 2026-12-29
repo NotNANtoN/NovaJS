@@ -481,6 +481,8 @@ describe('player data safety', () => {
         await expectAsync(store.getOrCreate('pilot'))
             .toBeRejectedWithError(PlayerDataFileQuarantinedError);
         expect(await fs.readFile(filePath, 'utf8')).toBe(malformed);
+        // Must NOT create an empty shadowing players.sqlite when players.json is corrupt!
+        expect(await fs.access(store.dbPath).then(() => true, () => false)).toBeFalse();
         await fs.rm(directory, { recursive: true, force: true });
     });
 
@@ -1152,6 +1154,143 @@ describe('SQLite WAL persistence', () => {
             expect((await reloaded.get('pilot-1'))?.credits).toBe(99_000);
             expect((await reloaded.get('pilot-2'))?.credits).toBe(88_000);
             await reloaded.close();
+        } finally {
+            await fs.rm(directory, { recursive: true, force: true });
+        }
+    });
+
+    it('quarantines a corrupt players.sqlite database without crashing startup', async () => {
+        const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'novajs-sqlite-corrupt-'));
+        const filePath = path.join(directory, 'players.json');
+        const dbPath = path.join(directory, 'players.sqlite');
+        try {
+            // Case 1: Invalid non-SQLite header bytes
+            await fs.writeFile(dbPath, 'this is definitely not a sqlite database', 'utf8');
+            const errorSpy = spyOn(console, 'error');
+            const store1 = new PlayerStore(filePath);
+            await store1.ready;
+            expect(await store1.quarantine('anyone')).toBe('file');
+            await expectAsync(store1.getOrCreate('pilot'))
+                .toBeRejectedWithError(PlayerDataFileQuarantinedError);
+            expect(errorSpy).toHaveBeenCalled();
+            await store1.close();
+
+            // Case 2: Valid SQLite header with corrupted B-tree payload page
+            await fs.rm(dbPath, { force: true });
+            const seedStore = new PlayerStore(filePath);
+            await seedStore.ready;
+            for (let i = 0; i < 20; i++) {
+                await seedStore.save(`pilot-${i}`, {
+                    ...stateFor(i),
+                    pilotName: `Pilot ${i}`,
+                    credits: 10_000 + i,
+                });
+            }
+            await seedStore.close();
+
+            const rawBytes = await fs.readFile(dbPath);
+            // Corrupt interior B-tree page data beyond the 100-byte header
+            expect(rawBytes.length).toBeGreaterThan(4096);
+            rawBytes.fill(0xff, rawBytes.length - 2048);
+            await fs.writeFile(dbPath, rawBytes);
+
+            const store2 = new PlayerStore(filePath);
+            await store2.ready;
+            expect(await store2.quarantine('pilot-0')).toBe('file');
+            await expectAsync(store2.save('pilot-0', stateFor(99)))
+                .toBeRejectedWithError(PlayerDataFileQuarantinedError);
+            await store2.close();
+        } finally {
+            await fs.rm(directory, { recursive: true, force: true });
+        }
+    });
+
+    it('promotes previously quarantined future-schema records automatically once readable after upgrade', async () => {
+        const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'novajs-sqlite-promote-'));
+        const filePath = path.join(directory, 'players.sqlite');
+        try {
+            const store = new PlayerStore(filePath);
+            await store.ready;
+            await store.close();
+
+            // Seed quarantined_players with one record that now decodes validly
+            // (simulating an upgrade that understands a previously-future schema)
+            // and one record that remains genuinely malformed.
+            const seedDb = new Database(filePath);
+            const recoverable = {
+                ...stateFor(33),
+                pilotName: 'Recovered Captain',
+                credits: 123_456,
+                schemaVersion: CURRENT_PLAYER_RECORD_SCHEMA_VERSION,
+                snapshots: [],
+                revision: 5,
+            };
+            seedDb.run(
+                'INSERT INTO quarantined_players (token, raw_json, reason, quarantined_at) VALUES (?, ?, ?, ?)',
+                'upgradedPilot',
+                JSON.stringify(recoverable),
+                'future-schema',
+                Date.now(),
+            );
+            seedDb.run(
+                'INSERT INTO quarantined_players (token, raw_json, reason, quarantined_at) VALUES (?, ?, ?, ?)',
+                'stillBrokenPilot',
+                JSON.stringify({ credits: 'still-broken' }),
+                'invalid-record',
+                Date.now(),
+            );
+            seedDb.close(true);
+
+            spyOn(console, 'warn');
+            const upgraded = new PlayerStore(filePath);
+            await upgraded.ready;
+
+            expect(await upgraded.quarantine('upgradedPilot')).toBe('none');
+            expect(await upgraded.quarantine('stillBrokenPilot')).toBe('record');
+            const loaded = await upgraded.get('upgradedPilot');
+            expect(loaded?.pilotName).toBe('Recovered Captain');
+            expect(loaded?.credits).toBe(123_456);
+            expect(await upgraded.revision('upgradedPilot')).toBe(5);
+            await upgraded.close();
+
+            // Verify SQLite atomically moved upgradedPilot from quarantined_players into players.
+            const verifyDb = new Database(filePath, { readonly: true });
+            try {
+                expect(
+                    verifyDb.query('SELECT token FROM quarantined_players WHERE token = ?').get('upgradedPilot'),
+                ).toBeNull();
+                expect(
+                    verifyDb.query('SELECT token FROM quarantined_players WHERE token = ?').get('stillBrokenPilot'),
+                ).not.toBeNull();
+                const promoted = verifyDb
+                    .query<{ pilot_name: string; credits: number }>(
+                        'SELECT pilot_name, credits FROM players WHERE token = ?',
+                    )
+                    .get('upgradedPilot');
+                expect(promoted).toEqual({ pilot_name: 'Recovered Captain', credits: 123_456 });
+            } finally {
+                verifyDb.close(true);
+            }
+        } finally {
+            await fs.rm(directory, { recursive: true, force: true });
+        }
+    });
+
+    it('closes cleanly with single-flight close() and forceClose() without unfinalized statement warnings', async () => {
+        const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'novajs-sqlite-close-'));
+        const filePath = path.join(directory, 'players.sqlite');
+        try {
+            const warnSpy = spyOn(console, 'warn');
+            const store = new PlayerStore(filePath);
+            await store.ready;
+            await store.save('pilot', stateFor(1));
+            // Concurrent close() calls share a single-flight teardown.
+            const [c1, c2] = [store.close(), store.close()];
+            expect(c1).toBe(c2);
+            await Promise.all([c1, c2]);
+            // forceClose() after close() is a safe synchronous no-op.
+            store.forceClose();
+            expect(warnSpy).not.toHaveBeenCalled();
         } finally {
             await fs.rm(directory, { recursive: true, force: true });
         }

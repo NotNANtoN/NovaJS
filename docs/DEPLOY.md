@@ -509,8 +509,8 @@ the retail data or `novajs_player_data`.
 
 `novajs-player-backup.timer` runs nightly at 03:17 UTC with up to 15 minutes
 of jitter. It mounts `novajs_player_data` in a short-lived offline Bun
-container (`--network none`), opens `players.sqlite` read-only in WAL mode,
-emits an ACID-consistent single-file snapshot with `VACUUM INTO`, verifies
+container (`--network none --user 1000:1000`), opens `players.sqlite` in WAL
+mode, emits an ACID-consistent single-file snapshot with `VACUUM INTO`, verifies
 `PRAGMA integrity_check`, and uploads a key such as:
 
 ```text

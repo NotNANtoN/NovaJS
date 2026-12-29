@@ -322,4 +322,32 @@ describe('ArenaStateStore and persistent FFA worlds', () => {
         expect(reopened.getRealm('conquest')?.matchNumber).toBe(7);
         await reopened.close();
     });
+
+    it('self-heals a corrupt arena_state.sqlite by quarantining it and remaining writable', async () => {
+        const filePath = path.join(tmpDir, 'arena_state.json');
+        const dbPath = path.join(tmpDir, 'arena_state.sqlite');
+        await fs.writeFile(dbPath, 'corrupt non-sqlite bytes', 'utf8');
+        const warnSpy = spyOn(console, 'warn');
+
+        const store = new ArenaStateStore(filePath);
+        await store.ready;
+        expect(warnSpy).toHaveBeenCalled();
+        expect(store.getRealm('ffa_mega')).toBeUndefined();
+
+        const filesAfterRecover = await fs.readdir(tmpDir);
+        expect(filesAfterRecover.some(f => f.startsWith('arena_state.sqlite.corrupt.'))).toBeTrue();
+
+        // Store MUST remain fully writable and persist future realm saves cleanly!
+        const ctrl = new ConquestMatchController({ ruleset: 'ffa_mega' }, 1_000);
+        const state = ctrl.exportPersistentState(3_000);
+        state.matchNumber = 11;
+        store.saveRealm('ffa_mega', state);
+        await store.flush();
+        await store.close();
+
+        const reopened = new ArenaStateStore(filePath);
+        await reopened.ready;
+        expect(reopened.getRealm('ffa_mega')?.matchNumber).toBe(11);
+        await reopened.close();
+    });
 });

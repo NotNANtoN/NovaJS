@@ -38,6 +38,21 @@ export function resolveSqliteStorePaths(configuredPath: string): ResolvedSqliteS
 }
 
 /**
+ * Detects SQLite file corruption / non-database errors surfaced by `bun:sqlite`.
+ */
+export function isSqliteCorruptionError(error: unknown): boolean {
+    if (!error || typeof error !== 'object') {
+        return /not a database|malformed|corrupt|SQLITE_CORRUPT|SQLITE_NOTADB/i.test(String(error));
+    }
+    const code = (error as { code?: unknown }).code;
+    if (code === 'SQLITE_CORRUPT' || code === 'SQLITE_NOTADB') {
+        return true;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    return /not a database|malformed|corrupt|SQLITE_CORRUPT|SQLITE_NOTADB/i.test(message);
+}
+
+/**
  * Opens (or creates) a SQLite database in WAL mode with crash-safe, concurrent
  * server pragmas and private `0600` file permissions.
  */
@@ -53,24 +68,25 @@ export async function openWalSqliteDatabase(dbPath: string): Promise<Database> {
         return db;
     } catch (error) {
         try {
-            db.close();
+            db.close(false);
         } catch {}
         throw error;
     }
 }
 
 /**
- * Checkpoints the WAL (truncating it cleanly) and closes the database handle.
+ * Checkpoints the WAL (truncating it cleanly) and closes the database handle
+ * with `throwOnError = true` so statement/lifecycle leaks are surfaced clearly.
  */
-export function checkpointAndCloseDatabase(db: Database): void {
+export function checkpointAndCloseDatabase(db: Database, label = 'sqlite'): void {
     try {
         db.run('PRAGMA wal_checkpoint(TRUNCATE);');
-    } catch {
-        // Ignore checkpoint failures on teardown (e.g., busy or read-only).
+    } catch (error) {
+        console.warn(`[SQLITE] Failed to checkpoint WAL for ${label}:`, error);
     }
     try {
-        db.close();
-    } catch {
-        // Ignore already-closed errors.
+        db.close(true);
+    } catch (error) {
+        console.warn(`[SQLITE] Failed to close database ${label}:`, error);
     }
 }

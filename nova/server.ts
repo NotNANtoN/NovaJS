@@ -144,7 +144,8 @@ async function shutdown(signal: 'SIGINT' | 'SIGTERM') {
             bunServer?.stop(true);
         } catch {}
         try {
-            await Promise.all([playerStore.close(), arenaStateStore.close()]);
+            playerStore.forceClose();
+            arenaStateStore.forceClose();
         } catch {}
         try {
             novaParseWorker?.terminate();

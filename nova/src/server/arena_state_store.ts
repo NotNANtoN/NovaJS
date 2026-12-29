@@ -14,6 +14,7 @@ import {
 } from '../nova_plugin/conquest_match';
 import {
     checkpointAndCloseDatabase,
+    isSqliteCorruptionError,
     openWalSqliteDatabase,
     resolveSqliteStorePaths,
 } from './sqlite_store_util';
@@ -104,6 +105,7 @@ export class ArenaStateStore implements ArenaStateStorePort {
     private readonly dirtyRealms = new Set<ConquestRuleset>();
     private saveTimer?: NodeJS.Timeout;
     private writePromise: Promise<void> = Promise.resolve();
+    private closePromise?: Promise<void>;
     private closed = false;
 
     constructor(filePath = defaultArenaStatePath()) {
@@ -111,73 +113,106 @@ export class ArenaStateStore implements ArenaStateStorePort {
         this.filePath = resolved.filePath;
         this.dbPath = resolved.dbPath;
         this.legacyJsonPath = resolved.legacyJsonPath;
-        this.ready = this.load();
+        this.ready = this.openAndLoad(true);
     }
 
-    private async load(): Promise<void> {
-        let db: Database;
+    private async quarantineCorruptDatabase(): Promise<void> {
+        const ts = Date.now();
+        for (const suffix of ['', '-wal', '-shm']) {
+            const candidate = `${this.dbPath}${suffix}`;
+            const target = `${candidate}.corrupt.${ts}`;
+            await fs.rename(candidate, target).catch(() => {});
+        }
+    }
+
+    private async openAndLoad(allowQuarantineRetry: boolean): Promise<void> {
+        let db: Database | undefined;
         try {
             db = await openWalSqliteDatabase(this.dbPath);
-            initializeArenaSchema(db);
-        } catch (error) {
-            console.warn(`[ARENA STORE] Could not open ${this.dbPath}; starting fresh:`, error);
-            return;
-        }
-        this.db = db;
-        this.upsertRealmStmt = db.prepare(`
-            INSERT INTO arena_realms (
-                realm, schema_version, updated_at, payload_json
-            ) VALUES (?, ?, ?, ?)
-            ON CONFLICT(realm) DO UPDATE SET
-                schema_version = excluded.schema_version,
-                updated_at = excluded.updated_at,
-                payload_json = excluded.payload_json
-        `);
-
-        const realmCount = db
-            .query<{ count: number }>('SELECT COUNT(*) AS count FROM arena_realms')
-            .get()?.count ?? 0;
-        const migratedMarker = db
-            .query<{ value: string }>('SELECT value FROM store_meta WHERE key = ?')
-            .get('legacy_json_migrated_at');
-
-        if (realmCount === 0 && !migratedMarker && this.legacyJsonPath) {
-            const migrated = await this.migrateLegacyJson(db, this.legacyJsonPath);
-            if (migrated) {
+            if (this.closed) {
+                checkpointAndCloseDatabase(db, this.dbPath);
                 return;
             }
-        }
+            initializeArenaSchema(db);
+            const upsertRealmStmt = db.query(`
+                INSERT INTO arena_realms (
+                    realm, schema_version, updated_at, payload_json
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT(realm) DO UPDATE SET
+                    schema_version = excluded.schema_version,
+                    updated_at = excluded.updated_at,
+                    payload_json = excluded.payload_json
+            `);
+            this.db = db;
+            this.upsertRealmStmt = upsertRealmStmt;
 
-        const rows = db
-            .query<{ realm: string; payload_json: string }>(
-                'SELECT realm, payload_json FROM arena_realms',
-            )
-            .all();
-        for (const row of rows) {
-            const decodedRealm = ConquestRulesetCodec.decode(row.realm);
-            if (!isRight(decodedRealm)) {
-                console.warn(`[ARENA STORE] Ignoring unknown realm '${row.realm}' in ${this.dbPath}`);
-                continue;
+            const realmCount = db
+                .query<{ count: number }>('SELECT COUNT(*) AS count FROM arena_realms')
+                .get()?.count ?? 0;
+            const migratedMarker = db
+                .query<{ value: string }>('SELECT value FROM store_meta WHERE key = ?')
+                .get('legacy_json_migrated_at');
+
+            if (realmCount === 0 && !migratedMarker && this.legacyJsonPath) {
+                const migrated = await this.migrateLegacyJson(db, upsertRealmStmt, this.legacyJsonPath);
+                if (migrated) {
+                    return;
+                }
             }
-            let parsed: unknown;
-            try {
-                parsed = JSON.parse(row.payload_json) as unknown;
-            } catch {
-                console.warn(`[ARENA STORE] Ignoring malformed JSON for realm '${row.realm}' in ${this.dbPath}`);
-                continue;
+
+            const rows = db
+                .query<{ realm: string; payload_json: string }>(
+                    'SELECT realm, payload_json FROM arena_realms',
+                )
+                .all();
+            for (const row of rows) {
+                const decodedRealm = ConquestRulesetCodec.decode(row.realm);
+                if (!isRight(decodedRealm)) {
+                    console.warn(`[ARENA STORE] Ignoring unknown realm '${row.realm}' in ${this.dbPath}`);
+                    continue;
+                }
+                let parsed: unknown;
+                try {
+                    parsed = JSON.parse(row.payload_json) as unknown;
+                } catch {
+                    console.warn(`[ARENA STORE] Ignoring malformed JSON for realm '${row.realm}' in ${this.dbPath}`);
+                    continue;
+                }
+                const decoded = PersistedArenaRealmStateCodec.decode(parsed);
+                if (!isRight(decoded)) {
+                    console.warn(`[ARENA STORE] Ignoring malformed arena state for realm '${row.realm}' in ${this.dbPath}`);
+                    continue;
+                }
+                if (!this.dirtyRealms.has(decodedRealm.right)) {
+                    this.realms.set(decodedRealm.right, decoded.right);
+                }
             }
-            const decoded = PersistedArenaRealmStateCodec.decode(parsed);
-            if (!isRight(decoded)) {
-                console.warn(`[ARENA STORE] Ignoring malformed arena state for realm '${row.realm}' in ${this.dbPath}`);
-                continue;
+        } catch (error) {
+            this.db = undefined;
+            this.upsertRealmStmt = undefined;
+            if (db) {
+                try {
+                    db.close(false);
+                } catch {}
             }
-            if (!this.dirtyRealms.has(decodedRealm.right)) {
-                this.realms.set(decodedRealm.right, decoded.right);
+            if (isSqliteCorruptionError(error) && allowQuarantineRetry) {
+                console.warn(
+                    `[ARENA STORE] Quarantining corrupt arena database '${this.dbPath}' and starting fresh:`,
+                    error,
+                );
+                await this.quarantineCorruptDatabase();
+                await this.openAndLoad(false);
+                return;
             }
+            console.warn(`[ARENA STORE] Could not open ${this.dbPath}; starting fresh:`, error);
         }
     }
 
-    private async migrateLegacyJson(db: Database, legacyJsonPath: string): Promise<boolean> {
+    private async migrateLegacyJson(
+        db: Database,
+        upsertStmt: Statement,
+        legacyJsonPath: string,
+    ): Promise<boolean> {
         let raw: string;
         try {
             raw = await fs.readFile(legacyJsonPath, 'utf8');
@@ -213,8 +248,7 @@ export class ArenaStateStore implements ArenaStateStorePort {
             }
         }
 
-        const upsertStmt = this.upsertRealmStmt!;
-        const upsertMetaStmt = db.prepare(
+        const upsertMetaStmt = db.query(
             'INSERT OR REPLACE INTO store_meta (key, value) VALUES (?, ?)',
         );
         const migratedAt = Date.now();
@@ -225,7 +259,8 @@ export class ArenaStateStore implements ArenaStateStorePort {
             upsertMetaStmt.run('legacy_json_migrated_at', String(migratedAt));
             upsertMetaStmt.run('legacy_json_source', legacyJsonPath);
         });
-        migrateTx();
+        migrateTx.immediate();
+        db.run('PRAGMA wal_checkpoint(TRUNCATE);');
 
         for (const [realm, state] of realmsToMigrate) {
             if (!this.dirtyRealms.has(realm)) {
@@ -281,7 +316,7 @@ export class ArenaStateStore implements ArenaStateStorePort {
                 }
             }
         });
-        commitBatch();
+        commitBatch.immediate();
     }
 
     async flush(): Promise<void> {
@@ -303,17 +338,26 @@ export class ArenaStateStore implements ArenaStateStorePort {
             const write = this.writePromise.then(() => {
                 this.writeBatch(realmsToUpsert);
             });
-            this.writePromise = write.catch(error => {
-                console.error(`[ARENA STORE] Failed writing ${this.dbPath}:`, error);
+            this.writePromise = write.catch(() => {
                 for (const realm of realmsToUpsert) {
                     this.dirtyRealms.add(realm);
+                }
+                if (!this.closed) {
+                    this.scheduleSave();
                 }
             });
             await write;
         }
     }
 
-    async close(): Promise<void> {
+    close(): Promise<void> {
+        if (!this.closePromise) {
+            this.closePromise = this.performClose();
+        }
+        return this.closePromise;
+    }
+
+    private async performClose(): Promise<void> {
         if (this.closed) {
             return;
         }
@@ -329,13 +373,26 @@ export class ArenaStateStore implements ArenaStateStorePort {
                 await this.writePromise;
             }
         } finally {
-            this.closed = true;
-            const db = this.db;
-            this.db = undefined;
-            this.upsertRealmStmt = undefined;
-            if (db) {
-                checkpointAndCloseDatabase(db);
-            }
+            this.forceClose();
+        }
+    }
+
+    /**
+     * Immediately stops pending debounce timers and checkpoints/closes any open
+     * SQLite handle without awaiting a stalled `ready` or `flush`. Used as a
+     * bounded shutdown fallback after `SHUTDOWN_TIMEOUT_MS`.
+     */
+    forceClose(): void {
+        if (this.saveTimer !== undefined) {
+            clearTimeout(this.saveTimer);
+            this.saveTimer = undefined;
+        }
+        this.closed = true;
+        const db = this.db;
+        this.db = undefined;
+        this.upsertRealmStmt = undefined;
+        if (db) {
+            checkpointAndCloseDatabase(db, this.dbPath);
         }
     }
 }
