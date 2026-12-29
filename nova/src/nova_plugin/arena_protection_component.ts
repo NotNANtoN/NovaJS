@@ -1,6 +1,6 @@
 import * as t from 'io-ts';
 import { Component } from 'nova_ecs/component';
-import { BOUNDARY, wrappedDistSq } from 'nova_ecs/datatypes/position';
+import { wrappedDelta, wrappedDistSq } from 'nova_ecs/datatypes/position';
 import { Entity } from 'nova_ecs/entity';
 import { EntityMap } from 'nova_ecs/entity_map';
 import { MultiplayerData, replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
@@ -988,28 +988,25 @@ export function findInhabitedPortIntersectingSegment(
 ): InhabitedPortRef | undefined {
     const { startX, startY, endX, endY } = segment;
     if (
-        !Number.isFinite(startX)
+        !Number.isFinite(radius)
+        || radius < 0
+        || !Number.isFinite(startX)
         || !Number.isFinite(startY)
         || !Number.isFinite(endX)
         || !Number.isFinite(endY)
     ) {
         return undefined;
     }
-    const dx = endX - startX;
-    const dy = endY - startY;
+    const dx = wrappedDelta(startX, endX);
+    const dy = wrappedDelta(startY, endY);
     const lenSq = dx * dx + dy * dy;
     const rSq = radius * radius;
-    const span = BOUNDARY * 2;
     let best: InhabitedPortRef | undefined;
     let bestDistSq = rSq;
     for (let i = 0; i < ports.length; i++) {
         const port = ports[i]!;
-        let px = port.x - startX;
-        if (px > BOUNDARY) px -= span;
-        else if (px < -BOUNDARY) px += span;
-        let py = port.y - startY;
-        if (py > BOUNDARY) py -= span;
-        else if (py < -BOUNDARY) py += span;
+        const px = wrappedDelta(startX, port.x);
+        const py = wrappedDelta(startY, port.y);
         const t = lenSq > 1e-9
             ? Math.max(0, Math.min(1, (px * dx + py * dy) / lenSq))
             : 0;

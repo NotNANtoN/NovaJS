@@ -49,7 +49,7 @@ import { PlatformResource } from './platform_plugin';
 import { PlayerStateComponent } from './player_state';
 import { isArenaRealmMode, RealmModeResource } from './realm';
 import { ShipComponent } from './ship_component';
-import { WeaponsSystem } from './weapon_plugin';
+import { ServerFireIntentSystem, WeaponsSystem } from './weapon_plugin';
 
 export * from './arena_protection_component';
 
@@ -96,7 +96,7 @@ const ArenaPlanetsQuery = new Query([
 const ArenaProtectionTickSystem = new System({
     name: 'ArenaProtectionTickSystem',
     after: [MovementSystem],
-    before: [WeaponsSystem],
+    before: [WeaponsSystem, ServerFireIntentSystem],
     args: [
         SingletonComponent,
         ArenaShipsQuery,

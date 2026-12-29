@@ -16,7 +16,7 @@ import { EcsControlEvent } from '../nova_plugin/controls_plugin';
 import { GameDataResource } from '../nova_plugin/game_data_resource';
 import { LandEvent, LandingResultEvent } from '../nova_plugin/planet_plugin';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
-import { OwnerComponent, VulnerableToPD } from '../nova_plugin/fire_weapon_plugin';
+import { OwnerComponent, SourceComponent, VulnerableToPD } from '../nova_plugin/fire_weapon_plugin';
 import { ShipComponent } from '../nova_plugin/ship_plugin';
 import { isVellosHullId } from '../nova_plugin/fuel';
 import { MEGA_STAR_CORONA_RADIUS } from '../nova_plugin/mega_system_layout';
@@ -275,6 +275,7 @@ const IncomingProjectileQuery = new Query([
 const LoopingBeamsQuery = new Query([
     BeamDataComponent,
     MovementStateComponent,
+    Optional(SourceComponent),
 ] as const, 'LoopingBeamsAudio');
 const LoopingProjectilesQuery = new Query([
     ProjectileDataComponent,
@@ -1312,6 +1313,7 @@ const LoopingSoundTrackerSystem = new System({
         LoopingBeamsQuery,
         LoopingProjectilesQuery,
         PlayerMovementQuery,
+        Entities,
         GameDataResource,
         LoopingSounds,
         LoadedSounds,
@@ -1326,6 +1328,7 @@ const LoopingSoundTrackerSystem = new System({
         beams,
         projectiles,
         players,
+        entities,
         gameData,
         loopingSounds,
         loadedSounds,
@@ -1377,8 +1380,11 @@ const LoopingSoundTrackerSystem = new System({
         };
 
         for (let i = 0; i < beams.length; i++) {
-            const [bData, mov] = beams[i]!;
-            considerEmitter(bData.sound, bData.loopSound, mov.position, mov.velocity);
+            const [bData, mov, source] = beams[i]!;
+            const emitterVel = (source
+                ? entities.get(source)?.components.get(MovementStateComponent)?.velocity
+                : undefined) ?? mov.velocity;
+            considerEmitter(bData.sound, bData.loopSound, mov.position, emitterVel);
         }
         for (let i = 0; i < projectiles.length; i++) {
             const [pData, mov] = projectiles[i]!;
@@ -1531,6 +1537,10 @@ export const AmbientSpaceAudioSystem = new System({
         }
         const masterVol = volumeResource.volume;
         if (masterVol <= 0) {
+            syncSfxDspMasterVolume(mixer.activeContexts, 0);
+            for (const ctx of mixer.activeContexts) {
+                disposeAmbientSpaceAudio(ctx);
+            }
             return;
         }
         for (const ctx of mixer.activeContexts) {

@@ -2011,12 +2011,29 @@ describe('PR #40 balance, spawn protection, port defense, and diegetic Kuiper ri
             ARENA_PORT_DEFENSE_ORBIT_RADIUS,
         )).toBeUndefined();
 
-        // 4. Beam crossing the ±10,000 toroidal wrap seam into Mars's 220u perimeter
+        // 4. Beam crossing the ±10,000 toroidal wrap seam (both unwrapped and wrapped endpoints)
         expect(findInhabitedPortIntersectingSegment(
             ports,
             { startX: 9_800, startY: 0, endX: 10_180, endY: 0 },
             ARENA_PORT_DEFENSE_ORBIT_RADIUS,
         )?.id).toBe('nova:158');
+        expect(findInhabitedPortIntersectingSegment(
+            ports,
+            { startX: 9_800, startY: 0, endX: -9_820, endY: 0 },
+            ARENA_PORT_DEFENSE_ORBIT_RADIUS,
+        )?.id).toBe('nova:158');
+
+        // 5. Negative or non-finite radius never matches
+        expect(findInhabitedPortIntersectingSegment(
+            ports,
+            { startX: 1_450, startY: 0, endX: 1_650, endY: 0 },
+            -100,
+        )).toBeUndefined();
+        expect(findInhabitedPortIntersectingSegment(
+            ports,
+            { startX: 1_450, startY: 0, endX: 1_650, endY: 0 },
+            NaN,
+        )).toBeUndefined();
     });
 
     it('triggers port defenses when Vell-os beams fire inside 220u or sweep from outside into a planet safety perimeter', async () => {

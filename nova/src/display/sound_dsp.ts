@@ -644,35 +644,39 @@ export function buildAmbientNoiseBuffer(ctx: AudioContext): AudioBuffer | undefi
     if (typeof ctx.createBuffer !== 'function') {
         return undefined;
     }
-    const sampleRate = Number.isFinite(ctx.sampleRate) && ctx.sampleRate > 0 ? ctx.sampleRate : 44_100;
-    const durationSec = 2.0;
-    const length = Math.max(512, Math.floor(sampleRate * durationSec));
-    const buffer = ctx.createBuffer(2, length, sampleRate);
-    let seed = 0x243f6a88;
-    const nextRand = (): number => {
-        seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0;
-        return (seed / 0xffffffff) * 2 - 1;
-    };
-    const fadeLen = Math.min(2048, Math.floor(length / 8));
-    const raw = new Float32Array(length + fadeLen);
-    for (let ch = 0; ch < 2; ch++) {
-        const data = buffer.getChannelData(ch);
-        let acc = 0;
-        for (let i = 0; i < length + fadeLen; i++) {
-            // Leaky brown-noise integrator for warm, non-harsh low-end texture
-            acc = (acc + 0.045 * nextRand()) * 0.96;
-            raw[i] = Math.max(-1, Math.min(1, acc * 2.4));
+    try {
+        const sampleRate = Number.isFinite(ctx.sampleRate) && ctx.sampleRate > 0 ? ctx.sampleRate : 44_100;
+        const durationSec = 2.0;
+        const length = Math.max(512, Math.floor(sampleRate * durationSec));
+        const buffer = ctx.createBuffer(2, length, sampleRate);
+        let seed = 0x243f6a88;
+        const nextRand = (): number => {
+            seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0;
+            return (seed / 0xffffffff) * 2 - 1;
+        };
+        const fadeLen = Math.min(2048, Math.floor(length / 8));
+        const raw = new Float32Array(length + fadeLen);
+        for (let ch = 0; ch < 2; ch++) {
+            const data = buffer.getChannelData(ch);
+            let acc = 0;
+            for (let i = 0; i < length + fadeLen; i++) {
+                // Leaky brown-noise integrator for warm, non-harsh low-end texture
+                acc = (acc + 0.045 * nextRand()) * 0.96;
+                raw[i] = Math.max(-1, Math.min(1, acc * 2.4));
+            }
+            // Overlap-crossfade extra tail into head so loop boundary is seamless
+            for (let i = 0; i < fadeLen; i++) {
+                const alpha = i / fadeLen;
+                data[i] = raw[i]! * alpha + raw[length + i]! * (1 - alpha);
+            }
+            for (let i = fadeLen; i < length; i++) {
+                data[i] = raw[i]!;
+            }
         }
-        // Overlap-crossfade extra tail into head so loop boundary is seamless
-        for (let i = 0; i < fadeLen; i++) {
-            const alpha = i / fadeLen;
-            data[i] = raw[i]! * alpha + raw[length + i]! * (1 - alpha);
-        }
-        for (let i = fadeLen; i < length; i++) {
-            data[i] = raw[i]!;
-        }
+        return buffer;
+    } catch {
+        return undefined;
     }
-    return buffer;
 }
 
 /**
@@ -697,10 +701,6 @@ export function getOrCreateAmbientSpaceAudio(
     ) {
         return undefined;
     }
-    const noiseBuffer = buildAmbientNoiseBuffer(ctx);
-    if (!noiseBuffer) {
-        return undefined;
-    }
 
     let noiseSource: AudioBufferSourceNode | undefined;
     let coronaFilter: BiquadFilterNode | undefined;
@@ -713,6 +713,10 @@ export function getOrCreateAmbientSpaceAudio(
     let hullGain: GainNode | undefined;
 
     try {
+        const noiseBuffer = buildAmbientNoiseBuffer(ctx);
+        if (!noiseBuffer) {
+            return undefined;
+        }
         const now = ctx.currentTime;
 
         noiseSource = ctx.createBufferSource();

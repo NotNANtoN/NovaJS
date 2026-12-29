@@ -30,6 +30,8 @@ const SHARED_REQUIRED_ORDERINGS: ReadonlyArray<readonly [before: string, after: 
     ['BeamSystem', 'BeamContactReportSystem', 'contact report reads beams updated this tick'],
     ['BeamClippingSystem', 'BeamContactFeedbackSystem', 'feedback reads clipped beam contacts'],
     ['movement', 'CollisionSystem', 'collisions run after movement integration'],
+    ['movement', 'ArenaProtectionTickSystem', 'port perimeter cache uses post-movement planet and moon positions'],
+    ['ArenaProtectionTickSystem', 'WeaponsSystem', 'port defense checks observe fresh inhabited port positions before weapon fire'],
     ['WeaponsSystem', 'FireLogSpawnSystem', 'fire log consumes shots fired this tick'],
     ['WeaponsSystem', 'BeamSystem', 'beams reflect weapons fired this tick'],
     ['DisabledOutfitRepairSystem', 'DisabledRecoverySystem', 'recovery observes outfit repair'],
