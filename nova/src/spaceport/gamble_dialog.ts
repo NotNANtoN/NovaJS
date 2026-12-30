@@ -12,7 +12,7 @@ export interface GambleState {
     onCreditsChange?: (credits: number) => void;
 }
 
-export const GAMBLE_BACKGROUND = 'nova:8515';
+const GAMBLE_BACKGROUND = 'nova:8515';
 
 /**
  * Non-overlapping retail Button layout inside PICT 8515's footer strip.

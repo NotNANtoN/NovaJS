@@ -1038,5 +1038,3 @@ export class Comms extends Menu<Entity> {
         this.channelLines ??= await lists.get(COMMS_CHANNEL_STRING_LIST).then(list => list.strings).catch(() => undefined);
     }
 }
-
-export { ASSISTANCE_PRICE, canHailGovernment, getGovernmentCommName };

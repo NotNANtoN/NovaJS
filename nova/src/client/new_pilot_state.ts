@@ -5,7 +5,7 @@ import {
     PlayerState,
 } from '../nova_plugin/player_state';
 
-export const NEW_PILOT_TIMEOUT_MS = 5_000;
+const NEW_PILOT_TIMEOUT_MS = 5_000;
 
 /**
  * A New Pilot's starting state as the server grants it (chär start system,

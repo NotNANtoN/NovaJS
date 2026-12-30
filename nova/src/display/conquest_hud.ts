@@ -66,8 +66,8 @@ import { OpenPilotDirectoryEvent } from './wing_hud_plugin';
 
 export const CONQUEST_SCOREBOARD_KEY = 'F2';
 export const TACTICAL_STRIP_ASSET_URL = '/assets/evn_ui_tactical_strip.webp';
-export const TACTICAL_STRIP_WIDTH = 520;
-export const TACTICAL_STRIP_HEIGHT = 38;
+const TACTICAL_STRIP_WIDTH = 520;
+const TACTICAL_STRIP_HEIGHT = 38;
 
 /** Fallback retail ship names by ID when ShipData is not yet cached in GameData. */
 const RETAIL_SHIP_NAME_BY_ID: Readonly<Record<string, string>> = {

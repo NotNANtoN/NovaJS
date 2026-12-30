@@ -33,13 +33,12 @@ import {
     MapPlayerState,
 } from './starmap_control';
 
-export { handleMapControlEvent, isMapStartEdge } from './starmap_control';
 export { MegaSystemMapResource } from './mega_system_map';
 
 export const StarmapResource = new Resource<Starmap>("Starmap");
 export const JumpRoutePreviewCallbackResource = new Resource<(route: readonly string[]) => void>('JumpRoutePreviewCallbackResource');
 
-export const MapSystem = new AsyncSystem({
+const MapSystem = new AsyncSystem({
     name: 'MapSystem',
     events: [EcsControlEvent] as const,
     exclusive: true,

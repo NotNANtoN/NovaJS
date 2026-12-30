@@ -50,7 +50,7 @@ const DestructionCompletionTarget =
     new Component<string>('DestructionCompletionTarget');
 const ActiveDestructionVisuals =
     new Resource<Map<string, number>>('ActiveDestructionVisuals');
-export const PendingDestructionCompletions =
+const PendingDestructionCompletions =
     new Resource<Map<string, number>>('PendingDestructionCompletions');
 export const PLAYER_DEATH_AFTERMATH_HOLD_MS = 2_200;
 

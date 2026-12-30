@@ -730,18 +730,23 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
 
             // Set Prefs dialog uses framed weathered steel shell and amber custom keybind class (no cyan)
             dom.body.querySelector('[data-menu-action="Set Prefs"]')!.click();
-            const prefsDialog = dom.body.querySelector('.nova-dialog-prefs')!;
-            expect(prefsDialog.className).toContain('nova-dialog-framed');
-            expect(prefsDialog.querySelector('.nova-dialog-header')).toBeTruthy();
-            expect(prefsDialog.querySelector('.nova-dialog-body')).toBeTruthy();
-            expect(prefsDialog.querySelector('.nova-dialog-footer')).toBeTruthy();
-            const accelBtn = prefsDialog.querySelector('[data-control-action="accelerate"]')!;
+            let prefsDialog = dom.body.querySelector('.nova-dialog-prefs');
+            for (let i = 0; i < 100 && !prefsDialog; i++) {
+                await new Promise(resolve => setTimeout(resolve, 5));
+                prefsDialog = dom.body.querySelector('.nova-dialog-prefs');
+            }
+            expect(prefsDialog).toBeTruthy();
+            expect(prefsDialog!.className).toContain('nova-dialog-framed');
+            expect(prefsDialog!.querySelector('.nova-dialog-header')).toBeTruthy();
+            expect(prefsDialog!.querySelector('.nova-dialog-body')).toBeTruthy();
+            expect(prefsDialog!.querySelector('.nova-dialog-footer')).toBeTruthy();
+            const accelBtn = prefsDialog!.querySelector('[data-control-action="accelerate"]')!;
             accelBtn.click();
-            const capturingBtn = prefsDialog.querySelector('[data-control-action="accelerate"]')!;
+            const capturingBtn = prefsDialog!.querySelector('[data-control-action="accelerate"]')!;
             expect(capturingBtn.className).toContain('is-capturing');
             expect(capturingBtn.style.cssText).not.toContain('#7de8ff');
             dom.dispatchKey('keydown', { key: 'w', code: 'KeyW' });
-            const reboundBtn = prefsDialog.querySelector('[data-control-action="accelerate"]')!;
+            const reboundBtn = prefsDialog!.querySelector('[data-control-action="accelerate"]')!;
             expect(reboundBtn.className).toContain('is-customized');
             expect(reboundBtn.style.cssText).not.toContain('#7de8ff');
             expect(reboundBtn.style.cssText).not.toContain('#4db8d8');
@@ -815,7 +820,9 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
 
             // 1. Open Pilot radiogroup: roving tabIndex and ArrowDown/ArrowUp wraparound
             dom.body.querySelector('[data-menu-action="Open Pilot"]')!.click();
-            await new Promise(resolve => setTimeout(resolve, 0));
+            for (let i = 0; i < 100 && dom.body.querySelectorAll('.nova-pilot-row').length === 0; i++) {
+                await new Promise(resolve => setTimeout(resolve, 5));
+            }
             const pilotRows = dom.body.querySelectorAll('.nova-pilot-row');
             expect(pilotRows.length).toBe(3);
             expect(pilotRows.map(r => r.tabIndex)).toEqual([0, -1, -1]);
@@ -855,21 +862,26 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
 
             // 2. Set Prefs keybind rebinding preserves focus and Escape trapping
             dom.body.querySelector('[data-menu-action="Set Prefs"]')!.click();
-            const prefsDialog = dom.body.querySelector('.nova-dialog-prefs')!;
-            prefsDialog.querySelector('[data-control-action="accelerate"]')!.click();
-            const capturingBtn = prefsDialog.querySelector('[data-control-action="accelerate"]')!;
+            let prefsDialog = dom.body.querySelector('.nova-dialog-prefs');
+            for (let i = 0; i < 100 && !prefsDialog; i++) {
+                await new Promise(resolve => setTimeout(resolve, 5));
+                prefsDialog = dom.body.querySelector('.nova-dialog-prefs');
+            }
+            expect(prefsDialog).toBeTruthy();
+            prefsDialog!.querySelector('[data-control-action="accelerate"]')!.click();
+            const capturingBtn = prefsDialog!.querySelector('[data-control-action="accelerate"]')!;
             expect(dom.document.activeElement).toBe(capturingBtn);
 
             // First Escape cancels capture and keeps focus on the accelerate button (dialog stays open!)
             dom.dispatchKey('keydown', { key: 'Escape', code: 'Escape' });
-            const cancelledBtn = prefsDialog.querySelector('[data-control-action="accelerate"]')!;
+            const cancelledBtn = prefsDialog!.querySelector('[data-control-action="accelerate"]')!;
             expect(dom.document.activeElement).toBe(cancelledBtn);
             expect(dom.body.querySelector('.nova-dialog-prefs')).toBeTruthy();
 
             // Start capture again, bind a key, focus stays on the rebound button
             cancelledBtn.click();
             dom.dispatchKey('keydown', { key: 'i', code: 'KeyI' });
-            const reboundBtn = prefsDialog.querySelector('[data-control-action="accelerate"]')!;
+            const reboundBtn = prefsDialog!.querySelector('[data-control-action="accelerate"]')!;
             expect(reboundBtn.className).toContain('is-customized');
             expect(dom.document.activeElement).toBe(reboundBtn);
 

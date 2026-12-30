@@ -24,7 +24,7 @@ const BUTTON_IDS = new Map([
 const LEFT_POS = 13;
 
 // Retail "Menu button down" / "Menu button up" (snd 600, 601).
-export const BUTTON_DOWN_SOUND_ID = 'nova:600';
+const BUTTON_DOWN_SOUND_ID = 'nova:600';
 export const BUTTON_UP_SOUND_ID = 'nova:601';
 
 export class Button {

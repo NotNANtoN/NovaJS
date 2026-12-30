@@ -49,7 +49,6 @@ import {
     INSUFFICIENT_FUEL_MESSAGE,
 } from "../nova_plugin/fuel";
 
-export { shouldHideArmorBar };
 import {
     JumpRefusedEvent,
     JumpRouteComponent,
@@ -141,7 +140,7 @@ import {
 import { formatBotTargetSubtitle, targetLabel, TargetLabelPieces } from "./target_label";
 import { OpenPilotDirectoryEvent, WingHudSummaryResource } from "./wing_hud_plugin";
 
-export const SIDEBAR_EXT_ASSET_URL = '/assets/evn_ui_sidebar_ext.webp';
+const SIDEBAR_EXT_ASSET_URL = '/assets/evn_ui_sidebar_ext.webp';
 const SIDEBAR_EXT_WIDTH = 194;
 const SIDEBAR_EXT_HEIGHT = 260;
 const AUX_CRT_RECT = { x: 9, y: 9, w: 175, h: 143 } as const;

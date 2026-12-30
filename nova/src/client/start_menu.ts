@@ -21,16 +21,16 @@ import {
 import { domModalManager } from '../ui/dom_modal_manager';
 import {
     CompatibilityProfileName,
-    RetailMenuDialogs,
     canEnterShip,
     containDialogFocus,
     makeThemedButton,
     shouldArchivePilot,
+} from './start_menu_dialog_helpers';
+import type {
+    RetailDialogOptions,
+    RetailMenuDialogs,
 } from './start_menu_dialogs';
-import {
-    ensureStartMenuStyles,
-    PILOT_STATS_RED,
-} from './start_menu_styles';
+import { ensureStartMenuStyles } from './start_menu_styles';
 import {
     RETAIL_LOGO_FRAME_DURATION_MS,
     nextLogoFrameDeadline,
@@ -54,7 +54,29 @@ import {
     requestPilotTargetPicture,
 } from './start_menu_model';
 
-export { PILOT_STATS_RED };
+export type StartMenuDialogsModule = typeof import('./start_menu_dialogs');
+
+/**
+ * Creates a cached dynamic loader for the Start Menu dialogs chunk.
+ * Reuses the in-flight/resolved promise across clicks and automatically clears
+ * the cache on transient load failures so a subsequent click can retry cleanly.
+ */
+export function createStartMenuDialogsLoader<T = StartMenuDialogsModule>(
+    importer: () => Promise<T> = () => import('./start_menu_dialogs') as Promise<T>,
+): () => Promise<T> {
+    let cached: Promise<T> | undefined;
+    return () => {
+        if (!cached) {
+            cached = importer().catch(error => {
+                cached = undefined;
+                throw error;
+            });
+        }
+        return cached;
+    };
+}
+
+export const loadStartMenuDialogsModule = createStartMenuDialogsLoader();
 
 export interface StartMenuSelection {
     playerState: PlayerState;
@@ -95,12 +117,6 @@ const LOGO_FRAME_HEIGHT = 209;
 const ROLLOVER_WIDTH = 136;
 const ROLLOVER_HEIGHT = 98;
 const INITIAL_PLAYER_STATE = createInitialPlayerState();
-export const PILOT_TARGET_PICT_SLOT = {
-    left: 458,
-    top: 646,
-    width: 112,
-    height: 56,
-} as const;
 export const RETAIL_ROLLOVER_SLOT = {
     left: 444,
     top: 470,
@@ -313,7 +329,7 @@ function makeRetailButton(
     return button;
 }
 
-export function makePilotStatBlockElement(
+function makePilotStatBlockElement(
     stats: PilotStatBlock | undefined,
     deathNotice?: string,
 ): HTMLElement | undefined {
@@ -363,8 +379,10 @@ export class StartMenu {
     private retailAssets: RetailMenuAssets | undefined;
     private retailAssetStatus: RetailMenuAssetStatus = 'loading';
     private dialogs: RetailMenuDialogs | undefined;
+    private dialogOptions: RetailDialogOptions | undefined;
     private dialogCleanup: (() => void) | undefined;
     private menuRenderVersion = 0;
+    private inDialog = false;
     private selectedGameMode: NovaGameMode = normalizeGameMode(
         (() => {
             try {
@@ -511,6 +529,7 @@ export class StartMenu {
                 }
                 resolved = true;
                 this.dialogs?.clear();
+                this.dialogOptions = undefined;
                 this.dialogCleanup?.();
                 this.onViewportModeChange = undefined;
                 const activeElement = document.activeElement;
@@ -618,6 +637,7 @@ export class StartMenu {
                             );
                         }
                         if (this.root.isConnected
+                            && !this.inDialog
                             && this.content.querySelector('[data-menu-action]')) {
                             showMainMenu(captureFocusedControlSelector());
                         }
@@ -705,7 +725,8 @@ export class StartMenu {
                     refreshSnapshots,
                 );
             };
-            this.dialogs = new RetailMenuDialogs({
+            this.dialogs = undefined;
+            this.dialogOptions = {
                 content: this.content,
                 compatibilityProfile:
                     this.options.compatibilityProfile ?? 'modern',
@@ -730,9 +751,10 @@ export class StartMenu {
                     void refreshSnapshots().finally(() =>
                         showMainMenu('Open Pilot'));
                 },
-            });
+            };
             const upgradeVisibleMenu = () => {
                 if (!this.root.isConnected
+                    || this.inDialog
                     || !this.content.querySelector('[data-menu-action]')) {
                     return;
                 }
@@ -783,6 +805,7 @@ export class StartMenu {
         refreshSnapshots?: () => Promise<readonly PlayerSnapshotSummary[]>,
     ) {
         const renderVersion = ++this.menuRenderVersion;
+        this.inDialog = false;
         this.dialogs?.clear();
         this.dialogCleanup?.();
         this.dialogCleanup = undefined;
@@ -797,8 +820,42 @@ export class StartMenu {
 
         const enterDialogSurface = (stopLogo: boolean) => {
             this.menuRenderVersion++;
+            this.inDialog = true;
             if (stopLogo) this.stopLogoAnimation(true);
             this.content.className = 'nova-menu-content';
+        };
+
+        const openLazyDialog = (
+            stopLogo: boolean,
+            actionLabel: RetailMenuAction,
+            renderDialog: (dialogs: RetailMenuDialogs) => void,
+        ) => {
+            enterDialogSurface(stopLogo);
+            const targetVersion = this.menuRenderVersion;
+            if (this.dialogs) {
+                renderDialog(this.dialogs);
+                return;
+            }
+            const options = this.dialogOptions;
+            if (!options) {
+                return;
+            }
+            void loadStartMenuDialogsModule()
+                .then(({ RetailMenuDialogs: DialogsCtor }) => {
+                    if (targetVersion !== this.menuRenderVersion
+                        || !this.root.isConnected
+                        || this.dialogOptions !== options) {
+                        return;
+                    }
+                    this.dialogs ??= new DialogsCtor(options);
+                    renderDialog(this.dialogs);
+                })
+                .catch(error => {
+                    console.warn(`Failed to load Start Menu dialog (${actionLabel})`, error);
+                    if (targetVersion === this.menuRenderVersion && this.root.isConnected) {
+                        showMainMenu(actionLabel);
+                    }
+                });
         };
 
         const quarantineNotice = pilotQuarantineNotice(quarantine);
@@ -814,23 +871,21 @@ export class StartMenu {
                     resolve(existing, continued, existingShip);
                 }
             } else if (action === 'Open Pilot') {
-                enterDialogSurface(stopLogo);
-                this.dialogs?.showOpenPilot(
-                    existing,
-                    existingShip,
-                    snapshots,
-                    savedAt,
-                    refreshSnapshots,
+                openLazyDialog(stopLogo, action, dialogs =>
+                    dialogs.showOpenPilot(
+                        existing,
+                        existingShip,
+                        snapshots,
+                        savedAt,
+                        refreshSnapshots,
+                    ),
                 );
             } else if (action === 'Set Prefs') {
-                enterDialogSurface(stopLogo);
-                this.dialogs?.showPreferences();
+                openLazyDialog(stopLogo, action, dialogs => dialogs.showPreferences());
             } else if (action === 'Quit Nova') {
-                enterDialogSurface(stopLogo);
-                this.dialogs?.showQuit();
+                openLazyDialog(stopLogo, action, dialogs => dialogs.showQuit());
             } else if (action === 'About Nova') {
-                enterDialogSurface(stopLogo);
-                this.dialogs?.showAbout();
+                openLazyDialog(stopLogo, action, dialogs => dialogs.showAbout());
             }
         };
 

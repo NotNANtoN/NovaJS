@@ -13,7 +13,7 @@ import {
     readPerfStatsMeta,
 } from '../common/perf_stats';
 import { ScreenSize } from '../display/screen_size_plugin';
-import { isSpaceportOpen } from '../display/spaceport_plugin';
+import { isSpaceportOpen } from '../display/spaceport_state';
 import { ExplosionDataComponent } from '../nova_plugin/animation_plugin';
 import { AsteroidComponent } from '../nova_plugin/asteroid_plugin';
 import { BeamStateComponent } from '../nova_plugin/beam_plugin';
@@ -27,13 +27,13 @@ import { SystemIdResource } from '../nova_plugin/system_id_resource';
 import { PerfPhase, PerfWindow } from './perf_sampler';
 
 /** Flush cadence when any part of the window was spent in space. */
-export const SPACE_SAMPLE_MS = 12_000;
+const SPACE_SAMPLE_MS = 12_000;
 /** Flush cadence when the entire window was landed or in transit. */
-export const LANDED_SAMPLE_MS = 30_000;
+const LANDED_SAMPLE_MS = 30_000;
 /** Minimum window length required before flushing on a system change. */
-export const MIN_SYSTEM_WINDOW_MS = 3_000;
+const MIN_SYSTEM_WINDOW_MS = 3_000;
 /** Off-ticker cadence for reading entity counts and JS heap usage. */
-export const COUNT_INTERVAL_MS = 250;
+const COUNT_INTERVAL_MS = 250;
 
 /** Padding (world units) around the screen bounds when counting on-screen entities. */
 const ON_SCREEN_MARGIN = 128;

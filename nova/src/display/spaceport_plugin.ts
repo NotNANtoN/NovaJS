@@ -86,22 +86,11 @@ import { combatShopTransaction } from '../nova_plugin/combat_resources';
 import { BayAmmoComponent } from '../nova_plugin/weapon_plugin';
 
 
-export const SpaceportComponent = new Component<Spaceport>("Spaceport");
-const TrackedSpaceportsResource = new Resource<Set<Spaceport>>("TrackedSpaceports");
-const TrackedRecoveryDialogsResource = new Resource<Set<HTMLElement>>("TrackedRecoveryDialogs");
+import { isSpaceportOpen, TrackedSpaceportsResource } from './spaceport_state';
 
-export function isSpaceportOpen(world: World): boolean {
-    const tracked = world.resources.get(TrackedSpaceportsResource);
-    if (!tracked) {
-        return false;
-    }
-    for (const spaceport of tracked) {
-        if (!spaceport.container.destroyed && spaceport.container.visible) {
-            return true;
-        }
-    }
-    return false;
-}
+export { isSpaceportOpen };
+export const SpaceportComponent = new Component<Spaceport>("Spaceport");
+const TrackedRecoveryDialogsResource = new Resource<Set<HTMLElement>>("TrackedRecoveryDialogs");
 
 /**
  * Lazily instantiates and caches a planet's Spaceport UI on first landing

@@ -14,12 +14,12 @@ import {
 export type PerfPhase = 'space' | 'landed' | 'transit';
 
 /** A JS heap drop of at least this many MB between readings hints at GC. */
-export const HEAP_DROP_MB = 4;
+const HEAP_DROP_MB = 4;
 
 /** Maximum frame intervals retained per window for exact quantile sorting. */
-export const FRAME_RING_CAPACITY = 8_192;
+const FRAME_RING_CAPACITY = 8_192;
 
-export function round1(value: number): number {
+function round1(value: number): number {
     return Math.round(value * 10) / 10;
 }
 

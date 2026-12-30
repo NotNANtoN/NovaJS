@@ -2,11 +2,11 @@ import { NovaDataType } from 'novadatainterface/NovaDataInterface';
 import { artworkUrl } from '../client/artwork_url';
 import { CLASSIC_HUD_CSS } from './classic_hud_theme';
 
-export const EVN_PICT_8507_WIDTH = 614;
-export const EVN_PICT_8507_HEIGHT = 537;
+const EVN_PICT_8507_WIDTH = 614;
+const EVN_PICT_8507_HEIGHT = 537;
 
-export const EVN_PICT_8524_WIDTH = 441;
-export const EVN_PICT_8524_HEIGHT = 414;
+const EVN_PICT_8524_WIDTH = 441;
+const EVN_PICT_8524_HEIGHT = 414;
 
 export function evnPictUrl(pictId: string): string {
     return artworkUrl(NovaDataType.PictImage, pictId);

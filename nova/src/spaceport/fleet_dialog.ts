@@ -97,7 +97,7 @@ function drawBar(
     }
 }
 
-export interface FleetShipRowMetrics {
+interface FleetShipRowMetrics {
     readonly shieldPct: number;
     readonly armorPct: number;
     readonly repairing: boolean;
@@ -109,7 +109,7 @@ export interface FleetShipRowMetrics {
  * Pure helper computing display telemetry for a fleet escort (applying local
  * gradual docking repair preview for ships docked at the current inhabited port).
  */
-export function computeEscortDisplayMetrics(
+function computeEscortDisplayMetrics(
     escort: EscortContract,
     shipData: ShipData | undefined,
     outfitsData: ReadonlyMap<string, OutfitData>,

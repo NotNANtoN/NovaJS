@@ -168,7 +168,7 @@ function reportDialogFailure(dialog: string, error: unknown) {
  * (upstream bbb49a5 / uninhab), an uninhabited stellar (`spöb` Flags 0x0020)
  * never has a Mission BBS or Recharge, regardless of its other service flags.
  */
-export function stellarHasMissionBBS(
+function stellarHasMissionBBS(
     planet: Pick<PlanetData, 'inhabited' | 'flags'>,
 ): boolean {
     return isInhabitedStellar(planet);

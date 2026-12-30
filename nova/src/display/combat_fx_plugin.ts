@@ -52,9 +52,9 @@ export class CombatFxState {
 }
 
 export const CombatFxResource = new Resource<CombatFxState>('CombatFxResource');
-export const CombatFxGraphics = new Resource<ManagedGraphic>('CombatFxGraphics');
+const CombatFxGraphics = new Resource<ManagedGraphic>('CombatFxGraphics');
 
-export const ClearCombatFx = new System({
+const ClearCombatFx = new System({
     name: 'ClearCombatFx',
     args: [CombatFxGraphics, CombatFxResource, SingletonComponent] as const,
     step(graphicsHandle, state) {
@@ -71,7 +71,7 @@ export const ClearCombatFx = new System({
  * the effect from the replicated shield (retail shän shieldImage + crisp
  * sparks while shielded, armor sparks after).
  */
-export const RecordHitFeedbackFxSystem = new System({
+const RecordHitFeedbackFxSystem = new System({
     name: 'RecordHitFeedbackFxSystem',
     events: [HitFeedbackEvent],
     args: [

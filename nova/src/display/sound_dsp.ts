@@ -34,12 +34,12 @@ export const HEAVY_WEAPON_SOUND_IDS: ReadonlySet<string> = new Set([
     'nova:236', // Heavy BioRelay / Capacitor beam
 ]);
 
-export const CLOAK_DSP_SOUND_IDS: ReadonlySet<string> = new Set([
+const CLOAK_DSP_SOUND_IDS: ReadonlySet<string> = new Set([
     'nova:380', // Cloak Off
     'nova:381', // Cloak On
 ]);
 
-export const DOCKING_REVERB_SOUND_IDS: ReadonlySet<string> = new Set([
+const DOCKING_REVERB_SOUND_IDS: ReadonlySet<string> = new Set([
     'nova:390', // Airlock / docking / departure
     'nova:150', // UI confirm blip
     'nova:151', // UI ping
@@ -50,8 +50,8 @@ export const DOCKING_REVERB_SOUND_IDS: ReadonlySet<string> = new Set([
 
 export const EMP_MUFFLE_IDLE_HZ = 20_000;
 export const EMP_MUFFLE_LOW_HZ = 1_100;
-export const EMP_MUFFLE_RESONANCE_Q = 2.6;
-export const EMP_MUFFLE_IDLE_Q = 0.7;
+const EMP_MUFFLE_RESONANCE_Q = 2.6;
+const EMP_MUFFLE_IDLE_Q = 0.7;
 
 export interface SfxDspBus {
     /** Compressed world combat bus (passes through EMP muffle filter + compressor). */

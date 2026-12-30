@@ -36,7 +36,7 @@ import { MissionBoard } from './mission_bbs';
 
 const BAR_CHAT_POLL_INTERVAL_MS = 2_500;
 
-export function formatBarLoungeHeader(snapshot: BarChatSnapshotDto | undefined): string {
+function formatBarLoungeHeader(snapshot: BarChatSnapshotDto | undefined): string {
     const pilots = snapshot?.pilotsInPort ?? [];
     if (pilots.length === 0) {
         return 'Pilots in Port (1): You';
@@ -46,7 +46,7 @@ export function formatBarLoungeHeader(snapshot: BarChatSnapshotDto | undefined):
     return `Pilots in Port (${pilots.length}): ${names}${extra}`;
 }
 
-export function formatBarChatLines(snapshot: BarChatSnapshotDto | undefined, maxLines = 6): string {
+function formatBarChatLines(snapshot: BarChatSnapshotDto | undefined, maxLines = 6): string {
     const messages = snapshot?.messages ?? [];
     if (messages.length === 0) {
         return 'The cantina is quiet.\nSay hello to other pilots docked here!';

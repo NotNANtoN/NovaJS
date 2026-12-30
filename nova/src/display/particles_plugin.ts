@@ -21,7 +21,7 @@ import { AnimationGraphicComponent } from "./animation_graphic_plugin";
 import { Space } from "./space_resource";
 import { attachGraphic, ManagedGraphic } from './managed_graphic';
 
-export const TrailParticlesComponent =
+const TrailParticlesComponent =
     new Component<ParticleConfig>('TrailParticlesComponent');
 
 const TrailParticlesProvider = Provide({
@@ -33,7 +33,7 @@ const TrailParticlesProvider = Provide({
     }
 });
 
-export const HitParticlesComponent =
+const HitParticlesComponent =
     new Component<ParticleConfig>('HitParticlesComponent');
 
 const HitParticlesProvider = Provide({

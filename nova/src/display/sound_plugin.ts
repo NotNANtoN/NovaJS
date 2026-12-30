@@ -148,13 +148,13 @@ export function createIncomingMissileState(): IncomingMissileState {
 }
 
 /** Suppresses stacked beeps when a multi-missile salvo launches together. */
-export const INCOMING_MISSILE_SALVO_DEBOUNCE_MS = 1_800;
+const INCOMING_MISSILE_SALVO_DEBOUNCE_MS = 1_800;
 /** Minimum spacing between gentle proximity follow-up pings. */
-export const INCOMING_MISSILE_MIN_PING_MS = 1_600;
+const INCOMING_MISSILE_MIN_PING_MS = 1_600;
 /** Maximum spacing between gentle proximity follow-up pings when far away. */
-export const INCOMING_MISSILE_MAX_PING_MS = 2_600;
+const INCOMING_MISSILE_MAX_PING_MS = 2_600;
 /** Cap follow-up pings per active missile wave so the alarm never loops endlessly. */
-export const INCOMING_MISSILE_MAX_FOLLOWUP_PINGS = 2;
+const INCOMING_MISSILE_MAX_FOLLOWUP_PINGS = 2;
 
 const IncomingMissileStateResource = new Resource<IncomingMissileState>(
     'IncomingMissileState');
@@ -994,7 +994,7 @@ export const IncomingMissileWarningSystem = new System({
  * Warn the pilot when another ship (NPC or player) locks onto them. Target
  * selections replicate from the server, so this works for every targeter.
  */
-export const TargetedWarningSystem = new System({
+const TargetedWarningSystem = new System({
     name: 'TargetedWarningSystem',
     args: [TargetingShipsQuery, PlayerPresenceUuidQuery, TargetedByStateResource,
         Optional(TimeResource), Emit, SingletonComponent] as const,
@@ -1079,13 +1079,13 @@ export const TargetedWarningSystem = new System({
 });
 
 // Retail "Red Alert" (snd 370) and "Eject" (snd 372).
-export const DISABLED_ALERT_SOUND_ID = 'nova:370';
-export const EJECT_SOUND_ID = 'nova:372';
+const DISABLED_ALERT_SOUND_ID = 'nova:370';
+const EJECT_SOUND_ID = 'nova:372';
 
 const HEALTHY_CRISIS_STATE = { disabled: false, ejected: false } as const;
 
 /** Red alert when the player's ship becomes disabled; eject on escape pod. */
-export const ShipCrisisSoundSystem = new System({
+const ShipCrisisSoundSystem = new System({
     name: 'ShipCrisisSoundSystem',
     args: [PlayerShipSelector, Optional(DisabledComponent),
         Optional(PlayerDeathComponent), GetEntity, Emit] as const,
@@ -1148,7 +1148,7 @@ export const CriticalHullWarningSystem = new System({
     },
 });
 
-export const MissileLockToneSystem = new System({
+const MissileLockToneSystem = new System({
     name: 'MissileLockToneSystem',
     args: [
         PlayerShipSelector,
@@ -1287,22 +1287,6 @@ const VolumeControlSystem = new System({
         );
     }
 });
-
-export function stopHyperjumpSounds(world?: { resources: { get: (res: any) => any } }): void {
-    const loaded = world?.resources?.get(LoadedSounds);
-    const looping = world?.resources?.get(LoopingSounds);
-    const pending = world?.resources?.get(PendingSounds);
-    const mixer = world?.resources?.get(SoundMixerResource) as SoundMixerState | undefined;
-    for (const id of ['nova:128', 'nova:130']) {
-        if (mixer && loaded && looping && pending) {
-            stopSoundById(id, looping, loaded, pending, mixer);
-        } else {
-            loaded?.get(id)?.stop?.();
-            looping?.get(id)?.stop?.();
-            looping?.delete(id);
-        }
-    }
-}
 
 const nearestLoopPosScratch = new Map<string, { dist: number; x: number; y: number; vx: number; vy: number }>();
 
@@ -1472,7 +1456,7 @@ const LoopingSoundTrackerSystem = new System({
  * Triggers the WebAudio EMP hull-muffle low-pass sweep when the local pilot's
  * weapons become jammed by an orbital sentry EMP pulse (or torpedo).
  */
-export const EmpAudioMuffleSystem = new System({
+const EmpAudioMuffleSystem = new System({
     name: 'EmpAudioMuffleSystem',
     args: [PlayerShipSelector, Optional(ArenaProtectionComponent), SoundMixerResource] as const,
     step(_player, protection, mixer) {
