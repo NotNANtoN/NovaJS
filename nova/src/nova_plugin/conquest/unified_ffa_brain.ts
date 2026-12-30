@@ -193,6 +193,7 @@ export const UNIFIED_V5_TRUNK_IN = UNIFIED_TRUNK_IN - UNIFIED_CORE_DIM + UNIFIED
 
 export const UNIFIED_GRU_H = 32;
 export const UNIFIED_MAX_GRU_H = 64;
+export type UnifiedRnnType = 'gru' | 'none';
 export const UNIFIED_INTENT_DIM = 5; // 0=gather, 1=haul_dock, 2=harvest, 3=attack, 4=retreat
 export const UNIFIED_FLIGHT_ACT_DIM = 6; // [turn, thrust, brake, fire_pri, fire_sec, land_or_harvest]
 export const UNIFIED_DOCK_H = 24;
@@ -205,6 +206,7 @@ export interface UnifiedFfaWeightsJson {
     obsDim: number;
     resH: number;
     gruDim: number;
+    rnnType?: UnifiedRnnType;
     flightActDim: number;
     dockDim: number;
     dockH: number;
@@ -312,6 +314,7 @@ export interface UnifiedFfaRuntime {
     readonly isV13: boolean;
     readonly resH: number;
     readonly gruDim: number;
+    readonly rnnType: UnifiedRnnType;
     readonly dockH: number;
     readonly shopH: number;
 
@@ -558,6 +561,7 @@ export function loadUnifiedFfaWeights(
     if (!json || !json.trained || json.arch !== 'unified_ffa_w1a1_v1') return undefined;
     const H = json.resH;
     const G = json.gruDim;
+    const rnnType: UnifiedRnnType = json.rnnType === 'none' ? 'none' : 'gru';
     const isV13 = json.obsDim === UNIFIED_V13_OBS_DIM;
     const isV12 = isV13 || json.obsDim === UNIFIED_V12_OBS_DIM;
     const isV4 = isV12 || json.obsDim === UNIFIED_OBS_DIM;
@@ -715,6 +719,7 @@ export function loadUnifiedFfaWeights(
         isV13,
         resH: H,
         gruDim: G,
+        rnnType,
         dockH: json.dockH || UNIFIED_DOCK_H,
         shopH: json.shopH || UNIFIED_SHOP_H,
 
@@ -1272,6 +1277,7 @@ export function evalUnifiedFlightPolicy(
     const invSoftcap = weights.trunkSoftcap > 0 ? 1 / weights.trunkSoftcap : 0;
     const hIn = gruHidden ?? SCRATCH_U_GRU_ZERO;
     const hOut = gruHidden ?? SCRATCH_U_GRU_ZERO;
+    const rnnType = weights.rnnType;
     const G3 = 3 * G;
     const useWasmFast = Boolean(
         arena && weights.simdW1 && weights.simdWGi && weights.simdW2 && weights.simdWG && weights.simdW2b
@@ -1344,20 +1350,27 @@ export function evalUnifiedFlightPolicy(
         arena.runLayerToSlot(weights.simdW1!, slotOff(0), false);
         applyNormSlot(0);
 
-        // 2) GRU-64: gru_ih(v[0]) + gru_hh(hIn) (f32x4 WASM!)
+        // 2) Recurrence: GRU or No-RNN (f32x4 WASM!)
         arena.packInputSignsInPlace(slotOff(0), H);
-        arena.runLayerToSlot(weights.simdWGi!, gruISlot.off, false);
-        for (let i = 0; i < G; i++) gruInSlot.view[i] = hIn[i]!;
-        arena.runF32LayerFromSlot(weights.simdWGh!, gruInSlot.off, gruHSlot.off, false);
-        const giV = gruISlot.view;
-        const ghV = gruHSlot.view;
-        for (let k = 0; k < G; k++) {
-            const r = fastSigmoid(giV[k]! + ghV[k]!);
-            const z = fastSigmoid(giV[G + k]! + ghV[G + k]!);
-            const n = Math.tanh(giV[2 * G + k]! + r * ghV[2 * G + k]!);
-            const hn = (1 - z) * n + z * hIn[k]!;
-            hOut[k] = hn;
-            gruInSlot.view[k] = hn;
+        if (rnnType === 'none') {
+            for (let k = 0; k < G; k++) {
+                hOut[k] = 0;
+                gruInSlot.view[k] = 0;
+            }
+        } else {
+            arena.runLayerToSlot(weights.simdWGi!, gruISlot.off, false);
+            for (let i = 0; i < G; i++) gruInSlot.view[i] = hIn[i]!;
+            arena.runF32LayerFromSlot(weights.simdWGh!, gruInSlot.off, gruHSlot.off, false);
+            const giV = gruISlot.view;
+            const ghV = gruHSlot.view;
+            for (let k = 0; k < G; k++) {
+                const r = fastSigmoid(giV[k]! + ghV[k]!);
+                const z = fastSigmoid(giV[G + k]! + ghV[G + k]!);
+                const n = Math.tanh(giV[2 * G + k]! + r * ghV[2 * G + k]!);
+                const hn = (1 - z) * n + z * hIn[k]!;
+                hOut[k] = hn;
+                gruInSlot.view[k] = hn;
+            }
         }
 
         // 3) Block 1: v[1] = normAct(fc2(v[0]) + fc_g(hOut)) (v[0] is still packed in arena.xOff!)
@@ -1441,24 +1454,28 @@ export function evalUnifiedFlightPolicy(
         SCRATCH_U_V_JS.set(SCRATCH_U_H1.subarray(0, H), 0);
 
         packSignBits(SCRATCH_U_H1, H, SCRATCH_U_PACK);
-        runSwarBinLayer(weights.wGiBin, weights.wGiAlpha, weights.bGi, SCRATCH_U_PACK, G3, H, SCRATCH_U_GRU_I, false);
-        const wGh = weights.wGh, bGh = weights.bGh;
-        for (let i = 0; i < G3; i++) {
-            let s = bGh[i]!;
-            const rOff = i * G;
-            for (let j = 0; j < G; j += 4) {
-                s += wGh[rOff + j]! * hIn[j]!
-                    + wGh[rOff + j + 1]! * hIn[j + 1]!
-                    + wGh[rOff + j + 2]! * hIn[j + 2]!
-                    + wGh[rOff + j + 3]! * hIn[j + 3]!;
+        if (rnnType === 'none') {
+            for (let k = 0; k < G; k++) hOut[k] = 0;
+        } else {
+            runSwarBinLayer(weights.wGiBin, weights.wGiAlpha, weights.bGi, SCRATCH_U_PACK, G3, H, SCRATCH_U_GRU_I, false);
+            const wGh = weights.wGh, bGh = weights.bGh;
+            for (let i = 0; i < G3; i++) {
+                let s = bGh[i]!;
+                const rOff = i * G;
+                for (let j = 0; j < G; j += 4) {
+                    s += wGh[rOff + j]! * hIn[j]!
+                        + wGh[rOff + j + 1]! * hIn[j + 1]!
+                        + wGh[rOff + j + 2]! * hIn[j + 2]!
+                        + wGh[rOff + j + 3]! * hIn[j + 3]!;
+                }
+                SCRATCH_U_GRU_H[i] = s;
             }
-            SCRATCH_U_GRU_H[i] = s;
-        }
-        for (let k = 0; k < G; k++) {
-            const r = fastSigmoid(SCRATCH_U_GRU_I[k]! + SCRATCH_U_GRU_H[k]!);
-            const z = fastSigmoid(SCRATCH_U_GRU_I[G + k]! + SCRATCH_U_GRU_H[G + k]!);
-            const n = Math.tanh(SCRATCH_U_GRU_I[2 * G + k]! + r * SCRATCH_U_GRU_H[2 * G + k]!);
-            hOut[k] = (1 - z) * n + z * hIn[k]!;
+            for (let k = 0; k < G; k++) {
+                const r = fastSigmoid(SCRATCH_U_GRU_I[k]! + SCRATCH_U_GRU_H[k]!);
+                const z = fastSigmoid(SCRATCH_U_GRU_I[G + k]! + SCRATCH_U_GRU_H[G + k]!);
+                const n = Math.tanh(SCRATCH_U_GRU_I[2 * G + k]! + r * SCRATCH_U_GRU_H[2 * G + k]!);
+                hOut[k] = (1 - z) * n + z * hIn[k]!;
+            }
         }
 
         runSwarBinLayer(weights.w2Bin, weights.w2Alpha, weights.b2, SCRATCH_U_PACK, H, H, SCRATCH_U_TMP, false);

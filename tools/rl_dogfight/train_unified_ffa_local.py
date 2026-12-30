@@ -47,7 +47,6 @@ from rl_algo_kit import (
     compute_dtvb_smdp_returns,
     encoder_equilibrium_loss,
     exact_flight_kl,
-    exact_shop_kl,
     sample_event_stratified_windows,
 )
 
@@ -183,6 +182,7 @@ class UnifiedFfaPureBitNet(nn.Module):
         morris_alpha: float = 0.0,
         depth: int = 2,
         gru_h: int = UNIFIED_GRU_H,
+        rnn_type: str = "gru",
         dock_h: int = UNIFIED_DOCK_H,
         shop_h: int = UNIFIED_SHOP_H,
         signed_enc: bool = False,
@@ -193,7 +193,6 @@ class UnifiedFfaPureBitNet(nn.Module):
         bl_sign: bool = False,
         morris_snr: bool = False,
         ppg_aux: bool = False,
-        simbav2_critics: bool = False,
         post_center_norm: bool = False,
         trunk_softcap: float = 0.0,
         attn_res: bool = False,
@@ -205,6 +204,8 @@ class UnifiedFfaPureBitNet(nn.Module):
         self.res_h = res_h
         self.depth = depth
         self.gru_h = gru_h
+        self.rnn_type = str(rnn_type)
+        assert self.rnn_type in ("gru", "none"), f"Invalid rnn_type: {self.rnn_type}"
         self.dock_h = dock_h
         self.shop_h = shop_h
         self.signed_enc = signed_enc
@@ -216,7 +217,6 @@ class UnifiedFfaPureBitNet(nn.Module):
         self.bl_sign = bl_sign
         self.morris_snr = morris_snr
         self.ppg_aux = ppg_aux
-        self.simbav2_critics = simbav2_critics
         self.post_center_norm = bool(post_center_norm)
         self.trunk_softcap = float(max(0.0, trunk_softcap))
         self.attn_res = bool(attn_res)
@@ -225,7 +225,6 @@ class UnifiedFfaPureBitNet(nn.Module):
         self.dual_router = bool(dual_router)
         self.router_tau = float(max(0.05, router_tau))
         self.target_pointer = bool(target_pointer)
-        self.shop_cat_critic = bool(simbav2_critics and v13)
         self.hl_codec = HLGaussCodec(num_bins=51, v_min=-4.0, v_max=4.5, sigma_ratio=0.75) if hl_gauss else None
         self.use_phase_critic = bool(hl_gauss or dtvb_smdp)
         self.core_dim = UNIFIED_V13_CORE_DIM if v13 else (UNIFIED_V12_CORE_DIM if self.v12 else UNIFIED_CORE_DIM)
@@ -379,8 +378,7 @@ class UnifiedFfaPureBitNet(nn.Module):
         self.vd_in = nn.Linear(gru_h + UNIFIED_DOCK_DIM, 64)
         self.vd_out = nn.Linear(64, v_bins)
 
-        vsh_extra = (3 * self.shop_dim + 3) if self.shop_cat_critic else 0
-        self.vsh_in = nn.Linear(gru_h + 2 * self.shop_dim + vsh_extra + (4 if self.use_phase_critic else 0), 64)
+        self.vsh_in = nn.Linear(gru_h + 2 * self.shop_dim + (4 if self.use_phase_critic else 0), 64)
         self.vsh_out = nn.Linear(64, v_bins)
 
         if self.hl_gauss:
@@ -398,7 +396,10 @@ class UnifiedFfaPureBitNet(nn.Module):
             nn.init.zeros_(self.v_aux.bias)
 
     def morris_layers(self) -> list[PureBitLinear]:
-        layers = [self.fc1, self.gru_ih, self.fc2, self.fc_g, self.fc2b]
+        if self.rnn_type == "none":
+            layers = [self.fc1, self.fc2, self.fc2b]
+        else:
+            layers = [self.fc1, self.gru_ih, self.fc2, self.fc_g, self.fc2b]
         if self.fc2c is not None:
             layers.append(self.fc2c)
         if self.fc2d is not None:
@@ -580,6 +581,17 @@ class UnifiedFfaPureBitNet(nn.Module):
             h_cur = h_cur + self._trunk_norm_act(self.fc2d(bl_sign_in(h_cur, self.training) if self.bl_sign else h_cur))
         return h_cur
 
+    def _rnn_step(self, gi_t: torch.Tensor, h_prev: torch.Tensor) -> torch.Tensor:
+        """Single step of GRU or No-RNN. Returns h_next [B, G]."""
+        G = self.gru_h
+        if self.rnn_type == "none":
+            return torch.zeros((gi_t.shape[0], G), dtype=gi_t.dtype, device=gi_t.device)
+        gh_t = self.gru_hh(h_prev)
+        r = torch.sigmoid(gi_t[:, :G] + gh_t[:, :G])
+        zg = torch.sigmoid(gi_t[:, G : 2 * G] + gh_t[:, G : 2 * G])
+        n = torch.tanh(gi_t[:, 2 * G :] + r * gh_t[:, 2 * G :])
+        return (1.0 - zg) * n + zg * h_prev
+
     def step_flight(self, obs: torch.Tensor, h_prev: torch.Tensor, intent_idx: torch.Tensor | None = None):
         if self.target_pointer:
             z, core_emb, ship_emb = self.encode_trunk(obs, return_target_ctx=True)
@@ -589,13 +601,11 @@ class UnifiedFfaPureBitNet(nn.Module):
         z_in = bl_sign_in(z, self.training) if self.bl_sign else z
         h1 = self._trunk_norm_act(self.fc1(z_in))
         h1_in = bl_sign_in(h1, self.training) if self.bl_sign else h1
-        gi = self.gru_ih(h1_in)
-        gh = self.gru_hh(h_prev)
-        G = self.gru_h
-        r = torch.sigmoid(gi[:, :G] + gh[:, :G])
-        zg = torch.sigmoid(gi[:, G : 2 * G] + gh[:, G : 2 * G])
-        n = torch.tanh(gi[:, 2 * G :] + r * gh[:, 2 * G :])
-        h_next = (1.0 - zg) * n + zg * h_prev
+        if self.rnn_type == "none":
+            h_next = torch.zeros((obs.shape[0], self.gru_h), dtype=obs.dtype, device=obs.device)
+        else:
+            gi = self.gru_ih(h1_in)
+            h_next = self._rnn_step(gi, h_prev)
         h_next_in = bl_sign_in(h_next, self.training) if self.bl_sign else h_next
         h_out = self._run_trunk_blocks(h1, h1_in, h_next_in)
         logits, int_logits = self._eval_flight_head(h_out, h_next, obs[:, :self.core_dim], intent_idx)
@@ -620,22 +630,17 @@ class UnifiedFfaPureBitNet(nn.Module):
         """Vectorized batched sequence forward: encodes [B*T] in ONE pass, skips post-GRU trunk in burn_in!"""
         B, T_tot, O = obs_seq.shape
         G = self.gru_h
-        h = h0
-        if burn_in > 0:
+        h_cur = h0
+        if burn_in > 0 and self.rnn_type != "none":
             with torch.no_grad():
                 obs_bi = obs_seq[:, :burn_in].reshape(B * burn_in, O)
                 z_bi = self.encode_trunk(obs_bi)
                 h1_bi = self._trunk_norm_act(self.fc1(z_bi))
                 gi_bi = self.gru_ih(h1_bi).view(B, burn_in, 3 * G)
                 for t in range(burn_in):
-                    h = h * (1.0 - new_ep_seq[:, t : t + 1])
-                    gi_t = gi_bi[:, t]
-                    gh_t = self.gru_hh(h)
-                    r = torch.sigmoid(gi_t[:, :G] + gh_t[:, :G])
-                    zg = torch.sigmoid(gi_t[:, G : 2 * G] + gh_t[:, G : 2 * G])
-                    n = torch.tanh(gi_t[:, 2 * G :] + r * gh_t[:, 2 * G :])
-                    h = (1.0 - zg) * n + zg * h
-            h = h.detach()
+                    h_cur = h_cur * (1.0 - new_ep_seq[:, t : t + 1])
+                    h_cur = self._rnn_step(gi_bi[:, t], h_cur)
+            h_cur = h_cur.detach()
 
         T = T_tot - burn_in
         obs_act = obs_seq[:, burn_in:].reshape(B * T, O)
@@ -651,19 +656,16 @@ class UnifiedFfaPureBitNet(nn.Module):
             z_in = bl_sign_in(z_flat, self.training) if self.bl_sign else z_flat
             h1_flat = self._trunk_norm_act(self.fc1(z_in))
             h1_in = bl_sign_in(h1_flat, self.training) if self.bl_sign else h1_flat
-            gi_all = self.gru_ih(h1_in).view(B, T, 3 * G)
-
-            hs_list = []
-            for t in range(T):
-                h = h * (1.0 - new_ep_seq[:, burn_in + t : burn_in + t + 1])
-                gi_t = gi_all[:, t]
-                gh_t = self.gru_hh(h)
-                r = torch.sigmoid(gi_t[:, :G] + gh_t[:, :G])
-                zg = torch.sigmoid(gi_t[:, G : 2 * G] + gh_t[:, G : 2 * G])
-                n = torch.tanh(gi_t[:, 2 * G :] + r * gh_t[:, 2 * G :])
-                h = (1.0 - zg) * n + zg * h
-                hs_list.append(h)
-            hs = torch.stack(hs_list, 1)  # [B, T, G]
+            if self.rnn_type == "none":
+                hs = torch.zeros((B, T, G), dtype=obs_seq.dtype, device=obs_seq.device)
+            else:
+                gi_all = self.gru_ih(h1_in).view(B, T, 3 * G)
+                hs_list = []
+                for t in range(T):
+                    h_cur = h_cur * (1.0 - new_ep_seq[:, burn_in + t : burn_in + t + 1])
+                    h_cur = self._rnn_step(gi_all[:, t], h_cur)
+                    hs_list.append(h_cur)
+                hs = torch.stack(hs_list, 1)  # [B, T, G]
             hs_flat = hs.reshape(B * T, G)
             hs_in = bl_sign_in(hs_flat, self.training) if self.bl_sign else hs_flat
 
@@ -771,21 +773,6 @@ class UnifiedFfaPureBitNet(nn.Module):
         c_mean = (cand_feats * mf).sum(dim=1) / mf.sum(dim=1).clamp(min=1.0)
         c_max = cand_feats.masked_fill(~sh_msk.unsqueeze(-1), -1e9).max(dim=1).values
         parts = [h.detach(), c_mean, c_max]
-        if self.shop_cat_critic:
-            # Category-masked pooling: Hull (col 1 > 0.5), Sell (col 22 > 0.5), Outfit (not Save/Hull/Sell)
-            is_save = cand_feats[:, :, 0] > 0.5
-            is_hull = sh_msk & (cand_feats[:, :, 1] > 0.5)
-            is_sell = sh_msk & (cand_feats[:, :, 22] > 0.5)
-            is_out = sh_msk & (~is_save) & (~is_hull) & (~is_sell)
-            def _cat_max(m: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-                cnt = m.float().sum(dim=1, keepdim=True)
-                has_any = (cnt > 0.5).float()
-                mx = cand_feats.masked_fill(~m.unsqueeze(-1), -1e9).max(dim=1).values * has_any
-                return mx, torch.log1p(cnt) * 0.25
-            h_mx, h_cnt = _cat_max(is_hull)
-            o_mx, o_cnt = _cat_max(is_out)
-            s_mx, s_cnt = _cat_max(is_sell)
-            parts.extend([h_mx, o_mx, s_mx, h_cnt, o_cnt, s_cnt])
         if self.use_phase_critic:
             parts.append(phase_oh if phase_oh is not None else h.new_zeros((h.shape[0], 4)))
         v0 = rms_norm_silu(self.vsh_in(torch.cat(parts, dim=-1)))
@@ -812,16 +799,6 @@ class UnifiedFfaPureBitNet(nn.Module):
         with torch.no_grad():
             for layer in self.morris_layers():
                 layer.clamp_scale(min_scale=min_scale, max_scale=max_scale, max_median_ratio=max_median_ratio)
-
-    @torch.no_grad()
-    def project_critic_norms(self, hidden_max: float = 2.0, out_max: float = 3.0) -> None:
-        """SimBaV2 row-wise L2 hyperspherical weight-norm projection prevents 71x critic rank collapse."""
-        for lin in (self.v_in, self.v_r1, self.vd_in, self.vsh_in):
-            nrm = lin.weight.norm(dim=1, keepdim=True).clamp_min(1e-8)
-            lin.weight.mul_(torch.clamp(hidden_max / nrm, max=1.0))
-        for lin in (self.v_out, self.vd_out, self.vsh_out):
-            nrm = lin.weight.norm(dim=1, keepdim=True).clamp_min(1e-8)
-            lin.weight.mul_(torch.clamp(out_max / nrm, max=1.0))
 
     @torch.no_grad()
     def reset_all_critics(self) -> None:
@@ -966,6 +943,7 @@ class UnifiedFfaPureBitNet(nn.Module):
             "obsDim": self.obs_dim,
             "resH": self.res_h,
             "gruDim": self.gru_h,
+            **({"rnnType": self.rnn_type} if self.rnn_type != "gru" else {}),
             "flightActDim": self.flight_act_dim,
             "dockDim": UNIFIED_DOCK_DIM,
             "dockH": self.dock_h,
@@ -1614,12 +1592,8 @@ def run_phase1_ppo(
     opt_actor = torch.optim.Adam(actor_groups)
     opt_shop = torch.optim.Adam(shop_params, lr=args.shop_lr)
     critic_lr_eff = args.critic_lr * (3.0 if model.hl_gauss else 1.0)
-    if args.simbav2_critics:
-        opt_critic = torch.optim.AdamW(critic_params, lr=critic_lr_eff, weight_decay=1e-2)
-        opt_shop_critic = torch.optim.AdamW(shop_critic_params, lr=critic_lr_eff * args.shop_critic_lr_mult, weight_decay=1e-2)
-    else:
-        opt_critic = torch.optim.Adam(critic_params, lr=critic_lr_eff)
-        opt_shop_critic = torch.optim.Adam(shop_critic_params, lr=critic_lr_eff * args.shop_critic_lr_mult)
+    opt_critic = torch.optim.Adam(critic_params, lr=critic_lr_eff)
+    opt_shop_critic = torch.optim.Adam(shop_critic_params, lr=critic_lr_eff * args.shop_critic_lr_mult)
     pfsp_pool = PFSPPool(league_pool_paths) if args.pfsp else None
     prev_critic_ev = 0.0
     max_scale = float(args.max_scale) if args.max_scale > 0.0 else 24.0
@@ -1631,14 +1605,6 @@ def run_phase1_ppo(
     ema_v_out = copy.deepcopy(model.v_out).to(device)
     for m_ema in (ema_v_in, ema_v_r1, ema_v_out):
         for p in m_ema.parameters():
-            p.requires_grad_(False)
-
-    # Optional frozen / Smooth-EMA Champion Anchor model for exact analytical KL anti-drift tether
-    anchor_model: UnifiedFfaPureBitNet | None = None
-    if args.anchor_kl > 0.0 or args.shop_anchor_kl > 0.0:
-        anchor_model = copy.deepcopy(model).to(device)
-        anchor_model.eval()
-        for p in anchor_model.parameters():
             p.requires_grad_(False)
 
     def eval_ema_space_dual(z_b: torch.Tensor, h_b: torch.Tensor, ph_b: torch.Tensor | None):
@@ -1654,13 +1620,11 @@ def run_phase1_ppo(
             return vf, vs
         return raw[:, 0], (raw[:, 1] if model.dtvb_smdp else raw[:, 0])
 
-    twin_alpha_fl = 0.5
-    twin_alpha_sh = 0.5
     phase_to_id = {"early": 0, "midgame": 1, "endgame": 2, "skirmish": 3}
     ppg_buf: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
     sh_critic_buf: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]] = []
     space_critic_buf: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]] = []
-    shop_actor_buf: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]] = []
+    shop_actor_buf: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
     dock_actor_buf: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
 
     t0 = time.time()
@@ -1686,8 +1650,6 @@ def run_phase1_ppo(
             rel_u = max(0, upd - start_update - 1)
             r_frac = min(1.0, rel_u / max(1, args.router_tau_warmup))
             model.router_tau = args.router_tau_start + (args.router_tau_end - args.router_tau_start) * r_frac
-            if anchor_model is not None:
-                anchor_model.router_tau = model.router_tau
 
         # Export current binary weights for all parallel Bun workers
         model.export_w1a1_json(live_weights_path, {"update": upd})
@@ -1715,28 +1677,13 @@ def run_phase1_ppo(
                     opp_m = "league"
                 else:
                     opp_m = "champion_mix"
-            if args.twin_crn:
-                # Pair workers (0,1), (2,3), ... with IDENTICAL (worldSeed, startPhase, durationSec) & distinct actSeed!
-                pair_i = w_i // 2
-                n_pairs = max(1, args.matches_per_update // 2)
-                if args.endgame_workers > 0 and pair_i == n_pairs - 1 and n_pairs >= 2:
-                    phase, dur = "endgame", args.endgame_sec
-                elif args.midgame_workers > 0 and pair_i == n_pairs - 2 and n_pairs >= 3:
-                    phase, dur = "midgame", args.midgame_sec
-                elif args.skirmish_workers > 0 and pair_i == n_pairs - 1:
-                    phase, dur = "skirmish", args.skirmish_sec
-                else:
-                    phase, dur = "early", args.rollout_sec
-                world_seed = 50000 + upd * 97 + pair_i * 29
-                act_seed = 900000 + upd * 131 + w_i * 17
-            else:
-                is_skirm = args.skirmish_workers > 0 and w_i >= (args.matches_per_update - args.skirmish_workers)
-                is_endg = (not is_skirm) and args.endgame_workers > 0 and w_i >= (args.matches_per_update - args.skirmish_workers - args.endgame_workers)
-                is_mid = (not is_skirm) and (not is_endg) and args.midgame_workers > 0 and w_i >= (args.matches_per_update - args.skirmish_workers - args.endgame_workers - args.midgame_workers)
-                phase = "skirmish" if is_skirm else ("endgame" if is_endg else ("midgame" if is_mid else "early"))
-                dur = args.skirmish_sec if is_skirm else (args.endgame_sec if is_endg else (args.midgame_sec if is_mid else args.rollout_sec))
-                world_seed = 50000 + upd * 97 + w_i * 13
-                act_seed = world_seed
+            is_skirm = args.skirmish_workers > 0 and w_i >= (args.matches_per_update - args.skirmish_workers)
+            is_endg = (not is_skirm) and args.endgame_workers > 0 and w_i >= (args.matches_per_update - args.skirmish_workers - args.endgame_workers)
+            is_mid = (not is_skirm) and (not is_endg) and args.midgame_workers > 0 and w_i >= (args.matches_per_update - args.skirmish_workers - args.endgame_workers - args.midgame_workers)
+            phase = "skirmish" if is_skirm else ("endgame" if is_endg else ("midgame" if is_mid else "early"))
+            dur = args.skirmish_sec if is_skirm else (args.endgame_sec if is_endg else (args.midgame_sec if is_mid else args.rollout_sec))
+            world_seed = 50000 + upd * 97 + w_i * 13
+            act_seed = world_seed
             req_phases.append(phase_to_id[phase])
             slot_paths = pfsp_pool.sample_slots(league_pool_paths, n_slots=4) if (pfsp_pool is not None and opp_m == "pure_rl_league" and league_pool_paths) else []
             cur_scratch_phi = 0.0
@@ -1845,7 +1792,7 @@ def run_phase1_ppo(
         act_t = torch.from_numpy(fl_all[:, O + G + A : O + G + 2 * A])
         phase_oh_t = F.one_hot(torch.from_numpy(fl_phase_np).long().clamp(0, 3), num_classes=4).float()
 
-        # Compute exact space critic values on device (+ cache z_all on CPU for 100%-data SimBaV2 critic training!)
+        # Compute exact space critic values on device (+ cache z_all on CPU for 100%-data critic training!)
         with torch.no_grad():
             vf_np = np.zeros(N, dtype=np.float32)
             vs_np = np.zeros(N, dtype=np.float32)
@@ -1909,12 +1856,11 @@ def run_phase1_ppo(
             critic_ev = critic_ev_td
         prev_critic_ev = critic_ev
 
-        # Advantage normalization: Twin-Seed CRN + Per-Phase Norm (or legacy global norm for B0 baseline)
-        twin_corr = 0.0
-        if args.twin_crn or args.dtvb_smdp or args.hl_gauss:
-            adv_norm_np, twin_corr, twin_alpha_fl = apply_phase_and_twin_norm(
+        # Per-Phase Advantage Normalization
+        if args.dtvb_smdp or args.hl_gauss:
+            adv_norm_np, _, _ = apply_phase_and_twin_norm(
                 adv_np, fl_match_np, fl_phase_np, fl_clock_np,
-                paired_twins=args.twin_crn, alpha_ema=twin_alpha_fl,
+                paired_twins=False, alpha_ema=0.5,
             )
             adv_t = torch.from_numpy(adv_norm_np)
         else:
@@ -1922,7 +1868,7 @@ def run_phase1_ppo(
         ret_t = torch.from_numpy(ret_np)
         ret_slow_t = torch.from_numpy(ret_slow_np)
 
-        # 100%-data fast SimBaV2 space critic pass on cached (z, h, phase_oh) (+ optional 2-update ring buffer!)
+        # 100%-data fast space critic pass on cached (z, h, phase_oh) (+ optional 2-update ring buffer!)
         trained_space_critic_cached = False
         if z_all_cache is not None:
             trained_space_critic_cached = True
@@ -1966,8 +1912,6 @@ def run_phase1_ppo(
                     loss_c.backward()
                     torch.nn.utils.clip_grad_norm_(critic_params, 2.0)
                     opt_critic.step()
-                    if args.simbav2_critics:
-                        model.project_critic_norms()
                     c_loss_acc += float(loss_c.item())
                     c_steps += 1
             if c_steps > 0:
@@ -2070,19 +2014,15 @@ def run_phase1_ppo(
             sel_seqs = torch.randperm(n_seq)[:max_seqs]
             seq_is_w_t = None
 
-        # Compute anchor logits once (and old_lg_sel/old_lp_sel ONLY when Stage 1 won't already compute them!)
+        # Compute old_lg_sel/old_lp_sel ONLY when Stage 1 won't already compute them!
         inv_bt = 1.0 / max(0.2, bern_temp)
         inv_var_turn = 1.0 / (max(1e-4, turn_std) ** 2)
-        anc_lg_sel: torch.Tensor | None = None
-        anc_ilg_sel: torch.Tensor | None = None
-        anc_tlg_sel: torch.Tensor | None = None
         old_ilg_sel: torch.Tensor | None = None
         old_tlg_sel: torch.Tensor | None = None
         reuse_stage1_old_lg = bool(args.flip_then_project and not is_critic_warmup)
-        if anchor_model is not None or not reuse_stage1_old_lg:
+        if not reuse_stage1_old_lg:
             with torch.no_grad():
                 old_lp_chunks, old_lg_chunks, old_ilg_chunks, old_tlg_chunks = [], [], [], []
-                anc_lg_chunks, anc_ilg_chunks, anc_tlg_chunks = [], [], []
                 pre_bs = 256
                 for s0 in range(0, max_seqs, pre_bs):
                     ii = sel_seqs[s0 : min(max_seqs, s0 + pre_bs)]
@@ -2090,41 +2030,28 @@ def run_phase1_ppo(
                     ne_d = new_seq[ii].to(device)
                     h0_d = h0_seq[ii].to(device)
                     itf_d = int_seq_full[ii].to(device)
-                    if not reuse_stage1_old_lg:
-                        lg0, ilg0, _, _, tlg0 = model.forward_flight_seq(ob_d, ne_d, h0_d, itf_d, burn_in=K_burn, return_tgt=True)
-                        ac_d = act_seq[ii].to(device)
-                        it_d = int_seq[ii].to(device)
-                        ir_d = int_res_seq[ii].to(device)
-                        lp_t0 = -0.5 * ((ac_d[:, :, 0] - lg0[:, :, 0]).pow(2) * inv_var_turn)
-                        lp_b0 = -F.binary_cross_entropy_with_logits((lg0[:, :, 1:] * inv_bt).clamp(-14.0, 14.0), ac_d[:, :, 1:], reduction="none").sum(dim=-1)
-                        lp_tot0 = lp_t0 + lp_b0
-                        if ilg0 is not None:
-                            lp_tot0 = lp_tot0 + F.log_softmax((ilg0 * inv_bt).clamp(-14.0, 14.0), dim=-1).gather(-1, it_d.unsqueeze(-1)).squeeze(-1) * ir_d
-                            old_ilg_chunks.append(ilg0.cpu())
-                        if tlg0 is not None:
-                            ta_d = tgt_act_seq[ii].to(device)
-                            tm_d = tgt_mask_seq[ii].to(device)
-                            v_sl = tlg0 > -1e8
-                            lp_tot0 = lp_tot0 + F.log_softmax((tlg0 * inv_bt).masked_fill(~v_sl, -1e9), dim=-1).gather(-1, ta_d.unsqueeze(-1)).squeeze(-1) * tm_d
-                            old_tlg_chunks.append(tlg0.cpu())
-                        old_lp_chunks.append(lp_tot0.cpu())
-                        old_lg_chunks.append(lg0.cpu())
-                    if anchor_model is not None:
-                        alg0, ailg0, _, _, atlg0 = anchor_model.forward_flight_seq(ob_d, ne_d, h0_d, itf_d, burn_in=K_burn, return_tgt=True)
-                        anc_lg_chunks.append(alg0.cpu())
-                        if ailg0 is not None:
-                            anc_ilg_chunks.append(ailg0.cpu())
-                        if atlg0 is not None:
-                            anc_tlg_chunks.append(atlg0.cpu())
-                if not reuse_stage1_old_lg:
-                    old_lp_sel = torch.cat(old_lp_chunks, dim=0)
-                    old_lg_sel = torch.cat(old_lg_chunks, dim=0)
-                    old_ilg_sel = torch.cat(old_ilg_chunks, dim=0) if old_ilg_chunks else None
-                    old_tlg_sel = torch.cat(old_tlg_chunks, dim=0) if old_tlg_chunks else None
-                if anchor_model is not None:
-                    anc_lg_sel = torch.cat(anc_lg_chunks, dim=0)
-                    anc_ilg_sel = torch.cat(anc_ilg_chunks, dim=0) if anc_ilg_chunks else None
-                    anc_tlg_sel = torch.cat(anc_tlg_chunks, dim=0) if anc_tlg_chunks else None
+                    lg0, ilg0, _, _, tlg0 = model.forward_flight_seq(ob_d, ne_d, h0_d, itf_d, burn_in=K_burn, return_tgt=True)
+                    ac_d = act_seq[ii].to(device)
+                    it_d = int_seq[ii].to(device)
+                    ir_d = int_res_seq[ii].to(device)
+                    lp_t0 = -0.5 * ((ac_d[:, :, 0] - lg0[:, :, 0]).pow(2) * inv_var_turn)
+                    lp_b0 = -F.binary_cross_entropy_with_logits((lg0[:, :, 1:] * inv_bt).clamp(-14.0, 14.0), ac_d[:, :, 1:], reduction="none").sum(dim=-1)
+                    lp_tot0 = lp_t0 + lp_b0
+                    if ilg0 is not None:
+                        lp_tot0 = lp_tot0 + F.log_softmax((ilg0 * inv_bt).clamp(-14.0, 14.0), dim=-1).gather(-1, it_d.unsqueeze(-1)).squeeze(-1) * ir_d
+                        old_ilg_chunks.append(ilg0.cpu())
+                    if tlg0 is not None:
+                        ta_d = tgt_act_seq[ii].to(device)
+                        tm_d = tgt_mask_seq[ii].to(device)
+                        v_sl = tlg0 > -1e8
+                        lp_tot0 = lp_tot0 + F.log_softmax((tlg0 * inv_bt).masked_fill(~v_sl, -1e9), dim=-1).gather(-1, ta_d.unsqueeze(-1)).squeeze(-1) * tm_d
+                        old_tlg_chunks.append(tlg0.cpu())
+                    old_lp_chunks.append(lp_tot0.cpu())
+                    old_lg_chunks.append(lg0.cpu())
+                old_lp_sel = torch.cat(old_lp_chunks, dim=0)
+                old_lg_sel = torch.cat(old_lg_chunks, dim=0)
+                old_ilg_sel = torch.cat(old_ilg_chunks, dim=0) if old_ilg_chunks else None
+                old_tlg_sel = torch.cat(old_tlg_chunks, dim=0) if old_tlg_chunks else None
 
         mb_seqs = max(8, args.minibatch_size // T)
         mb_stage1 = max(mb_seqs, 256 if device.type == "cuda" else (128 if device.type == "mps" else mb_seqs))
@@ -2219,18 +2146,6 @@ def run_phase1_ppo(
                 ent = bern_ent.mean() + ent_extra_s1
 
                 s1_loss = pg_term.mean() - ent_coef * ent
-                if anc_lg_sel is not None and args.anchor_kl > 0.0:
-                    anc_kl_s1, _ = exact_flight_kl(
-                        anc_lg_sel[pos].to(device),
-                        anc_ilg_sel[pos].to(device) if anc_ilg_sel is not None else None,
-                        logits_s, ilg_s,
-                        ir_d if ilg_s is not None else None,
-                        turn_std, inv_bt, return_parts=False,
-                        tgt_lg0=anc_tlg_sel[pos].to(device) if anc_tlg_sel is not None else None,
-                        tgt_lg=tlg_s,
-                        tgt_mask=tm_d if tlg_s is not None else None,
-                    )
-                    s1_loss = s1_loss + args.anchor_kl * anc_kl_s1
                 s1_loss.backward()
             opt_actor.zero_grad()
             old_lg_sel = torch.cat(s1_lg_chunks, dim=0)
@@ -2359,8 +2274,6 @@ def run_phase1_ppo(
                     vf_loss.backward()
                     torch.nn.utils.clip_grad_norm_(critic_params, 2.0)
                     opt_critic.step()
-                    if args.simbav2_critics:
-                        model.project_critic_norms()
                     vf_loss_sum += float(vf_loss.item())
                     n_mb += 1
                     continue
@@ -2447,18 +2360,6 @@ def run_phase1_ppo(
                 extra_loss = logit_reg
                 if args.flip_then_project and ekl_t is not None:
                     extra_loss = extra_loss + 0.05 * ekl_t
-                if anc_lg_sel is not None and args.anchor_kl > 0.0:
-                    anc_kl_t, _ = exact_flight_kl(
-                        anc_lg_sel[pos].to(device),
-                        anc_ilg_sel[pos].to(device) if anc_ilg_sel is not None else None,
-                        logits_s, ilg_s,
-                        ir_d if ilg_s is not None else None,
-                        turn_std, inv_bt, return_parts=False,
-                        tgt_lg0=anc_tlg_sel[pos].to(device) if anc_tlg_sel is not None else None,
-                        tgt_lg=tlg_s,
-                        tgt_mask=tm_d if tlg_s is not None else None,
-                    )
-                    extra_loss = extra_loss + args.anchor_kl * anc_kl_t
                 if args.bl_sign:
                     obs_eval = ob_d[:, K_burn:].reshape(B_s * T, O)
                     extra_loss = extra_loss + encoder_equilibrium_loss(
@@ -2483,23 +2384,12 @@ def run_phase1_ppo(
                 opt_actor.step()
                 if not skip_inline_critic:
                     opt_critic.step()
-                    if args.simbav2_critics:
-                        model.project_critic_norms()
                 # Enforce per-step bounded scale ceiling so Adam can never grow outlier negative-sink channels!
                 model.clamp_morris_scales(args.min_scale, max_scale, max_med_ratio)
                 if model.attn_res and model.attn_res_q is not None and args.attn_res_q_max > 0.0:
                     with torch.no_grad():
                         qn = model.attn_res_q.norm(dim=-1, keepdim=True).clamp_min(1e-8)
                         model.attn_res_q.mul_(torch.clamp(args.attn_res_q_max / qn, max=1.0))
-                if args.zero_mean_heads:
-                    with torch.no_grad():
-                        model.fc_flight.weight.sub_(model.fc_flight.weight.mean(dim=1, keepdim=True))
-                        if model.int_h is not None:
-                            model.int_h.weight.sub_(model.int_h.weight.mean(dim=1, keepdim=True))
-                        if model.nav_h is not None:
-                            model.nav_h.weight.sub_(model.nav_h.weight.mean(dim=1, keepdim=True))
-                        if model.tac_h is not None:
-                            model.tac_h.weight.sub_(model.tac_h.weight.mean(dim=1, keepdim=True))
 
                 with torch.no_grad():
                     pi_loss_sum += float(pi_loss.item())
@@ -2529,9 +2419,9 @@ def run_phase1_ppo(
             with torch.no_grad():
                 v_dk0 = model.value_dock(dk_h_d, dk_obs_d).cpu()
                 dk_adv_np = (dk_ret_t - v_dk0).numpy()
-                if args.twin_crn or args.dtvb_smdp or args.hl_gauss:
+                if args.dtvb_smdp or args.hl_gauss:
                     dk_adv_np, _, _ = apply_phase_and_twin_norm(
-                        dk_adv_np, dk_match_np, dk_phase_np, None, paired_twins=args.twin_crn, alpha_ema=0.5,
+                        dk_adv_np, dk_match_np, dk_phase_np, None, paired_twins=False, alpha_ema=0.5,
                     )
                     dk_adv_cpu = torch.from_numpy(dk_adv_np)
                 else:
@@ -2542,8 +2432,6 @@ def run_phase1_ppo(
                 opt_critic.zero_grad()
                 model.value_dock_loss(dk_h_d, dk_obs_d, dk_ret_d).backward()
                 opt_critic.step()
-                if args.simbav2_critics:
-                    model.project_critic_norms()
             if not is_critic_warmup:
                 if args.shop_replay_updates > 1:
                     dock_actor_buf.append((dk_h_t.clone(), dk_obs_t.clone(), dk_act_t.clone(), dk_old_lp_cpu.clone(), dk_adv_cpu.clone()))
@@ -2605,12 +2493,7 @@ def run_phase1_ppo(
                     sh_adv_c = sh_adv_c * ev_scale
                 lg_sh0 = (model.shop_logits(sh_h_d, sh_cands_d) * inv_sh_t).masked_fill(~sh_msk_d, -1e9)
                 sh_oldlp_exact = F.log_softmax(lg_sh0, dim=-1).gather(1, sh_act_d.unsqueeze(1)).squeeze(1).cpu()
-                anc_sh_lg_cpu = (
-                    anchor_model.shop_logits(sh_h_d, sh_cands_d).cpu()
-                    if (anchor_model is not None and args.shop_anchor_kl > 0.0)
-                    else None
-                )
-            # Fit shop critic (rolling multi-update minibatch replay buffer with SimBaV2 AdamW + norm projection!)
+            # Fit shop critic (rolling multi-update minibatch replay buffer)
             if args.shop_critic_buf > 1:
                 sh_critic_buf.append((
                     sh_h_t.detach().clone(),
@@ -2642,22 +2525,17 @@ def run_phase1_ppo(
                         ).backward()
                         torch.nn.utils.clip_grad_norm_(shop_critic_params, 2.0)
                         opt_shop_critic.step()
-                        if args.simbav2_critics:
-                            model.project_critic_norms()
             else:
                 n_sh_ep = args.shop_critic_epochs if args.shop_critic_epochs > 0 else (12 if (model.hl_gauss or model.dtvb_smdp) else 4)
                 for _ in range(n_sh_ep):
                     opt_shop_critic.zero_grad()
                     model.value_shop_loss(sh_h_d, sh_cands_d, sh_msk_d, sh_ret_d, sh_ph_d).backward()
                     opt_shop_critic.step()
-                    if args.simbav2_critics:
-                        model.project_critic_norms()
             if not is_critic_warmup:
                 if args.shop_replay_updates > 1:
                     shop_actor_buf.append((
                         sh_h_t.clone(), sh_cands_t.clone(), sh_msk.clone(), sh_act_t.clone(),
                         sh_oldlp_exact.clone(), sh_adv_c.clone(),
-                        anc_sh_lg_cpu.clone() if anc_sh_lg_cpu is not None else None,
                     ))
                     if len(shop_actor_buf) > args.shop_replay_updates:
                         shop_actor_buf.pop(0)
@@ -2667,15 +2545,9 @@ def run_phase1_ppo(
                     r_sh_a = torch.cat([x[3] for x in shop_actor_buf], dim=0).to(device)
                     r_sh_lp = torch.cat([x[4] for x in shop_actor_buf], dim=0).to(device)
                     r_sh_adv = torch.cat([x[5] for x in shop_actor_buf], dim=0).to(device)
-                    r_anc_sh = (
-                        torch.cat([x[6] for x in shop_actor_buf], dim=0).to(device)
-                        if all(x[6] is not None for x in shop_actor_buf)
-                        else None
-                    )
                 else:
                     r_sh_h, r_sh_c, r_sh_m, r_sh_a = sh_h_d, sh_cands_d, sh_msk_d, sh_act_d
                     r_sh_lp, r_sh_adv = sh_oldlp_exact.to(device), sh_adv_c.to(device)
-                    r_anc_sh = anc_sh_lg_cpu.to(device) if anc_sh_lg_cpu is not None else None
                 for _ in range(3):
                     opt_shop.zero_grad()
                     raw_lg_sh = model.shop_logits(r_sh_h, r_sh_c)
@@ -2692,8 +2564,6 @@ def run_phase1_ppo(
                         sh_reg = 2.0e-4 * (raw_lg_sh.pow(2) * r_sh_m.float()).sum() / r_sh_m.float().sum().clamp(min=1.0)
                         l_sh = -torch.min(r_sh * r_sh_adv, r_sh.clamp(0.8, 1.2) * r_sh_adv).mean() - 0.008 * ent_sh + sh_reg
                         sh_kl = float(((r_sh - 1.0) - log_r_sh).mean().item())
-                    if r_anc_sh is not None and args.shop_anchor_kl > 0.0:
-                        l_sh = l_sh + args.shop_anchor_kl * exact_shop_kl(r_anc_sh, raw_lg_sh, r_sh_m, inv_sh_t)
                     l_sh.backward()
                     if model.v13 and args.v13_col_boost > 1.0 and model.sh1.weight.grad is not None:
                         model.sh1.weight.grad[:, -8:].mul_(args.v13_col_boost)
@@ -2712,20 +2582,11 @@ def run_phase1_ppo(
                 flips += int(fl_n)
             model.clamp_morris_scales(args.min_scale, max_scale, max_med_ratio)
 
-        # Update Polyak-EMA space critic (0.85 * ema + 0.15 * live) + Smooth PPO-EMA anchor (when --anchor-ema-tau > 0!)
+        # Update Polyak-EMA space critic (0.85 * ema + 0.15 * live)
         with torch.no_grad():
             for m_ema, m_live in ((ema_v_in, model.v_in), (ema_v_r1, model.v_r1), (ema_v_out, model.v_out)):
                 for pe, pl in zip(m_ema.parameters(), m_live.parameters()):
                     pe.mul_(0.85).add_(pl, alpha=0.15)
-            if anchor_model is not None and args.anchor_ema_tau > 0.0 and not is_critic_warmup:
-                tau_a = float(args.anchor_ema_tau)
-                for pa, pl in zip(anchor_model.parameters(), model.parameters()):
-                    pa.mul_(tau_a).add_(pl, alpha=(1.0 - tau_a))
-                for la, ll in zip(anchor_model.morris_layers(), model.morris_layers()):
-                    # Smooth integer-aware anchor: snap anchor binary bits every update only if smooth EMA tau < 0.999
-                    # (Wait: PureBitLinear uses w_int in {-1,+1}, so copy w_int on slow cadence every 4 updates!)
-                    if upd % 4 == 0:
-                        la.w_int.copy_(ll.w_int)
 
         # Optional PPG Auxiliary Representation Distillation into the 1-Bit Trunk (Rank #2b SOTA!)
         if args.ppg_aux_every > 0 and model.v_aux is not None and not is_critic_warmup and (upd % args.ppg_aux_every == 0) and ppg_buf:
@@ -2768,15 +2629,6 @@ def run_phase1_ppo(
                         torch.nn.utils.clip_grad_norm_(critic_params, 2.0)
                         opt_actor.step()
                         opt_critic.step()
-                        if args.zero_mean_heads:
-                            with torch.no_grad():
-                                model.fc_flight.weight.sub_(model.fc_flight.weight.mean(dim=1, keepdim=True))
-                                if model.int_h is not None:
-                                    model.int_h.weight.sub_(model.int_h.weight.mean(dim=1, keepdim=True))
-                                if model.nav_h is not None:
-                                    model.nav_h.weight.sub_(model.nav_h.weight.mean(dim=1, keepdim=True))
-                                if model.tac_h is not None:
-                                    model.tac_h.weight.sub_(model.tac_h.weight.mean(dim=1, keepdim=True))
             for l in model.morris_layers():
                 fl_n, _ = l.commit_morris_step(step_rate=0.6 * cur_sr, **morris_kw)
                 flips += int(fl_n)
@@ -2807,8 +2659,6 @@ def run_phase1_ppo(
             diag_extra += f" dkl={disc_kl_val:.4f}"
         if args.morris_snr:
             diag_extra += f" snr={mean_snr:.2f}"
-        if args.twin_crn:
-            diag_extra += f" tcorr={twin_corr:.2f}"
         if pfsp_pool is not None and league_pool_paths:
             diag_extra += f" pfspMinWR={pfsp_pool.hardest_wr(league_pool_paths):.2f}"
         sell_s = f" X:{sh_x}" if sh_x > 0 else ""
@@ -2845,6 +2695,7 @@ def run_phase1_ppo(
             "res_h": model.res_h,
             "depth": model.depth,
             "gru_h": model.gru_h,
+            "rnn_type": model.rnn_type,
             "dock_h": model.dock_h,
             "shop_h": model.shop_h,
             "signed_enc": model.signed_enc,
@@ -2948,8 +2799,6 @@ def run_phase1_ppo(
                     {"model": model.state_dict(), "update": upd, "best_score": best_score, "eval": ev, **({"eval_mid": ev_mid} if ev_mid else {}), **({"eval_endg": ev_endg} if ev_endg else {}), **ckpt_meta},
                     out_dir / "best_unified.pt",
                 )
-                if anchor_model is not None and args.anchor_ema_tau <= 0.0:
-                    anchor_model.load_state_dict(model.state_dict())
                 marker = f"  *** NEW BEST ({sz:,} B) ***"
             print(f"  [EVAL upd {upd:03d}] {format_eval_summary(ev)}{marker}", flush=True)
             if ev_mid is not None:
@@ -2964,44 +2813,28 @@ def main():
     ap.add_argument("--res-h", type=int, default=256)
     ap.add_argument("--depth", type=int, default=2)
     ap.add_argument("--gru-h", type=int, default=32)
+    ap.add_argument("--rnn-type", type=str, default="none", choices=("gru", "none"))
     ap.add_argument("--dock-h", type=int, default=24)
     ap.add_argument("--shop-h", type=int, default=24)
     ap.add_argument("--signed-enc", action="store_true")
     ap.add_argument("--v12", action="store_true")
     ap.add_argument("--v13", action="store_true")
-    ap.add_argument("--post-center-norm", action="store_true", help="v14 Block A: Post-centered RMSNorm after SiLU (cures negative-sink & bitH collapse)")
-    ap.add_argument("--trunk-softcap", type=float, default=0.0, help="v15 Algebraic softcap y/(1+|y|/c) before CenteredRMSNorm (cures 1-bit sign-alignment sinks)")
-    ap.add_argument("--attn-res", action="store_true", help="v14 Block B: Full depth-wise Attention Residuals across all W1A1 blocks")
-    ap.add_argument("--attn-res-q-max", type=float, default=0.0, help="v15 Max L2 norm per AttnRes site query vector q_s (prevents 0.999 collapse)")
-    ap.add_argument("--attn-res-ent", type=float, default=0.0, help="v15 Entropy bonus on normalized AttnRes site routing entropy H(alpha)/log(K)")
-    ap.add_argument("--fc2d-init-b", type=float, default=-2.2, help="Initial readout bias for newly attached/warm-started fc2d in AttnRes site -1")
-    ap.add_argument("--dual-router", action="store_true", help="v14 Block C: 20 Hz continuous Nav + Combat/Util Dual-Router Soft-MoE (deletes FiLM & discrete intent)")
+    ap.add_argument("--post-center-norm", action="store_true", help="Post-centered RMSNorm after SiLU (cures negative-sink & bitH collapse)")
+    ap.add_argument("--trunk-softcap", type=float, default=0.0, help="Algebraic softcap y/(1+|y|/c) before CenteredRMSNorm (cures 1-bit sign-alignment sinks)")
+    ap.add_argument("--attn-res", action="store_true", help="Full depth-wise Attention Residuals across all W1A1 blocks")
+    ap.add_argument("--attn-res-q-max", type=float, default=0.0, help="Max L2 norm per AttnRes site query vector q_s (prevents 0.999 collapse)")
+    ap.add_argument("--attn-res-ent", type=float, default=0.0, help="Entropy bonus on normalized AttnRes site routing entropy H(alpha)/log(K)")
+    ap.add_argument("--dual-router", action="store_true", help="20 Hz continuous Nav + Combat/Util Dual-Router Soft-MoE")
     ap.add_argument("--router-tau-start", type=float, default=0.25)
     ap.add_argument("--router-tau-end", type=float, default=1.0)
     ap.add_argument("--router-tau-warmup", type=int, default=12)
-    ap.add_argument("--target-pointer", action="store_true", help="v14 Block D: Explicit RL 5-slot TargetPointerHead + currentTargetUuid ballistic lead")
-    ap.add_argument("--warm-start-v13-to-v14", type=str, default="", help="Surgical warm-start converter from a v13 .pt checkpoint into v14-A/B/C")
-    ap.add_argument("--warm-start-v11-pt", type=str, default="")
-    ap.add_argument("--warm-start-v12-pt", type=str, default="")
-    ap.add_argument("--init-v12-port-prior", action="store_true")
-    ap.add_argument("--init-harv-prior", action="store_true")
-    ap.add_argument("--init-combat-wake", action="store_true")
-    ap.add_argument("--init-warship-combat-fix", action="store_true")
-    ap.add_argument("--init-apex-predator", action="store_true")
-    ap.add_argument("--reset-fire-rows", action="store_true")
-    ap.add_argument("--init-haul-master", action="store_true")
-    ap.add_argument("--polish-v12n", action="store_true")
-    ap.add_argument("--polish-v12o", action="store_true")
-    ap.add_argument("--polish-v12p", action="store_true")
-    ap.add_argument("--polish-v12q", action="store_true")
-    ap.add_argument("--zero-mean-heads", action="store_true")
+    ap.add_argument("--target-pointer", action="store_true", help="Explicit RL 5-slot TargetPointerHead + currentTargetUuid ballistic lead")
     ap.add_argument("--hl-gauss", action="store_true")
     ap.add_argument("--dtvb-smdp", action="store_true")
     ap.add_argument("--aspo-cispo", action="store_true")
     ap.add_argument("--flip-then-project", action="store_true")
     ap.add_argument("--bl-sign", action="store_true")
     ap.add_argument("--morris-snr", action="store_true")
-    ap.add_argument("--twin-crn", action="store_true")
     ap.add_argument("--stratified-r2d2", action="store_true")
     ap.add_argument("--burn-in", type=int, default=0)
     ap.add_argument("--ppg-aux-every", type=int, default=0)
@@ -3070,17 +2903,13 @@ def main():
     ap.add_argument("--tau-lam-adv", type=float, default=9.0)
     ap.add_argument("--tau-lam-ret-fast", type=float, default=15.0)
     ap.add_argument("--tau-lam-ret-slow", type=float, default=35.0)
-    ap.add_argument("--simbav2-critics", action="store_true")
     ap.add_argument("--reset-critics", action="store_true")
     ap.add_argument("--reset-shop-critic", action="store_true")
     ap.add_argument("--scratch-potential-scale", type=float, default=0.0, help="Optional zero-bias Ng et al. potential-based exploration bridge for from-scratch RL (decays linearly to 0)")
     ap.add_argument("--scratch-potential-decay-upd", type=int, default=72, help="Updates over which scratch-potential-scale decays to 0")
     ap.add_argument("--space-critic-buf", type=int, default=2)
     ap.add_argument("--shop-replay-updates", type=int, default=3)
-    ap.add_argument("--anchor-ema-tau", type=float, default=0.96)
     ap.add_argument("--eval-rotate-half", action="store_true")
-    ap.add_argument("--anchor-kl", type=float, default=0.0)
-    ap.add_argument("--shop-anchor-kl", type=float, default=0.0)
     ap.add_argument("--shop-critic-buf", type=int, default=1)
     ap.add_argument("--shop-critic-epochs", type=int, default=0)
     ap.add_argument("--shop-critic-lr-mult", type=float, default=0.4)
@@ -3111,6 +2940,7 @@ def main():
         morris_alpha=0.0,
         depth=args.depth,
         gru_h=args.gru_h,
+        rnn_type=args.rnn_type,
         dock_h=args.dock_h,
         shop_h=args.shop_h,
         signed_enc=args.signed_enc,
@@ -3121,7 +2951,6 @@ def main():
         bl_sign=args.bl_sign,
         morris_snr=args.morris_snr,
         ppg_aux=(args.ppg_aux_every > 0),
-        simbav2_critics=args.simbav2_critics,
         post_center_norm=args.post_center_norm,
         trunk_softcap=args.trunk_softcap,
         attn_res=args.attn_res,
@@ -3131,199 +2960,7 @@ def main():
     )
     start_update = 0
     best_score = -1e9
-    if args.warm_start_v13_to_v14:
-        ckpt = torch.load(args.warm_start_v13_to_v14, map_location="cpu", weights_only=False)
-        src_sd = ckpt["model"]
-        dst_sd = model.state_dict()
-        copied = 0
-        with torch.no_grad():
-            for k, dst_t in dst_sd.items():
-                if k in src_sd and src_sd[k].shape == dst_t.shape and not k.startswith(("v_", "vd_", "vsh_", "v_aux")):
-                    dst_t.copy_(src_sd[k])
-                    copied += 1
-
-            # 1) Dual-Router warm-start: absorb mean FiLM gate/shift into fc_flight & copy int_* -> nav_* & tac_*
-            if model.dual_router and "int_h.weight" in src_sd:
-                assert model.nav_h is not None and model.nav_g is not None and model.nav_core is not None
-                assert model.tac_h is not None and model.tac_g is not None and model.tac_core is not None
-                if "int_gate" in src_sd and "int_shift" in src_sd:
-                    mean_gate = (0.5 + torch.sigmoid(src_sd["int_gate"])).mean(dim=0)
-                    mean_shift = src_sd["int_shift"].mean(dim=0)
-                    model.fc_flight.bias.add_(model.fc_flight.weight @ mean_shift)
-                    model.fc_flight.weight.mul_(mean_gate.unsqueeze(0))
-                model.nav_h.weight.copy_(src_sd["int_h.weight"])
-                model.nav_h.bias.copy_(src_sd["int_h.bias"])
-                model.nav_g.weight.copy_(src_sd["int_g.weight"])
-                model.nav_core.weight.copy_(src_sd["int_core.weight"])
-                model.tac_h.weight.copy_(src_sd["int_h.weight"])
-                model.tac_h.bias.copy_(src_sd["int_h.bias"])
-                model.tac_g.weight.copy_(src_sd["int_g.weight"])
-                model.tac_core.weight.copy_(src_sd["int_core.weight"])
-
-            # 2) Post-Centered Norm sink cure + empirical zero-shock readout calibration!
-            neutralized_rows = 0
-            if model.post_center_norm:
-                # Build reference source model on CPU to measure exact h_old distribution before neutralizing sinks / softcap
-                src_v13 = UnifiedFfaPureBitNet(
-                    res_h=int(ckpt.get("res_h", args.res_h)),
-                    depth=int(ckpt.get("depth", 3)),
-                    gru_h=int(ckpt.get("gru_h", args.gru_h)),
-                    dock_h=int(ckpt.get("dock_h", args.dock_h)),
-                    shop_h=int(ckpt.get("shop_h", args.shop_h)),
-                    signed_enc=bool(ckpt.get("signed_enc", True)),
-                    v12=bool(ckpt.get("v12", True)),
-                    v13=bool(ckpt.get("v13", True)),
-                    post_center_norm=bool(ckpt.get("post_center_norm", False)),
-                    trunk_softcap=float(ckpt.get("trunk_softcap", 0.0)),
-                    attn_res=bool(ckpt.get("attn_res", False)),
-                    dual_router=bool(ckpt.get("dual_router", False)),
-                    router_tau=float(ckpt.get("router_tau", 1.0)),
-                    target_pointer=bool(ckpt.get("target_pointer", False)),
-                )
-                src_v13.load_state_dict({k: v for k, v in src_sd.items() if k in src_v13.state_dict() and src_v13.state_dict()[k].shape == v.shape}, strict=False)
-                src_v13.eval()
-                # Neutralize rogue outlier rows (> 3x layer median) on inherited Morris layers
-                for layer in [model.fc1, model.fc2, model.fc2b, model.fc2c]:
-                    if layer is None:
-                        continue
-                    med = float(layer.scale.median().item())
-                    rogue = layer.scale > max(0.25, 3.0 * med)
-                    n_r = int(rogue.sum().item())
-                    if n_r > 0:
-                        neutralized_rows += n_r
-                        layer.scale.data[rogue] = med
-                        if layer.bias is not None:
-                            layer.bias.data[rogue] = 0.0
-                        if hasattr(layer, "fsm"):
-                            layer.fsm.data[rogue] = 0
-                cap_max = float(args.max_scale) if args.max_scale > 0.0 else 0.25
-                cap_med = float(args.max_scale_med_ratio) if args.max_scale_med_ratio > 0.0 else 3.0
-                model.clamp_morris_scales(args.min_scale, cap_max, cap_med)
-
-                # Smoothly initialize newly attached fc2d (if not already present in src_sd) & tune readout bias
-                if model.fc2d is not None and "fc2d.scale" not in src_sd:
-                    model.fc2d.scale.fill_(0.04)
-                    if model.fc2d.bias is not None:
-                        model.fc2d.bias.zero_()
-                if model.attn_res and model.attn_res_b is not None and model.fc2d is not None:
-                    cur_b = float(model.attn_res_b[-1].data[-1].item())
-                    if "fc2d.scale" not in src_sd or args.fc2d_init_b > cur_b:
-                        model.attn_res_b[-1].data[-1] = float(args.fc2d_init_b)
-                if model.attn_res and model.attn_res_q is not None and args.attn_res_q_max > 0.0:
-                    qn = model.attn_res_q.norm(dim=-1, keepdim=True).clamp_min(1e-8)
-                    model.attn_res_q.mul_(torch.clamp(args.attn_res_q_max / qn, max=1.0))
-
-                # Empirical readout calibration on realistic probe batch (zero DC/scale shock at step 0!)
-                g_p = torch.Generator().manual_seed(2026)
-                p_obs = torch.randn(256, model.obs_dim, generator=g_p) * 0.35
-                p_obs[:, [model.ship_cnt_off, model.proj_cnt_off, model.ast_cnt_off, model.ore_cnt_off, model.planet_cnt_off]] = torch.tensor([3.0, 1.0, 3.0, 2.0, 10.0])
-                p_h = torch.zeros(256, model.gru_h)
-                src_v13.step_flight(p_obs, p_h)
-                h_old = src_v13._last_h3
-                model.eval()
-                model.step_flight(p_obs, p_h)
-                h_new = model._last_h3
-                model.train()
-                mu_old = h_old.mean(dim=0)
-                rms_ratio = float(h_old.std().item()) / max(1e-4, float(h_new.std().item()))
-                # Absorb old h4 DC offset into biases & match trunk readout std!
-                model.fc_flight.bias.add_(model.fc_flight.weight @ mu_old)
-                model.fc_flight.weight.mul_(rms_ratio)
-                if model.dual_router and model.nav_h is not None and model.tac_h is not None:
-                    model.nav_h.bias.add_(model.nav_h.weight @ mu_old)
-                    model.nav_h.weight.mul_(rms_ratio)
-                    model.tac_h.bias.add_(model.tac_h.weight @ mu_old)
-                    model.tac_h.weight.mul_(rms_ratio)
-                elif model.int_h is not None:
-                    model.int_h.bias.add_(model.int_h.weight @ mu_old)
-                    model.int_h.weight.mul_(rms_ratio)
-                print(
-                    f"[WarmStart v13->v14] Loaded {args.warm_start_v13_to_v14}: {copied} tensors, neutralized {neutralized_rows} outlier sink rows, "
-                    f"readout rms_ratio={rms_ratio:.3f} (postCenter={model.post_center_norm}, attnRes={model.attn_res}, dualRouter={model.dual_router}, tgtPtr={model.target_pointer}, depth={model.depth})",
-                    flush=True,
-                )
-            else:
-                if model.attn_res:
-                    # Exact W1A1 tick-0 identity when post_center_norm=False: multiply readout by (depth_src + 1)
-                    mult = float(ckpt.get("depth", 3) + 1)
-                    model.fc_flight.weight.mul_(mult)
-                    if model.dual_router and model.nav_h is not None and model.tac_h is not None:
-                        model.nav_h.weight.mul_(mult)
-                        model.tac_h.weight.mul_(mult)
-                    elif model.int_h is not None:
-                        model.int_h.weight.mul_(mult)
-                    if model.attn_res_b is not None and model.fc2d is not None:
-                        model.attn_res_b[-1].data[-1] = -4.0
-                print(
-                    f"[WarmStart v13->v14] Loaded {args.warm_start_v13_to_v14}: {copied} tensors "
-                    f"(attnRes={model.attn_res}, dualRouter={model.dual_router}, tgtPtr={model.target_pointer}, depth={model.depth})",
-                    flush=True,
-                )
-    elif args.warm_start_v12_pt:
-        ckpt = torch.load(args.warm_start_v12_pt, map_location="cpu", weights_only=False)
-        src_sd = ckpt["model"]
-        dst_sd = model.state_dict()
-        copied, adapted, skipped = 0, 0, 0
-        with torch.no_grad():
-            for k, dst_t in dst_sd.items():
-                if k not in src_sd:
-                    continue
-                src_t = src_sd[k]
-                if src_t.shape == dst_t.shape:
-                    dst_t.copy_(src_t)
-                    copied += 1
-                elif k.startswith(("v_", "vd_", "vsh_", "v_aux")):
-                    skipped += 1
-                else:
-                    # Clean zero-padded expansion for v12 -> v13 (core 68->76, planet 12->16, shop 22->30)
-                    dst_t.zero_()
-                    slices = tuple(slice(0, min(a, b)) for a, b in zip(src_t.shape, dst_t.shape))
-                    dst_t[slices].copy_(src_t[slices])
-                    adapted += 1
-            if model.v13:
-                # Wake up new v13 input columns gently so PPO gets immediate gradients on hub-ammo/unarmed/sell signals!
-                model.core_enc.weight[:, 68:76].normal_(0.0, 0.03)
-                model.pl1.weight[:, 12:16].normal_(0.0, 0.03)
-                model.sh1.weight[:, -8:].normal_(0.0, 0.03)
-                # Cure stale v12r Shuttle-era anti-weapon/anti-bay/anti-capital shopper poison & bias sell slightly cautious!
-                G_sh = model.gru_h
-                w_sh2_sign = torch.sign(model.sh2.weight.squeeze(0)).clamp(min=-1.0, max=1.0)
-                w_sh2_sign = torch.where(w_sh2_sign == 0, torch.ones_like(w_sh2_sign), w_sh2_sign)
-                # Flip stale anti-bay (col 20) & anti-candTier (col 21) & anti-speed (col 6) & anti-hp (col 4) into clean mild positive priors
-                model.sh1.weight[:, G_sh + 4].copy_(0.06 * w_sh2_sign)   # +dHp
-                model.sh1.weight[:, G_sh + 6].copy_(0.04 * w_sh2_sign)   # +dSpd
-                model.sh1.weight[:, G_sh + 20].copy_(0.08 * w_sh2_sign)  # +v12_bay (Fighter Bays!)
-                model.sh1.weight[:, G_sh + 21].copy_(0.08 * w_sh2_sign)  # +v12_candTier (Tier 7-8 Capitals!)
-                model.sh1.weight[:, G_sh + 22].copy_(-0.08 * w_sh2_sign) # cautious sell prior (only sell when genuinely tight!)
-                # Direct ammo-refill / unarmed navigation gentle prior on HAUL (3) toward bestRefillHub (73..74)
-                model.int_core.weight[3, 68] = 1.10   # unarmed -> fly to hub to buy weapons!
-                model.int_core.weight[3, 69] = 0.65   # low/empty ammo -> fly to matching refill hub!
-                model.int_core.weight[0, 68] = -2.50  # never ATTACK when completely unarmed!
-        print(f"[WarmStart v12->v13] Loaded {args.warm_start_v12_pt}: {copied} exact + {adapted} expanded + {skipped} fresh critics", flush=True)
-    elif args.warm_start_v11_pt:
-        ckpt = torch.load(args.warm_start_v11_pt, map_location="cpu", weights_only=False)
-        src_sd = ckpt["model"]
-        dst_sd = model.state_dict()
-        copied, adapted = 0, 0
-        with torch.no_grad():
-            for k, dst_t in dst_sd.items():
-                if k not in src_sd:
-                    continue
-                src_t = src_sd[k]
-                if src_t.shape == dst_t.shape:
-                    dst_t.copy_(src_t)
-                    copied += 1
-                else:
-                    # Clean zero-padded expansion for v11 -> v12 (core 60->68, planet 9->12, act 6->7, shop 18->22)
-                    dst_t.zero_()
-                    slices = tuple(slice(0, min(a, b)) for a, b in zip(src_t.shape, dst_t.shape))
-                    dst_t[slices].copy_(src_t[slices])
-                    adapted += 1
-            if model.v12:
-                # Start cloak logit conservatively OFF (-2.0) until PPO learns tactical cloaking!
-                model.fc_flight.bias[6].fill_(-2.0)
-        print(f"[WarmStart v11->v12] Loaded {args.warm_start_v11_pt}: {copied} exact + {adapted} expanded tensors", flush=True)
-    elif args.resume_pt:
+    if args.resume_pt:
         ckpt = torch.load(args.resume_pt, map_location="cpu", weights_only=False)
         src_sd = ckpt["model"]
         dst_sd = model.state_dict()
@@ -3340,342 +2977,9 @@ def main():
         sk_msg = f", fresh critics={skipped_critic}" if skipped_critic else ""
         print(f"[Resume] Loaded {args.resume_pt} (update={start_update}, best={best_score:.1f}{sk_msg})", flush=True)
 
-    if args.init_v12_port_prior and model.v12:
-        with torch.no_grad():
-            # Wake up near-zero new v12 input columns (obs[60..67], planet[9..11], shop[18..21]) so PPO gets immediate gradients!
-            if float(model.core_enc.weight[:, 60:68].abs().mean()) < 0.015:
-                model.core_enc.weight[:, 60:68].normal_(0.0, 0.04)
-            if float(model.pl1.weight[:, 9:12].abs().mean()) < 0.015:
-                model.pl1.weight[:, 9:12].normal_(0.0, 0.04)
-            if float(model.sh1.weight[:, -4:].abs().mean()) < 0.015:
-                model.sh1.weight[:, -4:].normal_(0.0, 0.04)
-            # Direct port-defense fire-discipline prior on obs[60] (portSafeNoFireHazard) -> fire_pri & fire_sec
-            if float(model.fc_skip[:, 3:5, 60].abs().mean()) < 0.25:
-                model.fc_skip[:, 3:5, 60].fill_(-0.9)
-            # Tactical cloak bias (off by default, slightly positive when CloakDevice is installed!)
-            if abs(float(model.fc_flight.bias[6])) < 0.25 or float(model.fc_flight.bias[6]) < -1.9:
-                model.fc_flight.bias[6].fill_(-1.6)
-            if float(model.fc_skip[:, 6, 61].abs().mean()) < 0.15:
-                model.fc_skip[:, 6, 61].fill_(0.5)
-        print("[v12 Prior] Activated obs[60..67]/planet[9..11]/shop[18..21] + port-safety skip wire (-0.9) + cloak prior", flush=True)
-
-    if args.init_harv_prior and model.v12:
-        with torch.no_grad():
-            # Clean direct skip prior on HARVEST intent (2) for obs[65..67] = (harv_inZone, harv_ux, harv_uy)
-            model.fc_skip[2, 0, 66] = 0.55   # HARVEST turn -> harv_ux
-            model.fc_skip[2, 1, 67] = 0.45   # HARVEST thrust -> harv_uy
-            model.fc_skip[2, 2, 65] = 0.70   # HARVEST brake -> harv_inZone (slow below 120 u/s!)
-            model.fc_skip[2, 5, 65] = 1.00   # HARVEST land_harv -> harv_inZone
-            model.core_enc.weight[:, 65:68].normal_(0.0, 0.04)
-        print("[v12 HarvPrior] Wired obs[65..67] = (harv_inZone, harv_ux, harv_uy) into HARVEST fc_skip", flush=True)
-
-    if args.reset_fire_rows and model.v12:
-        with torch.no_grad():
-            # Cleanly reset ONLY the saturated Shuttle-era fire output rows (fc_flight[3:5], fc_g_out[3:5], fc_skip[:, 3:5, :])
-            # that held a -6.00 trigger offset even on 1.00 bullseye aim — leaving turn/thrust/brake/land/cloak/shopper 100% intact!
-            model.fc_flight.weight[3:5].normal_(0.0, 0.03)
-            model.fc_g_out.weight[3:5].normal_(0.0, 0.03)
-            model.fc_skip[:, 3:5, :].zero_()
-            model.int_flight_bias[:, 3:5].zero_()
-            model.fc_flight.bias[3] = -1.65        # Default OFF in empty space (zero blind spray)
-            model.fc_flight.bias[4] = -1.85        # Secondary default OFF in empty space
-            # Tier-gated ATTACK separation: Shuttles stay in HARVEST/HAUL/GATHER; Tier 2-6 warships enter ATTACK!
-            model.int_h.bias[0] = -1.05
-            model.int_core.weight[1, [11, 16, 17, 18, 43]] = 0.0
-            model.int_core.weight[0, [18, 21, 22]] = 0.0
-            model.int_core.weight[0, 11] = 0.60    # Turreted warships welcome ATTACK
-            model.int_core.weight[0, 16] = 2.60    # Warship tier gate (0 on Shuttle, +1.95 on T6!)
-            model.int_core.weight[0, 17] = 0.90    # Warship hull worth -> ATTACK
-            model.int_core.weight[0, 47] = 0.85    # Unprotected enemy in weapon range
-            model.int_core.weight[0, 60] = -2.60   # Never ATTACK inside safe-orbit
-            # Lead-aim on ATTACK + crisp physical fire triggers across intents
-            model.fc_skip[0, 0, 45] = 0.95         # ATTACK turn -> enemy lead_ux
-            model.fc_skip[0, 1, 46] = 0.55         # ATTACK thrust -> enemy lead_uy
-            model.fc_skip[:, 3, 47] = 1.40         # Unprotected enemy in weapon range -> fire pri (self-defense + attack)
-            model.fc_skip[:, 3, 46] = 0.95         # Aimed at enemy -> fire pri (+0.70 on bullseye; holds fire if facing away!)
-            model.fc_skip[0, 3, 47] = 1.75         # ATTACK extra primary aggression
-            model.fc_skip[0, 3, 11] = 0.85         # ATTACK 360-deg turret broadsides while kiting!
-            model.fc_skip[0, 4, 47] = 2.40         # ATTACK secondary missiles, torpedoes & fighter bays!
-            model.fc_skip[1, 4, 47] = 1.60         # GATHER self-defense secondary when engaged
-            model.fc_skip[1, 3, 49] = 1.45         # GATHER asteroid mining laser when aimed at rock
-            model.fc_skip[1, 3, 50] = -1.10        # Don't shoot asteroids when far away (obs[50] = astDist/1200)
-            model.fc_skip[:, 3:5, 60].fill_(-4.50) # IRONCLAD -4.50 safe-orbit ceasefire across ALL 5 intents (pD = 0!)
-            model.fc_skip[0, 6, 61] = 0.70         # ATTACK cloak -> hasCloakDevice
-            model.fc_skip[4, 6, 61] = 1.35         # RETREAT cloak -> stealth escape
-        print("[v12 ResetFireRows] Reset saturated -6.00 fire rows (turn/thrust/land/shopper untouched!) + tier-gated ATTACK + -4.50 safe-orbit ceasefire", flush=True)
-
-    if args.init_haul_master and model.v12:
-        with torch.no_grad():
-            # 1) Reset ONLY paralyzed thr(1), brk(2), lnd(5) output rows (which held a -3.54 thr / +4.01 lnd
-            #    speed=0.02 paralysis attractor!) while keeping turn(0), pri(3), sec(4), clk(6), trunk, GRU,
-            #    dock, and shopper 100% intact!
-            for a in [1, 2, 5]:
-                model.fc_flight.weight[a].normal_(0.0, 0.025)
-                model.fc_g_out.weight[a].normal_(0.0, 0.025)
-                model.fc_skip[:, a, :].zero_()
-                model.int_flight_bias[:, a].zero_()
-            model.fc_flight.bias[1] = 1.20         # Default FLY (breaks spd=0.02 paralysis!)
-            model.fc_flight.bias[2] = -1.80        # Default NO-BRAKE (brake only on pad/harvest zone)
-            model.fc_flight.bias[5] = -2.40        # Default NO-LAND in deep space!
-            # 2) Clean int_core separation: HRV(2) fills to ~85-100% hold -> HAU(3) hauls/upgrades -> RET(4) heals wounded warships!
-            model.int_core.weight[3, 19] = 2.10    # Full cargoFill -> HAUL!
-            model.int_core.weight[3, 20] = 0.50    # cargoVal -> HAUL
-            model.int_core.weight[3, 21] = 1.35    # canAffordNextHull -> fly straight to shipyard & upgrade!
-            model.int_core.weight[3, 42] = 0.0     # Don't prematurely HAUL on 1 ton of cargo!
-            model.int_core.weight[3, 41] = -0.80   # Don't enter HAUL while on dock cooldown
-            model.int_core.weight[3, 65] = -1.10   # Finish harvesting rich vein until ~80%+ full!
-            model.int_core.weight[2, 19] = -1.65   # Stop HARVEST cleanly when cargo hold is full!
-            model.int_core.weight[2, 21] = -1.10   # Stop HARVEST when ready to buy next hull!
-            model.int_core.weight[2, 65] = 1.25    # Stay in HARVEST inside a rich vein while hold has room!
-            model.int_core.weight[1, 19] = -0.70   # Stop wandering in GATHER when hold is full!
-            model.int_core.weight[1, 20] = -0.35
-            model.int_core.weight[1, 21] = -0.70
-            model.int_core.weight[4, 5] = -1.55    # Low minHp -> RETREAT!
-            model.int_core.weight[4, [11, 16, 17]] = 0.0  # Unblock wounded Tier-4..6 warships from retreating to heal!
-            # 3) Clean physical fc_skip controls across all 5 intents (leaving ATK pri/sec/clk & -4.50 safe-orbit guard untouched!)
-            # ATK(0): chase lead throttle, never accidentally land during dogfight
-            model.fc_skip[0, 1, 46] = 1.30
-            model.fc_skip[0, 1, 47] = -0.35
-            model.fc_skip[0, 2, 46] = -1.20
-            model.int_flight_bias[0, 5] = -2.0
-            # GAT(1): steer/thrust toward ore & asteroids, never empty-dock
-            model.fc_skip[1, 0, 51] = 0.65
-            model.fc_skip[1, 0, 48] = 0.55
-            model.fc_skip[1, 1, 52] = 0.85
-            model.fc_skip[1, 1, 49] = 0.60
-            model.fc_skip[1, 5, 65] = 3.20
-            model.fc_skip[1, 5, 41] = -2.50
-            model.int_flight_bias[1, 5] = -1.20
-            # HRV(2): fast cruise to best vein -> retro-brake & harvest beam inside ring!
-            model.fc_skip[2, 0, :].zero_()
-            model.fc_skip[2, 0, 66] = 0.95
-            model.fc_skip[2, 1, 67] = 1.40
-            model.fc_skip[2, 1, 65] = -3.60
-            model.fc_skip[2, 2, 65] = 3.40
-            model.fc_skip[2, 5, 65] = 4.80
-            # HAU(3): fast cruise to bestMkt -> retro-brake & land on market/shipyard pad!
-            model.fc_skip[3, 0, :].zero_()
-            model.fc_skip[3, 0, 54] = 1.05
-            model.fc_skip[3, 1, 55] = 1.40
-            model.fc_skip[3, 1, 31] = -3.80
-            model.fc_skip[3, 2, 31] = 3.60
-            model.fc_skip[3, 5, 31] = 5.00
-            model.fc_skip[3, 5, 41] = -3.00
-            # RET(4): fast cruise to bestSafe -> stealth cloak -> retro-brake & land on safe pad!
-            model.fc_skip[4, 0, :].zero_()
-            model.fc_skip[4, 0, 57] = 1.05
-            model.fc_skip[4, 1, 58] = 1.40
-            model.fc_skip[4, 1, 38] = -3.80
-            model.fc_skip[4, 2, 38] = 3.60
-            model.fc_skip[4, 5, 38] = 5.00
-            model.fc_skip[4, 5, 41] = -3.00
-            model.fc_skip[4, 6, 61] = 1.40
-            # 4) Re-center fc_flight.weight[3] (-0.177 -> 0.0) without losing learned combat features
-            model.fc_flight.weight[3].sub_(model.fc_flight.weight[3].mean())
-            # 5) Wake up under-utilized v12 core_enc columns (45, 61..67) if col norm < 0.55
-            for col in [45, 61, 62, 63, 64, 65, 66, 67]:
-                cn = float(model.core_enc.weight[:, col].norm())
-                if 1e-6 < cn < 0.55:
-                    model.core_enc.weight[:, col].mul_(0.75 / cn)
-        print("[v12 HaulMaster] Un-paralyzed thr/brk/lnd (-3.54/+4.01 attractor cleared!) + crisp HRV->HAU->RET + re-centered fire_pri + boosted core_enc[45,61..67]", flush=True)
-
-    if args.polish_v12n and model.v12:
-        with torch.no_grad():
-            # Surgical v12n polish on top of v12m upd 036 champion (keeps all flight/combat/haul/shopper gains intact!):
-            # 1) Ironclad -4.80 safe-orbit ceasefire across all 5 intents for pD=0 in midgame warships
-            model.fc_skip[:, 3:5, 60].fill_(-4.80)
-            # 2) Clear negative cloak/Vell-os column in sh1 so upgraded shopImmRew unlocks Cloaking Devices & Vell-os ships cleanly
-            model.sh1.weight[:, model.gru_h + 19].normal_(0.0, 0.03)
-            # 3) Re-center fc_flight.weight[3] mean to 0 to keep warship firing crisp
-            model.fc_flight.weight[3].sub_(model.fc_flight.weight[3].mean())
-        print("[v12n Polish] Tightened safe-orbit ceasefire (-4.80) + refreshed sh1 cloak/Vell-os col + re-centered fire_pri", flush=True)
-
-    if args.polish_v12q and model.v12:
-        with torch.no_grad():
-            # Surgical v12q Warlord polish on top of v12p best_unified.pt (upd 012):
-            # 1) Unlock secondary ordnance (missiles, Polaron/EMP torpedoes, Fighter Bays — was 1.1-2.8% because w[4].sum=-0.67!)
-            model.fc_flight.weight[3].sub_(model.fc_flight.weight[3].mean())
-            model.fc_flight.weight[4].sub_(model.fc_flight.weight[4].mean())
-            model.fc_skip[0, 4, 47] = 2.65         # ATK secondary -> enemy in weapon range
-            model.fc_skip[0, 4, 46] = 0.85         # ATK secondary -> aimed at target
-            model.fc_skip[0, 4, 9] = 0.60          # ATK secondary -> secondaryReady!
-            model.fc_skip[1, 4, 47] = 1.80         # GATHER self-defense secondary
-            # 2) Cure midgame RET=48% cowardice & Tier 4-7 warship moon-harvesting while keeping Early Shuttle economy 100% intact!
-            model.int_h.bias[4] = -0.10            # Healthy warships stay in ATK (~55-65%); wounded (<35% HP) or 2+ tier mismatch -> RET+cloak!
-            model.int_core.weight[4, 5] = -1.95    # Retreat cleanly when genuinely wounded (< 40% HP)
-            model.int_core.weight[4, 59] = 1.15    # Retreat from 2+ tier predators, not peer duels!
-            model.int_core.weight[0, 59] = -1.10   # Gladly duel peers & stomp weaker ships!
-            model.int_core.weight[2, 16] = -1.05   # Suppress moon-harvesting on Tier 4-7 warships (0 on Shuttle!)
-            model.int_core.weight[2, 59] = -0.65   # Step off moon if predator approaches
-            # 3) Unlock true stealth-cloak escapes in RET (hold primary fire when cloak device is installed so alpha->0.12!)
-            model.fc_skip[4, 3, 61] = -2.40
-            model.fc_skip[4, 6, 61] = 1.85
-            # 4) Keep ironclad -4.80 safe-orbit ceasefire across all 5 intents (0/28 port deaths!)
-            model.fc_skip[:, 3:5, 60].fill_(-4.80)
-        print("[v12q Warlord] Unlocked fireSec (re-centered w[4] + 2.65/0.85/0.60 skip) + cured RET=48% cowardice & T4-7 HRV + stealth-cloak RET + -4.80 safe-orbit", flush=True)
-
-    if args.polish_v12p and model.v12:
-        with torch.no_grad():
-            # Surgical v12p Sovereign v2 polish on top of v12o best_unified.pt (upd 060):
-            # 1) Wake up projectile & ship 2-layer encoders (projs ||p1||*||p2||=8.7 was 14.8x weaker than ores=128.6!)
-            #    so the 1-bit fc1 trunk actually sees incoming missiles/bolts and learns true bullet-hell dodging!
-            model.p1.weight.mul_(1.6); model.p1.bias.mul_(1.6)
-            model.p2.weight.mul_(1.6); model.p2.bias.mul_(1.6)
-            model.pa.weight.mul_(1.4); model.pa.bias.mul_(1.4)
-            model.s1.weight.mul_(1.15); model.s1.bias.mul_(1.15)
-            model.s2.weight.mul_(1.15); model.s2.bias.mul_(1.15)
-            # 2) Sharpen wounded-vs-predator retreat & cloak escape (while keeping healthy safe Shuttle RET <= -2.80!)
-            model.int_h.bias[4] = 1.35
-            model.int_core.weight[4, 5] = -2.40    # Low minHp -> strongly prefer RETREAT + cloak!
-            model.int_core.weight[4, 59] = 1.75    # Proactively RETREAT + cloak when overpowering predator closes in!
-            model.int_core.weight[2, 5] = 0.55     # Prefer harvesting moons when healthy, not at 25% HP!
-            model.int_core.weight[2, 59] = -0.85   # Stop harvesting moon when overpowering predator approaches!
-            model.int_core.weight[0, 59] = -1.65   # Suppress suicide ATTACK against overpowering predators!
-            # 3) Re-center fc_flight.weight[3] mean to 0.0 to lock fire in crisp 15-22% sweet spot (with leadLockBonus=0!)
-            model.fc_flight.weight[3].sub_(model.fc_flight.weight[3].mean())
-            # 4) Keep ironclad -4.80 safe-orbit ceasefire across all 5 intents
-            model.fc_skip[:, 3:5, 60].fill_(-4.80)
-        print("[v12p SovereignV2] Boosted p1/p2 (1.6x), pa (1.4x), s1/s2 (1.15x) + sharpened wounded-vs-predator RET/cloak + re-centered fire_pri", flush=True)
-
-    if args.polish_v12o and model.v12:
-        with torch.no_grad():
-            # Surgical v12o Grandmaster polish on top of v12n upd 072 champion (f6b2bc7b):
-            # 1) Wire prey-vs-predator threat ratio obs[59] into ATK (-1.25) & RET (+0.95):
-            #    aggressively hunt weaker/equal ships and proactively retreat/cloak from overpowering predators!
-            model.int_core.weight[0, 59] = -1.25
-            model.int_core.weight[4, 59] = 0.95
-            # 2) Fix inverted outer-rim obs[27] weight in HAUL (-0.51 -> +0.45) & HRV (-0.49 -> -0.15)
-            #    so full-cargo Pluto/Triton harvesters always fly straight home to Sol markets!
-            model.int_core.weight[3, 27] = 0.45
-            model.int_core.weight[2, 27] = -0.15
-            # 3) Re-center fc_flight.weight[3] (+1.35 -> 0.0) so warship fire stays locked in the crisp 15-22% sweet spot!
-            model.fc_flight.weight[3].sub_(model.fc_flight.weight[3].mean())
-            # 4) Keep ironclad -4.80 safe-orbit ceasefire across all 5 intents
-            model.fc_skip[:, 3:5, 60].fill_(-4.80)
-        print("[v12o Grandmaster] Wired obs[59] prey/predator gating + fixed outer-rim obs[27] HAUL + re-centered fire_pri + -4.80 safe-orbit", flush=True)
-
-    if args.init_apex_predator and model.v12:
-        with torch.no_grad():
-            # Tier-gated ATTACK separation: Shuttles (obs[16]=0, obs[17]=0) stay in HARVEST/HAUL/GATHER
-            # so early-game economy keeps sc=320+, w=75k+, dock=240+, while Tier 2-6 Warships (obs[16]>=0.25)
-            # enter full-spectrum ATTACK with lead-aim, cannons, turrets, missiles, bays, and cloak!
-            model.int_h.bias[0] = -1.10            # Suppress Shuttle ATTACK; overridden by tier+worth on warships!
-            model.int_core.weight[1, [11, 16, 17, 18, 43]] = 0.0
-            model.int_core.weight[0, [18, 21, 22]] = 0.0
-            model.int_core.weight[0, 11] = 0.55    # Turreted warships welcome ATTACK
-            model.int_core.weight[0, 16] = 2.60    # Strong warship-tier ATTACK gate (0 on Shuttle, +1.95 on T6!)
-            model.int_core.weight[0, 17] = 0.85    # Expensive warship hull -> ATTACK
-            model.int_core.weight[0, 47] = 0.90    # Unprotected enemy in weapon range
-            model.int_core.weight[0, 60] = -2.40   # Ironclad safe-orbit suppression of ATTACK
-            model.fc_skip[0, 0, 45] = 0.90         # ATTACK turn -> enemy lead_ux
-            model.fc_skip[0, 1, 46] = 0.55         # ATTACK thrust -> enemy lead_uy
-            model.fc_skip[0, 3, 46] = 0.95         # ATTACK pri -> enemy aim dot
-            model.fc_skip[0, 3, 47] = 1.65         # ATTACK pri -> unprotected enemy in range
-            model.fc_skip[0, 4, 47] = 1.25         # ATTACK sec -> missiles & fighter bays!
-            model.fc_skip[1, 3, 47] = 0.70         # GATHER self-defense pri
-            model.fc_skip[1, 4, 47] = 0.45         # GATHER self-defense sec
-            model.fc_skip[3, 3, 47] = 0.65         # HAUL self-defense pri
-            model.fc_skip[:, 3:5, 60].fill_(-2.60) # Ironclad safe-orbit ceasefire across ALL 5 intents!
-            model.int_flight_bias[0, 3] = 0.65
-            model.int_flight_bias[0, 4] = 0.35
-            model.fc_skip[1, 3, 49] = 0.50         # GATHER mining laser -> asteroid aim
-            model.fc_skip[0, 6, 61] = 0.70         # ATTACK cloak -> hasCloakDevice
-            model.fc_skip[4, 6, 61] = 1.30         # RETREAT cloak -> tactical stealth escape!
-        print("[v12 ApexPredator] Tier-gated ATTACK (-1.10 bias + 2.60*tier + 0.85*worth) + lead-aim/fire + -2.60 safe-orbit ceasefire", flush=True)
-
-    if args.init_warship_combat_fix and model.v12:
-        with torch.no_grad():
-            # Mechanistic surgery removing the +5.44 Shuttle-era (GATHER - ATTACK) barrier on Tier 2-6 warships:
-            # 1) Clear inverted wealth/turret bias on GATHER & ATTACK
-            model.int_core.weight[1, [11, 16, 17, 18, 43]] = 0.0
-            model.int_core.weight[0, [17, 18, 21, 22]] = 0.0
-            model.int_core.weight[0, 11] = 0.55    # Turreted warships welcome ATTACK
-            model.int_core.weight[0, 16] = 1.35    # Higher-tier warships (obs[16] = tier/8) enter ATTACK
-            model.int_core.weight[0, 17] = 0.45    # Expensive warship hull -> ATTACK
-            model.int_core.weight[0, 47] = 1.65    # Unprotected enemy in weapon range -> ATTACK!
-            model.int_core.weight[0, 60] = -1.80   # Never enter ATTACK inside safe-orbit!
-            # 2) Lead-aim + fire primary/secondary on ATTACK + self-defense fire on GATHER/HAUL,
-            #    with an ironclad -2.20 safe-orbit hold-fire guard across ALL 5 intents!
-            model.fc_skip[0, 0, 45] = 0.85         # ATTACK turn -> enemy lead_ux
-            model.fc_skip[0, 1, 46] = 0.55         # ATTACK thrust -> enemy lead_uy
-            model.fc_skip[0, 3, 46] = 0.90         # ATTACK pri -> enemy lead_uy (aim dot)
-            model.fc_skip[0, 3, 47] = 1.45         # ATTACK pri -> unprotected enemy in range
-            model.fc_skip[0, 4, 47] = 1.15         # ATTACK sec -> missiles & fighter bays!
-            model.fc_skip[1, 3, 47] = 0.95         # GATHER self-defense pri when enemy in range
-            model.fc_skip[1, 4, 47] = 0.65         # GATHER self-defense sec when enemy in range
-            model.fc_skip[3, 3, 47] = 0.80         # HAUL self-defense pri when attacked
-            model.fc_skip[:, 3:5, 60].fill_(-2.40) # Ironclad safe-orbit ceasefire across ALL intents!
-            model.int_flight_bias[0, 3] = 0.50
-            model.int_flight_bias[0, 4] = 0.25
-            model.fc_skip[1, 3, 49] = 0.55         # GATHER mining laser -> asteroid aim
-            model.fc_skip[0, 6, 61] = 0.65         # ATTACK cloak -> hasCloakDevice
-            model.fc_skip[4, 6, 61] = 1.25         # RETREAT cloak -> tactical stealth escape!
-        print("[v12 WarshipFix] Exorcised +5.44 GATHER-ATTACK barrier + wired lead-aim/fire/self-defense + -2.40 safe-orbit ceasefire", flush=True)
-
-    if args.init_combat_wake and model.v12:
-        with torch.no_grad():
-            # Wake up ATTACK (0) intent on Tier 2+ warships (obs[16]) & unprotected enemies in range (obs[47]),
-            # while suppressing ATTACK & fire inside inhabited port safe-orbit (obs[60]) to keep pD = 0!
-            model.int_core.weight[0, 16] = 1.20   # Warship tier -> ATTACK readiness (0 on Tier-0 Shuttle!)
-            model.int_core.weight[0, 47] = 1.10   # Unprotected enemy in weapon range -> enter ATTACK!
-            model.int_core.weight[0, 60] = -1.20  # Never initiate ATTACK inside safe-orbit!
-            model.fc_skip[0, 3, 46] = 0.55   # ATTACK pri -> enemyAimDot
-            model.fc_skip[0, 3, 47] = 0.75   # ATTACK pri -> enemyInWeaponRange (non-safeOrbit!)
-            model.fc_skip[0, 4, 47] = 0.65   # ATTACK sec -> enemyInWeaponRange (missiles / bays!)
-            model.fc_skip[:, 3:5, 60].fill_(-1.20)  # Ironclad safe-orbit port-defense guard across ALL intents
-            model.int_flight_bias[0, 3] = 0.35
-            model.int_flight_bias[0, 4] = 0.15
-            model.fc_skip[1, 3, 49] = 0.45   # GATHER pri -> astAimDot (Asteroid Miner lasers!)
-            model.fc_skip[0, 6, 61] = 0.65   # ATTACK cloak -> hasCloakDevice
-            model.fc_skip[4, 6, 61] = 1.10   # RETREAT cloak -> hasCloakDevice (tactical stealth escape!)
-        print("[v12 CombatWake] Wired ATTACK intent/pri/sec/cloak + GATHER mining laser + ironclad obs[60] (-1.20) guard", flush=True)
-
-    if args.zero_mean_heads:
-        # Exact DC absorption into scalar biases before enforcing row-wise zero-mean on fc_flight & router/intent weights.
-        with torch.no_grad():
-            g_probe = torch.Generator().manual_seed(0)
-            p_obs = torch.randn(128, model.obs_dim, generator=g_probe) * 0.4
-            p_obs[:, [model.ship_cnt_off, model.proj_cnt_off, model.ast_cnt_off, model.ore_cnt_off, model.planet_cnt_off]] = torch.tensor([2.0, 2.0, 3.0, 2.0, 7.0])
-            p_h = torch.zeros(128, model.gru_h)
-            model.eval()
-            model.step_flight(p_obs, p_h)
-            ph3 = model._last_h3
-            model.train()
-            mu_h3 = float(ph3.mean().item())
-            if model.dual_router and model.nav_h is not None and model.tac_h is not None:
-                model.nav_h.bias.add_(model.nav_h.weight.sum(dim=1) * mu_h3)
-                model.nav_h.weight.sub_(model.nav_h.weight.mean(dim=1, keepdim=True))
-                model.tac_h.bias.add_(model.tac_h.weight.sum(dim=1) * mu_h3)
-                model.tac_h.weight.sub_(model.tac_h.weight.mean(dim=1, keepdim=True))
-                model.fc_flight.bias.add_(model.fc_flight.weight.sum(dim=1) * mu_h3)
-                model.fc_flight.bias[0] = 0.0
-                model.fc_flight.weight.sub_(model.fc_flight.weight.mean(dim=1, keepdim=True))
-                mu_hfl = mu_h3
-            else:
-                assert model.int_h is not None and model.int_gate is not None and model.int_shift is not None
-                mu_hfl_per_int = [
-                    float((ph3 * (0.5 + torch.sigmoid(model.int_gate[it])) + model.int_shift[it]).mean().item())
-                    for it in range(UNIFIED_INTENT_DIM)
-                ]
-                mu_hfl = float(sum(mu_hfl_per_int) / UNIFIED_INTENT_DIM)
-                int_dc = model.int_h.weight.sum(dim=1) * mu_h3
-                model.int_h.bias.add_(int_dc)
-                model.int_h.weight.sub_(model.int_h.weight.mean(dim=1, keepdim=True))
-                fl_wsum = model.fc_flight.weight.sum(dim=1)
-                model.fc_flight.bias.add_(fl_wsum * mu_hfl)
-                model.fc_flight.bias[0] = 0.0  # Eliminate residual left/right turn DC pull!
-                for it in range(UNIFIED_INTENT_DIM):
-                    model.int_flight_bias[it].add_(fl_wsum * (mu_hfl_per_int[it] - mu_hfl))
-                    model.int_flight_bias[it, 0] = 0.0
-                model.fc_flight.weight.sub_(model.fc_flight.weight.mean(dim=1, keepdim=True))
-        print(
-            f"[ZeroMeanHeads] Absorbed exact DC (mu_h3={mu_h3:.3f}, mu_hfl={mu_hfl:.3f}) into biases & zeroed row means of fc_flight/router weights!",
-            flush=True,
-        )
-
     if args.reset_critics:
         model.reset_all_critics()
-        print("[CriticsReset] Re-initialized all space/dock/shop critics cleanly (SimBaV2 fresh start!)", flush=True)
+        print("[CriticsReset] Re-initialized all space/dock/shop critics cleanly", flush=True)
     elif args.reset_shop_critic:
         model.reset_shop_critic()
         print("[ShopCriticReset] Re-initialized shop critic (vsh_in/vsh_out) cleanly for updated economy rewards!", flush=True)
@@ -3690,7 +2994,7 @@ def main():
 
     pool = UnifiedWorkerPool(args.workers)
     try:
-        if not args.skip_phase0 and not args.resume_pt and not args.warm_start_v11_pt:
+        if not args.skip_phase0 and not args.resume_pt:
             run_phase0_distill(
                 model=model,
                 pool=pool,
