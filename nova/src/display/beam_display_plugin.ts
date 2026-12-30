@@ -12,39 +12,8 @@ import {
 } from "../nova_plugin/beam_plugin";
 import { Optional } from "nova_ecs/optional";
 import { Space } from "./space_resource";
+import { getBeamCoronaTexture } from './glow_textures';
 import { attachGraphic, ManagedGraphic } from './managed_graphic';
-
-let cachedCoronaTexture: PIXI.Texture | undefined;
-
-function getCoronaTexture(): PIXI.Texture {
-    if (cachedCoronaTexture && !cachedCoronaTexture.destroyed) {
-        return cachedCoronaTexture;
-    }
-    const width = 4;
-    const height = 64;
-    const pixels = new Uint8Array(width * height * 4);
-    const half = (height - 1) / 2;
-    for (let y = 0; y < height; y++) {
-        const dist = Math.abs(y - half) / half;
-        // Smooth quadratic falloff matching multi-pass additive corona glow.
-        const alpha = Math.max(0, Math.min(255, Math.round(Math.pow(1 - dist, 2.2) * 255)));
-        for (let x = 0; x < width; x++) {
-            const idx = (y * width + x) * 4;
-            pixels[idx] = 255;
-            pixels[idx + 1] = 255;
-            pixels[idx + 2] = 255;
-            pixels[idx + 3] = alpha;
-        }
-    }
-    const source = new PIXI.BufferImageSource({
-        resource: pixels,
-        width,
-        height,
-    });
-    source.style.scaleMode = 'linear';
-    cachedCoronaTexture = new PIXI.Texture({ source });
-    return cachedCoronaTexture;
-}
 
 class BeamDisplayPool {
     readonly root = new PIXI.Container();
@@ -177,7 +146,7 @@ export const BeamDisplaySystem = new System({
             ? coronaScale / coronaFalloff
             : 2;
 
-        const coronaSprite = pool.acquireSprite(getCoronaTexture());
+        const coronaSprite = pool.acquireSprite(getBeamCoronaTexture());
         coronaSprite.position.set(x, y);
         coronaSprite.rotation = beamAngle;
         coronaSprite.width = effectiveLength;

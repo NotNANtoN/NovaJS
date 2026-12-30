@@ -36,6 +36,7 @@ import {
     CommStatusBarResource,
 } from './comm_status_bar_plugin';
 import { Space } from './space_resource';
+import { getBeamCoronaTexture, getRadialGlowTexture } from './glow_textures';
 import { getTexturesFromFramesCached, texturesFromFrames } from './textures_from_frames';
 import {
     isPointInViewport,
@@ -186,60 +187,6 @@ const sentryTextureRetryAfter = new Map<PortSentryAttackStyle, number>();
 const retailSheetCache = new Map<string, PIXI.Texture[]>();
 const retailSheetInflight = new Map<string, Promise<PIXI.Texture[] | undefined>>();
 const retailSheetRetryAfter = new Map<string, number>();
-let cachedSentryCoronaTexture: PIXI.Texture | undefined;
-let cachedSentryGlowTexture: PIXI.Texture | undefined;
-
-function getSentryCoronaTexture(): PIXI.Texture {
-    if (cachedSentryCoronaTexture && !cachedSentryCoronaTexture.destroyed) {
-        return cachedSentryCoronaTexture;
-    }
-    const width = 4;
-    const height = 64;
-    const pixels = new Uint8Array(width * height * 4);
-    const half = (height - 1) / 2;
-    for (let y = 0; y < height; y++) {
-        const dist = Math.abs(y - half) / half;
-        // Exact same smooth quadratic falloff used by EV Nova BeamDisplaySystem
-        const alpha = Math.max(0, Math.min(255, Math.round(Math.pow(1 - dist, 2.2) * 255)));
-        for (let x = 0; x < width; x++) {
-            const idx = (y * width + x) * 4;
-            pixels[idx] = 255;
-            pixels[idx + 1] = 255;
-            pixels[idx + 2] = 255;
-            pixels[idx + 3] = alpha;
-        }
-    }
-    const source = new PIXI.BufferImageSource({ resource: pixels, width, height });
-    source.style.scaleMode = 'linear';
-    cachedSentryCoronaTexture = new PIXI.Texture({ source });
-    return cachedSentryCoronaTexture;
-}
-
-function getSentryGlowTexture(): PIXI.Texture {
-    if (cachedSentryGlowTexture && !cachedSentryGlowTexture.destroyed) {
-        return cachedSentryGlowTexture;
-    }
-    const size = 64;
-    const pixels = new Uint8Array(size * size * 4);
-    const half = (size - 1) / 2;
-    for (let y = 0; y < size; y++) {
-        const dy = (y - half) / half;
-        for (let x = 0; x < size; x++) {
-            const dx = (x - half) / half;
-            const r = Math.min(1, Math.hypot(dx, dy));
-            const alpha = Math.max(0, Math.min(255, Math.round(Math.pow(1 - r, 2.4) * 255)));
-            const idx = (y * size + x) * 4;
-            pixels[idx] = 255;
-            pixels[idx + 1] = 255;
-            pixels[idx + 2] = 255;
-            pixels[idx + 3] = alpha;
-        }
-    }
-    const source = new PIXI.BufferImageSource({ resource: pixels, width: size, height: size });
-    source.style.scaleMode = 'linear';
-    cachedSentryGlowTexture = new PIXI.Texture({ source });
-    return cachedSentryGlowTexture;
-}
 
 function loadRetailSheet(
     spriteId: string,
@@ -968,7 +915,7 @@ function drawCoronaBeam(
     if (len < 1) return;
     const angle = Math.atan2(dy, dx);
 
-    const corona = pool.acquire(getSentryCoronaTexture());
+    const corona = pool.acquire(getBeamCoronaTexture());
     corona.anchor.set(0, 0.5);
     corona.position.set(fromX, fromY);
     corona.rotation = angle;
@@ -1000,7 +947,7 @@ function drawRadialGlow(
     alpha: number,
 ): void {
     if (diameter <= 1 || alpha <= 0.01) return;
-    const glow = pool.acquire(getSentryGlowTexture());
+    const glow = pool.acquire(getRadialGlowTexture());
     glow.position.set(x, y);
     glow.width = diameter;
     glow.height = diameter;
