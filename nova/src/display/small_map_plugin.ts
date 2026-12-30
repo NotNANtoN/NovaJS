@@ -59,8 +59,8 @@ import { isRadarTargetBlinkOn } from "./status_bar_content";
 const MAP_SIZE = 240;
 const HALF_SIZE = MAP_SIZE / 2;
 export const SMALL_MAP_SIZE = MAP_SIZE;
-export const SMALL_MAP_MARGIN = 14;
-export const RADAR_RANGE_LEVELS = [5_000, 10_000, 25_000] as const;
+const SMALL_MAP_MARGIN = 14;
+const RADAR_RANGE_LEVELS = [5_000, 10_000, 25_000] as const;
 
 export interface SmallMapPlanetEntry {
     uuid: string;

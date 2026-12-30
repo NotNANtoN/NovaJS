@@ -9,9 +9,7 @@ import {
 import { PlayerState } from '../nova_plugin/player_state';
 import { EscortCandidate } from './hire_escort_dialog';
 
-export { MAX_BAR_ESCORT_CANDIDATES };
-
-export function shipDataToEscortCandidate(ship: ShipData): EscortCandidate {
+function shipDataToEscortCandidate(ship: ShipData): EscortCandidate {
     return {
         id: ship.id,
         shipType: ship.name || ship.longName || ship.id,

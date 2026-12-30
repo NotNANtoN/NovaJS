@@ -14,7 +14,7 @@ import {
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { isFfaMegaRealmMode, RealmGameMode, RealmModeResource } from '../nova_plugin/realm';
-import { controlReference } from '../client/start_menu_dialogs';
+import { controlReference } from '../client/start_menu_dialog_helpers';
 import { domModalManager, isTextEntryTarget } from '../ui/dom_modal_manager';
 import { CLASSIC_HUD_CSS, CLASSIC_HUD_MONO_FONT } from './classic_hud_theme';
 import {

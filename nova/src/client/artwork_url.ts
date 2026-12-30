@@ -10,7 +10,7 @@ export function selectArtworkExtension(
     return supportsWebP ? '.webp' : '.png';
 }
 
-export function browserSupportsWebP(): boolean {
+function browserSupportsWebP(): boolean {
     if (typeof document === 'undefined') {
         return false;
     }
@@ -23,7 +23,7 @@ export function browserSupportsWebP(): boolean {
     }
 }
 
-export function artworkExtension(): ArtworkExtension {
+function artworkExtension(): ArtworkExtension {
     detectedExtension ??= selectArtworkExtension(browserSupportsWebP());
     return detectedExtension;
 }

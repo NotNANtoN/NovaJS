@@ -24,7 +24,6 @@ export {
     COMM_COLOR_HARVEST,
     COMM_COLOR_HAZARD,
     COMM_COLOR_NOTICE,
-    COMM_COLOR_WARNING,
     CommStatusBarResource,
     CommStatusBarState,
     resolvePrimaryCommLine,
@@ -33,7 +32,7 @@ export {
 export const ChatHistoryResource =
     new Resource<Map<string, ChatMessageEntry[]>>('ChatHistoryResource');
 
-export const SeenChatIdsResource =
+const SeenChatIdsResource =
     new Resource<Set<string>>('SeenChatIdsResource');
 
 interface ActiveHudMessage {

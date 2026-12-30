@@ -1,4 +1,4 @@
-export const RETAIL_LOGO_FRAME_COUNT = 7;
+const RETAIL_LOGO_FRAME_COUNT = 7;
 /**
  * spïn 606 supplies only the frame grid; it has no animation-delay field.
  * Retail chooses one of those frames at random on its classic 30 Hz clock,

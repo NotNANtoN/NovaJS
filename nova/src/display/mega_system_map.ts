@@ -80,13 +80,11 @@ import {
 import { isRadarTargetBlinkOn } from './status_bar_content';
 
 /** World radius shown from the central star out to the edge of the Mega-System overview map. */
-export const MEGA_MAP_WORLD_RADIUS = 5_850;
+const MEGA_MAP_WORLD_RADIUS = 5_850;
 /** Retail EV Nova PICT 8509 (601x513) map frame. */
 export const MEGA_MAP_BACKGROUND = 'nova:8509';
 /** Maximum display scale factor for PICT 8509 on large screens. */
 export const MEGA_MAP_MAX_SCALE = 1.35;
-/** Native map well dimensions inside PICT 8509 (462x425). */
-export const MEGA_MAP_WELL_SIZE = MAP_WELL.size;
 
 const REDRAW_INTERVAL_MS = 66;
 const WELL_WIDTH = MAP_WELL.size.x;
@@ -154,7 +152,7 @@ export function projectWorldToMegaMapWell(pos: { x: number; y: number }): { x: n
 }
 
 /** Converts a PICT 8509 map-well local pixel coordinate back into Sol world coordinates. */
-export function unprojectMegaMapWellToWorld(localPos: { x: number; y: number }): { x: number; y: number } {
+function unprojectMegaMapWellToWorld(localPos: { x: number; y: number }): { x: number; y: number } {
     return {
         x: Math.round((localPos.x - WELL_CENTER_X) / WELL_WORLD_SCALE),
         y: Math.round((localPos.y - WELL_CENTER_Y) / WELL_WORLD_SCALE),

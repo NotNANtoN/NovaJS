@@ -52,8 +52,6 @@ import { domModalManager } from "../ui/dom_modal_manager";
 
 let nextStarmapModalId = 1;
 
-export { shortestRoute, shortestRoutes } from "./route_planning";
-
 
 const GREY = 0x666666;
 /** Keeps the political overlay readable without hiding links or markers. */
@@ -125,7 +123,7 @@ export function filterLiveTerritoryPoints(
     );
 }
 
-export function resolveActiveSystem(
+function resolveActiveSystem(
     systemIdOrSystem: string | SystemData | undefined,
     systems: readonly SystemData[] | ReadonlyMap<string, SystemData>,
     missionBits?: ReadonlySet<number> | readonly boolean[],
@@ -144,7 +142,7 @@ export function resolveActiveSystem(
     return sysMap.get(live) ?? target;
 }
 
-export function resolveActiveSystemId(
+function resolveActiveSystemId(
     systemId: string | undefined,
     systems: readonly SystemData[] | ReadonlyMap<string, SystemData>,
     missionBits?: ReadonlySet<number> | readonly boolean[],
@@ -383,7 +381,7 @@ function sameSystemSet(
  * one closest to the map's current scale so the background is not visibly
  * resampled.
  */
-export function nebulaImageForScale(
+function nebulaImageForScale(
     images: NebulaData['images'], scale: number,
 ): string | null {
     if (scale > 0.75) {

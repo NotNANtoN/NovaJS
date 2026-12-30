@@ -1,6 +1,5 @@
 const MASTER_VOLUME_KEY = 'nova.masterVolume';
 export const DEFAULT_MASTER_VOLUME = 0.045;
-export const MASTER_VOLUME_STEP = 0.005;
 /**
  * Maximum linear gain mapped to 100% on the perceptual UI slider.
  * With a quadratic taper `gain = MAX_SLIDER_MASTER_VOLUME * (p/100)^2`,

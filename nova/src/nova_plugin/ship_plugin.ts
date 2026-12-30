@@ -27,10 +27,8 @@ import { WeaponsStateComponent } from './weapons_state';
 import { System } from 'nova_ecs/system';
 import { PLANET_BUSTER, shipHitLayer } from './hit_types';
 
-import { ShipComponent, ShipType } from './ship_component';
-export { ShipComponent, ShipType };
-
-export const ShipDataComponent = new Component<ShipData>('ShipData');
+import { ShipComponent, ShipDataComponent, ShipType } from './ship_component';
+export { ShipComponent, ShipDataComponent, ShipType };
 
 export const ShipDataProvider = ProvideAsync({
     name: "ShipDataProvider",

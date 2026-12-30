@@ -52,8 +52,6 @@ import {
     tradeSelectionPage,
 } from './trade_center_layout';
 
-export { buyCommodity, heldCommodityTons, sellCommodity };
-
 const TRADE_FONT = {
     title: {
         fontFamily: 'Geneva', fontSize: 14, fill: 0xffffff,

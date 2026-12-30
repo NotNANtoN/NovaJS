@@ -11,7 +11,7 @@ export interface TargetLabelPieces {
     isPlayer?: boolean;
 }
 
-export const TARGET_GOVERNMENT_MAX_LENGTH = 8;
+const TARGET_GOVERNMENT_MAX_LENGTH = 8;
 
 function nonEmpty(value: string | undefined): string | undefined {
     const trimmed = value?.trim();

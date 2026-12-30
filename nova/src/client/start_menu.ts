@@ -14,6 +14,7 @@ import {
 import { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
 import type { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { artworkUrl } from './artwork_url';
+import { reportClientError } from './client_telemetry';
 import {
     formatEnteringSystemTitle,
     showEnteringOverlay,
@@ -21,16 +22,16 @@ import {
 import { domModalManager } from '../ui/dom_modal_manager';
 import {
     CompatibilityProfileName,
-    RetailMenuDialogs,
     canEnterShip,
     containDialogFocus,
     makeThemedButton,
     shouldArchivePilot,
+} from './start_menu_dialog_helpers';
+import type {
+    RetailDialogOptions,
+    RetailMenuDialogs,
 } from './start_menu_dialogs';
-import {
-    ensureStartMenuStyles,
-    PILOT_STATS_RED,
-} from './start_menu_styles';
+import { ensureStartMenuStyles } from './start_menu_styles';
 import {
     RETAIL_LOGO_FRAME_DURATION_MS,
     nextLogoFrameDeadline,
@@ -54,7 +55,29 @@ import {
     requestPilotTargetPicture,
 } from './start_menu_model';
 
-export { PILOT_STATS_RED };
+export type StartMenuDialogsModule = typeof import('./start_menu_dialogs');
+
+/**
+ * Creates a cached dynamic loader for the Start Menu dialogs chunk.
+ * Reuses the in-flight/resolved promise across clicks and automatically clears
+ * the cache on transient load failures so a subsequent click can retry cleanly.
+ */
+export function createStartMenuDialogsLoader<T = StartMenuDialogsModule>(
+    importer: () => Promise<T> = () => import('./start_menu_dialogs') as Promise<T>,
+): () => Promise<T> {
+    let cached: Promise<T> | undefined;
+    return () => {
+        if (!cached) {
+            cached = importer().catch(error => {
+                cached = undefined;
+                throw error;
+            });
+        }
+        return cached;
+    };
+}
+
+export const loadStartMenuDialogsModule = createStartMenuDialogsLoader();
 
 export interface StartMenuSelection {
     playerState: PlayerState;
@@ -87,6 +110,7 @@ export interface StartMenuOptions {
     compatibilityProfile?: CompatibilityProfileName;
     controls?: unknown;
     loadRealmPlayerData?: LoadRealmPlayerData;
+    loadDialogs?: () => Promise<StartMenuDialogsModule>;
 }
 
 const DESIGN_WIDTH = 1024;
@@ -95,12 +119,6 @@ const LOGO_FRAME_HEIGHT = 209;
 const ROLLOVER_WIDTH = 136;
 const ROLLOVER_HEIGHT = 98;
 const INITIAL_PLAYER_STATE = createInitialPlayerState();
-export const PILOT_TARGET_PICT_SLOT = {
-    left: 458,
-    top: 646,
-    width: 112,
-    height: 56,
-} as const;
 export const RETAIL_ROLLOVER_SLOT = {
     left: 444,
     top: 470,
@@ -313,7 +331,7 @@ function makeRetailButton(
     return button;
 }
 
-export function makePilotStatBlockElement(
+function makePilotStatBlockElement(
     stats: PilotStatBlock | undefined,
     deathNotice?: string,
 ): HTMLElement | undefined {
@@ -363,8 +381,11 @@ export class StartMenu {
     private retailAssets: RetailMenuAssets | undefined;
     private retailAssetStatus: RetailMenuAssetStatus = 'loading';
     private dialogs: RetailMenuDialogs | undefined;
+    private dialogOptions: RetailDialogOptions | undefined;
     private dialogCleanup: (() => void) | undefined;
     private menuRenderVersion = 0;
+    private inDialog = false;
+    private dialogLoadErrorNotice: string | undefined;
     private selectedGameMode: NovaGameMode = normalizeGameMode(
         (() => {
             try {
@@ -511,6 +532,7 @@ export class StartMenu {
                 }
                 resolved = true;
                 this.dialogs?.clear();
+                this.dialogOptions = undefined;
                 this.dialogCleanup?.();
                 this.onViewportModeChange = undefined;
                 const activeElement = document.activeElement;
@@ -576,6 +598,7 @@ export class StartMenu {
                 if (resolved) {
                     return;
                 }
+                this.dialogLoadErrorNotice = undefined;
                 const restoredFocus = focusSelector ?? captureFocusedControlSelector();
                 this.selectedGameMode = nextRealm;
                 setActivePlayerRealm(nextRealm);
@@ -618,6 +641,7 @@ export class StartMenu {
                             );
                         }
                         if (this.root.isConnected
+                            && !this.inDialog
                             && this.content.querySelector('[data-menu-action]')) {
                             showMainMenu(captureFocusedControlSelector());
                         }
@@ -701,11 +725,13 @@ export class StartMenu {
                     onNewPilotCreated,
                     showMainMenu,
                     onRealmSelected,
+                    activeSlot,
                     focusLabel,
                     refreshSnapshots,
                 );
             };
-            this.dialogs = new RetailMenuDialogs({
+            this.dialogs = undefined;
+            this.dialogOptions = {
                 content: this.content,
                 compatibilityProfile:
                     this.options.compatibilityProfile ?? 'modern',
@@ -730,9 +756,10 @@ export class StartMenu {
                     void refreshSnapshots().finally(() =>
                         showMainMenu('Open Pilot'));
                 },
-            });
+            };
             const upgradeVisibleMenu = () => {
                 if (!this.root.isConnected
+                    || this.inDialog
                     || !this.content.querySelector('[data-menu-action]')) {
                     return;
                 }
@@ -779,10 +806,17 @@ export class StartMenu {
         onNewPilotCreated: (state: PlayerState, isCancelled?: () => boolean) => void,
         showMainMenu: (focusTarget?: string) => void,
         onRealmSelected: (realm: NovaGameMode, focusSelector?: string) => void,
+        getActiveSlot: () => {
+            current: PlayerState | undefined;
+            ship: EncodedEntity | undefined;
+            snapshots: PlayerSnapshotSummary[];
+            savedAt: number | undefined;
+        },
         focusTarget?: string,
         refreshSnapshots?: () => Promise<readonly PlayerSnapshotSummary[]>,
     ) {
         const renderVersion = ++this.menuRenderVersion;
+        this.inDialog = false;
         this.dialogs?.clear();
         this.dialogCleanup?.();
         this.dialogCleanup = undefined;
@@ -797,12 +831,61 @@ export class StartMenu {
 
         const enterDialogSurface = (stopLogo: boolean) => {
             this.menuRenderVersion++;
+            this.inDialog = true;
             if (stopLogo) this.stopLogoAnimation(true);
             this.content.className = 'nova-menu-content';
         };
 
+        const loadDialogs = this.options.loadDialogs ?? loadStartMenuDialogsModule;
+        const openLazyDialog = (
+            stopLogo: boolean,
+            actionLabel: RetailMenuAction,
+            renderDialog: (dialogs: RetailMenuDialogs) => void,
+        ) => {
+            if (!this.dialogs && !this.dialogOptions) {
+                return;
+            }
+            this.dialogLoadErrorNotice = undefined;
+            if (this.dialogs) {
+                enterDialogSurface(stopLogo);
+                renderDialog(this.dialogs);
+                return;
+            }
+            const options = this.dialogOptions;
+            if (!options) {
+                return;
+            }
+            // Keep the current menu DOM, retail layout class, and logo animation
+            // intact while the chunk downloads; block background menu refreshes
+            // and supersede older pending clicks via menuRenderVersion.
+            const targetVersion = ++this.menuRenderVersion;
+            this.inDialog = true;
+            void loadDialogs()
+                .then(({ RetailMenuDialogs: DialogsCtor }) => {
+                    if (targetVersion !== this.menuRenderVersion
+                        || !this.root.isConnected
+                        || this.dialogOptions !== options) {
+                        return;
+                    }
+                    enterDialogSurface(stopLogo);
+                    this.dialogs ??= new DialogsCtor(options);
+                    renderDialog(this.dialogs);
+                })
+                .catch(error => {
+                    console.warn(`Failed to load Start Menu dialog (${actionLabel})`, error);
+                    reportClientError(error, 'start-menu-dialog-load');
+                    if (targetVersion === this.menuRenderVersion && this.root.isConnected) {
+                        this.inDialog = false;
+                        this.dialogLoadErrorNotice =
+                            'Could not load dialog. Please retry or refresh the page.';
+                        showMainMenu(actionLabel);
+                    }
+                });
+        };
+
         const quarantineNotice = pilotQuarantineNotice(quarantine);
         const invokeAction = (action: RetailMenuAction, stopLogo: boolean) => {
+            this.dialogLoadErrorNotice = undefined;
             if (action === 'New Pilot') {
                 enterDialogSurface(stopLogo);
                 this.showNameEntry(
@@ -814,23 +897,22 @@ export class StartMenu {
                     resolve(existing, continued, existingShip);
                 }
             } else if (action === 'Open Pilot') {
-                enterDialogSurface(stopLogo);
-                this.dialogs?.showOpenPilot(
-                    existing,
-                    existingShip,
-                    snapshots,
-                    savedAt,
-                    refreshSnapshots,
-                );
+                openLazyDialog(stopLogo, action, dialogs => {
+                    const liveSlot = getActiveSlot();
+                    dialogs.showOpenPilot(
+                        liveSlot.current,
+                        liveSlot.ship,
+                        liveSlot.snapshots,
+                        liveSlot.savedAt,
+                        refreshSnapshots,
+                    );
+                });
             } else if (action === 'Set Prefs') {
-                enterDialogSurface(stopLogo);
-                this.dialogs?.showPreferences();
+                openLazyDialog(stopLogo, action, dialogs => dialogs.showPreferences());
             } else if (action === 'Quit Nova') {
-                enterDialogSurface(stopLogo);
-                this.dialogs?.showQuit();
+                openLazyDialog(stopLogo, action, dialogs => dialogs.showQuit());
             } else if (action === 'About Nova') {
-                enterDialogSurface(stopLogo);
-                this.dialogs?.showAbout();
+                openLazyDialog(stopLogo, action, dialogs => dialogs.showAbout());
             }
         };
 
@@ -957,6 +1039,13 @@ export class StartMenu {
                 notice.dataset.pilotQuarantine = '';
                 notice.textContent = quarantineNotice;
                 this.content.appendChild(notice);
+            } else if (this.dialogLoadErrorNotice) {
+                const notice = document.createElement('p');
+                notice.className = 'nova-pilot-quarantine';
+                notice.dataset.dialogLoadError = '';
+                notice.setAttribute('role', 'status');
+                notice.textContent = this.dialogLoadErrorNotice;
+                this.content.appendChild(notice);
             }
             void buildPilotStatBlock(existing, this.gameData)
                 .then(stats => {
@@ -1004,13 +1093,16 @@ export class StartMenu {
             const bodyWell = document.createElement('div');
             bodyWell.className = 'nova-well nova-fallback-well';
             const deathNotice = pilotDeathNotice(existing);
-            const noticeText = quarantineNotice ?? deathNotice;
+            const noticeText = quarantineNotice ?? deathNotice ?? this.dialogLoadErrorNotice;
             if (noticeText) {
                 const notice = document.createElement('p');
                 if (quarantineNotice) {
                     notice.dataset.pilotQuarantine = '';
-                } else {
+                } else if (deathNotice) {
                     notice.dataset.pilotDeath = '';
+                } else {
+                    notice.dataset.dialogLoadError = '';
+                    notice.setAttribute('role', 'status');
                 }
                 notice.textContent = noticeText;
                 notice.className = 'nova-fallback-notice';
