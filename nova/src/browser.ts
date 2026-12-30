@@ -217,7 +217,7 @@ async function startGame(selection: StartMenuSelection): Promise<void> {
         session.activateRealmToken(selection.playerState.gameMode);
         const [runtime] = await raceCancel(Promise.all([
             loadFlightRuntime(),
-            session.waitForCommunicatorUuid(),
+            session.waitForCommunicatorUuid(undefined, signal),
         ]), signal);
         if (signal.aborted) {
             throw new LoadCancelledError();

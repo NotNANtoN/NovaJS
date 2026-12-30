@@ -15,6 +15,7 @@ import {
 } from '../nova_plugin/player_state';
 import { normalizeRealmMode, RealmGameMode } from '../nova_plugin/realm';
 import type { GameData } from './gamedata/GameData';
+import { LoadCancelledError } from './load_cancellation';
 import type { StartMenuSelection } from './start_menu';
 
 const PLAYER_STATE_FETCH_TIMEOUT_MS = 5_000;
@@ -225,10 +226,17 @@ export class BrowserSession {
 
     async waitForCommunicatorUuid(
         timeoutMs: number = COMMUNICATOR_UUID_TIMEOUT_MS,
+        signal?: AbortSignal,
     ): Promise<void> {
         const deadline = Date.now() + timeoutMs;
         while (!this.options.communicator.uuid && Date.now() < deadline) {
+            if (signal?.aborted) {
+                throw new LoadCancelledError();
+            }
             await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        if (signal?.aborted) {
+            throw new LoadCancelledError();
         }
         if (!this.options.communicator.uuid) {
             throw new Error('Communicator handshake did not complete');

@@ -911,4 +911,324 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
             dom.cleanup();
         }
     });
+
+    it('preserves retail layout and logo while the lazy dialog chunk is pending and cleans up once resolved', async () => {
+        const { installFakeDom } = await import('../ui/dom_test_harness');
+        const { StartMenu } = await import('./start_menu');
+        const dialogsMod = await import('./start_menu_dialogs');
+        const { hideEnteringOverlay } = await import('../display/flight_load_overlay');
+        const dom = installFakeDom({ innerWidth: 1024, innerHeight: 768 });
+
+        const origImage = (globalThis as any).Image;
+        class FakeImage {
+            naturalHeight = 209 * 7;
+            onload: (() => void) | null = null;
+            onerror: (() => void) | null = null;
+            decode() { return Promise.resolve(); }
+            set src(_value: string) {
+                queueMicrotask(() => this.onload?.());
+            }
+        }
+        (globalThis as any).Image = FakeImage;
+
+        let nextRafId = 1;
+        let cancelledRaf = 0;
+        const origRaf = (globalThis as any).window.requestAnimationFrame;
+        const origCancelRaf = (globalThis as any).window.cancelAnimationFrame;
+        (globalThis as any).window.requestAnimationFrame = () => nextRafId++;
+        (globalThis as any).window.cancelAnimationFrame = () => {
+            cancelledRaf++;
+        };
+
+        try {
+            let resolveDialogs!: (mod: typeof dialogsMod) => void;
+            const deferredDialogs = new Promise<typeof dialogsMod>(resolve => {
+                resolveDialogs = resolve;
+            });
+
+            const retailGameData = {
+                ids: Promise.resolve({
+                    PictImage: ['nova:8000', 'nova:8010'],
+                    SpriteSheetImage: [
+                        'nova:8050', 'nova:8051', 'nova:8052',
+                        'nova:8053', 'nova:8054', 'nova:8055',
+                    ],
+                }),
+                data: {
+                    System: { get: async () => undefined, getCached: () => undefined },
+                },
+            } as any;
+
+            const menu = new StartMenu(retailGameData, {
+                compatibilityProfile: 'modern',
+                loadDialogs: () => deferredDialogs,
+            });
+            void menu.show(undefined);
+
+            // Wait for retail artwork upgrade to complete
+            for (let i = 0; i < 40 && !dom.body.querySelector('.is-retail-home'); i++) {
+                await new Promise(resolve => setTimeout(resolve, 5));
+            }
+            const content = dom.body.querySelector('.nova-menu-content')!;
+            expect(content.className).toContain('is-retail-home');
+            expect(dom.body.querySelectorAll('[data-nova-menu-artwork]').length).toBeGreaterThan(0);
+
+            const cancelCountBeforeClick = cancelledRaf;
+            dom.body.querySelector('[data-menu-action="Set Prefs"]')!.click();
+            await new Promise(resolve => setTimeout(resolve, 0));
+
+            // While chunk is pending, retail home layout and logo artwork remain intact
+            expect(content.className).toContain('is-retail-home');
+            expect(dom.body.querySelectorAll('[data-nova-menu-artwork]').length).toBeGreaterThan(0);
+            expect(cancelledRaf).toBe(cancelCountBeforeClick);
+            expect(dom.body.querySelector('.nova-dialog-prefs')).toBeNull();
+
+            // Resolve chunk -> transitions cleanly out of retail home and opens Set Prefs
+            resolveDialogs(dialogsMod);
+            await new Promise(resolve => setTimeout(resolve, 0));
+
+            expect(content.className).not.toContain('is-retail-home');
+            expect(dom.body.querySelectorAll('[data-nova-menu-artwork]').length).toBe(0);
+            expect(cancelledRaf).toBeGreaterThan(cancelCountBeforeClick);
+            expect(dom.body.querySelector('.nova-dialog-prefs')).toBeTruthy();
+        } finally {
+            (globalThis as any).Image = origImage;
+            (globalThis as any).window.requestAnimationFrame = origRaf;
+            (globalThis as any).window.cancelAnimationFrame = origCancelRaf;
+            hideEnteringOverlay();
+            dom.cleanup();
+        }
+    });
+
+    it('prevents stale dialogs or double renders across rapid clicks, New Pilot, realm switches, and Enter Ship while chunk is pending', async () => {
+        const { installFakeDom } = await import('../ui/dom_test_harness');
+        const { StartMenu } = await import('./start_menu');
+        const dialogsMod = await import('./start_menu_dialogs');
+        const { hideEnteringOverlay } = await import('../display/flight_load_overlay');
+
+        // Case 1: Set Prefs -> About Nova rapid click while chunk is pending
+        {
+            const dom = installFakeDom({ innerWidth: 1024, innerHeight: 768 });
+            try {
+                let resolveDialogs!: (mod: typeof dialogsMod) => void;
+                const deferred = new Promise<typeof dialogsMod>(resolve => {
+                    resolveDialogs = resolve;
+                });
+                const menu = new StartMenu(undefined, { loadDialogs: () => deferred });
+                void menu.show(undefined);
+
+                dom.body.querySelector('[data-menu-action="Set Prefs"]')!.click();
+                dom.body.querySelector('[data-menu-action="About Nova"]')!.click();
+                resolveDialogs(dialogsMod);
+                await new Promise(resolve => setTimeout(resolve, 0));
+
+                expect(dom.body.querySelector('.nova-dialog-prefs')).toBeNull();
+                expect(dom.body.querySelectorAll('.nova-dialog-about').length).toBe(1);
+                expect(dom.body.querySelectorAll('[role="dialog"]').length).toBe(1);
+            } finally {
+                hideEnteringOverlay();
+                dom.cleanup();
+            }
+        }
+
+        // Case 2: Set Prefs -> New Pilot while chunk is pending
+        {
+            const dom = installFakeDom({ innerWidth: 1024, innerHeight: 768 });
+            try {
+                let resolveDialogs!: (mod: typeof dialogsMod) => void;
+                const deferred = new Promise<typeof dialogsMod>(resolve => {
+                    resolveDialogs = resolve;
+                });
+                const menu = new StartMenu(undefined, { loadDialogs: () => deferred });
+                void menu.show(undefined);
+
+                dom.body.querySelector('[data-menu-action="Set Prefs"]')!.click();
+                dom.body.querySelector('[data-menu-action="New Pilot"]')!.click();
+                resolveDialogs(dialogsMod);
+                await new Promise(resolve => setTimeout(resolve, 0));
+
+                expect(dom.body.querySelector('.nova-dialog-prefs')).toBeNull();
+                expect(dom.body.querySelector('.nova-dialog-name')).toBeTruthy();
+            } finally {
+                hideEnteringOverlay();
+                dom.cleanup();
+            }
+        }
+
+        // Case 3: Set Prefs -> Realm switch while chunk is pending
+        {
+            const dom = installFakeDom({ innerWidth: 1024, innerHeight: 768 });
+            try {
+                let resolveDialogs!: (mod: typeof dialogsMod) => void;
+                const deferred = new Promise<typeof dialogsMod>(resolve => {
+                    resolveDialogs = resolve;
+                });
+                const menu = new StartMenu(undefined, {
+                    loadRealmPlayerData: async () => undefined,
+                    loadDialogs: () => deferred,
+                });
+                void menu.show(undefined);
+
+                dom.body.querySelector('[data-menu-action="Set Prefs"]')!.click();
+                dom.body.querySelector('[data-realm-mode="conquest"]')!.click();
+                resolveDialogs(dialogsMod);
+                await new Promise(resolve => setTimeout(resolve, 0));
+
+                expect(dom.body.querySelector('.nova-dialog-prefs')).toBeNull();
+                expect(dom.body.querySelector('[data-realm-mode="conquest"]')?.getAttribute('aria-checked')).toBe('true');
+            } finally {
+                hideEnteringOverlay();
+                dom.cleanup();
+            }
+        }
+
+        // Case 4: Set Prefs -> Enter Ship while chunk is pending
+        {
+            const dom = installFakeDom({ innerWidth: 1024, innerHeight: 768 });
+            try {
+                let resolveDialogs!: (mod: typeof dialogsMod) => void;
+                const deferred = new Promise<typeof dialogsMod>(resolve => {
+                    resolveDialogs = resolve;
+                });
+                const pilot = createInitialPlayerState();
+                pilot.pilotName = 'Fast Launcher';
+                const menu = new StartMenu(undefined, { loadDialogs: () => deferred });
+                const selectionPromise = menu.show({ uuid: 'u1', playerState: pilot, savedAt: 100 });
+
+                dom.body.querySelector('[data-menu-action="Set Prefs"]')!.click();
+                dom.body.querySelector('[data-menu-action="Enter Ship"]')!.click();
+                const selection = await selectionPromise;
+                expect(selection.playerState.pilotName).toBe('Fast Launcher');
+
+                resolveDialogs(dialogsMod);
+                await new Promise(resolve => setTimeout(resolve, 0));
+                expect(dom.body.querySelector('.nova-dialog-prefs')).toBeNull();
+            } finally {
+                hideEnteringOverlay();
+                dom.cleanup();
+            }
+        }
+    });
+
+    it('hydrates Open Pilot with live active slot data when loadRealmPlayerData resolves while dialog chunk is in-flight', async () => {
+        const { installFakeDom } = await import('../ui/dom_test_harness');
+        const { StartMenu } = await import('./start_menu');
+        const dialogsMod = await import('./start_menu_dialogs');
+        const { hideEnteringOverlay } = await import('../display/flight_load_overlay');
+        const dom = installFakeDom({ innerWidth: 1024, innerHeight: 768 });
+        try {
+            let resolveRealm!: (value: any) => void;
+            const realmDeferred = new Promise<any>(resolve => { resolveRealm = resolve; });
+            let resolveDialogs!: (mod: typeof dialogsMod) => void;
+            const dialogsDeferred = new Promise<typeof dialogsMod>(resolve => {
+                resolveDialogs = resolve;
+            });
+
+            const storyPilot = createInitialPlayerState();
+            storyPilot.gameMode = 'story';
+            storyPilot.pilotName = 'Story Captain';
+
+            const conquestPilot = createInitialPlayerState();
+            conquestPilot.gameMode = 'conquest';
+            conquestPilot.pilotName = 'Conquest Live Pilot';
+
+            const menu = new StartMenu(undefined, {
+                loadRealmPlayerData: realm => realm === 'conquest'
+                    ? realmDeferred
+                    : Promise.resolve(undefined),
+                loadDialogs: () => dialogsDeferred,
+            });
+            void menu.show({ uuid: 's', playerState: storyPilot, savedAt: 100 });
+
+            // Switch to Conquest (slot initially empty), then click Open Pilot while both fetches are pending
+            dom.body.querySelector('[data-realm-mode="conquest"]')!.click();
+            dom.body.querySelector('[data-menu-action="Open Pilot"]')!.click();
+
+            // Realm fetch resolves BEFORE dialog chunk finishes downloading
+            resolveRealm({
+                uuid: 'c',
+                playerState: conquestPilot,
+                savedAt: 9_999,
+                snapshots: [],
+            });
+            await new Promise(resolve => setTimeout(resolve, 0));
+
+            // Now dialog chunk resolves -> must read the live slot, not stale undefined
+            resolveDialogs(dialogsMod);
+            await new Promise(resolve => setTimeout(resolve, 0));
+
+            const rows = dom.body.querySelectorAll('.nova-pilot-row');
+            expect(rows.length).toBe(1);
+            expect(rows[0].textContent).toContain('Conquest Live Pilot');
+            expect(rows[0].textContent).toContain('CURRENT PILOT');
+        } finally {
+            hideEnteringOverlay();
+            dom.cleanup();
+        }
+    });
+
+    it('resets inDialog, reports telemetry, shows a subtle notice, and allows retry after a rejected dialog chunk import', async () => {
+        const { installFakeDom } = await import('../ui/dom_test_harness');
+        const { StartMenu, createStartMenuDialogsLoader } = await import('./start_menu');
+        const dialogsMod = await import('./start_menu_dialogs');
+        const { hideEnteringOverlay } = await import('../display/flight_load_overlay');
+        const dom = installFakeDom({ innerWidth: 1024, innerHeight: 768 });
+
+        const beaconPayloads: string[] = [];
+        const origSendBeacon = (globalThis as any).navigator?.sendBeacon;
+        const origFetch = globalThis.fetch;
+        const fetchCalls: Array<{ url: string; body?: string }> = [];
+        if ((globalThis as any).navigator) {
+            (globalThis as any).navigator.sendBeacon = (_url: string, blob: Blob) => {
+                void blob.text().then(t => beaconPayloads.push(t));
+                return true;
+            };
+        }
+        (globalThis as any).fetch = async (url: string, init?: RequestInit) => {
+            fetchCalls.push({ url, body: typeof init?.body === 'string' ? init.body : undefined });
+            return { ok: true, json: async () => ({}) };
+        };
+
+        try {
+            let attempts = 0;
+            const loadDialogs = createStartMenuDialogsLoader(async () => {
+                attempts++;
+                if (attempts === 1) {
+                    throw new Error('ChunkLoadError: network down');
+                }
+                return dialogsMod;
+            });
+
+            const menu = new StartMenu(undefined, { loadDialogs });
+            void menu.show(undefined);
+
+            // First click fails -> telemetry reported, subtle error notice shown, menu still usable
+            dom.body.querySelector('[data-menu-action="Set Prefs"]')!.click();
+            await new Promise(resolve => setTimeout(resolve, 10));
+
+            expect(attempts).toBe(1);
+            expect(dom.body.querySelector('.nova-dialog-prefs')).toBeNull();
+            const errorNotice = dom.body.querySelector('[data-dialog-load-error]');
+            expect(errorNotice).toBeTruthy();
+            expect(errorNotice?.textContent).toContain('Could not load dialog');
+            const telemetryReported = beaconPayloads.some(p => p.includes('start-menu-dialog-load'))
+                || fetchCalls.some(c => c.url === '/client-error' && c.body?.includes('start-menu-dialog-load'));
+            expect(telemetryReported).toBeTrue();
+
+            // Retry click succeeds cleanly and opens Set Prefs
+            dom.body.querySelector('[data-menu-action="Set Prefs"]')!.click();
+            await new Promise(resolve => setTimeout(resolve, 10));
+
+            expect(attempts).toBe(2);
+            expect(dom.body.querySelector('.nova-dialog-prefs')).toBeTruthy();
+            expect(dom.body.querySelector('[data-dialog-load-error]')).toBeNull();
+        } finally {
+            if ((globalThis as any).navigator) {
+                (globalThis as any).navigator.sendBeacon = origSendBeacon;
+            }
+            globalThis.fetch = origFetch;
+            hideEnteringOverlay();
+            dom.cleanup();
+        }
+    });
 });

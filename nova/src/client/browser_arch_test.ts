@@ -1,10 +1,12 @@
 import 'jasmine';
 import { createInitialPlayerState, PlayerData } from '../nova_plugin/player_state';
 import {
+    BrowserSession,
     buildRetryPlayerData,
     decodeServerPlayerDataMessage,
     shouldArchiveDeathPilot,
 } from './browser_session';
+import { Subject } from 'rxjs';
 import {
     resolveEscapeKeyOutcome,
     shouldEnableStatsOverlay,
@@ -193,6 +195,25 @@ describe('frontend browser architecture helpers', () => {
 
             await expectAsync(raceCancel(Promise.resolve('never'), controller.signal))
                 .toBeRejectedWithError(LoadCancelledError);
+        });
+
+        it('propagates AbortSignal to BrowserSession.waitForCommunicatorUuid and stops polling immediately', async () => {
+            const messages = new Subject<any>();
+            const session = new BrowserSession({
+                channel: { playerToken: 'tok', setPlayerToken: () => false } as any,
+                communicator: { uuid: undefined, messages } as any,
+                gameData: {} as any,
+            });
+            try {
+                const controller = new AbortController();
+                const startedAt = Date.now();
+                const waiting = session.waitForCommunicatorUuid(5_000, controller.signal);
+                controller.abort();
+                await expectAsync(waiting).toBeRejectedWithError(LoadCancelledError);
+                expect(Date.now() - startedAt).toBeLessThan(1_000);
+            } finally {
+                session.dispose();
+            }
         });
     });
 });
