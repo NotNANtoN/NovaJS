@@ -65,6 +65,8 @@ export interface SoundEventData {
     stop?: boolean;
     position?: { x: number, y: number };
     velocity?: { x: number, y: number };
+    /** Ship UUID that emitted this weapon sound, used to keep local-ship audio full-scale. */
+    source?: string;
 }
 
 class SoundEcsEvent extends EcsEvent<SoundEventData> {

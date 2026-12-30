@@ -2,13 +2,22 @@ import 'jasmine';
 import {
     soundDistance,
     distanceAttenuation,
+    worldSoundAttenuation,
     worldSoundVolume,
     worldSoundPan,
+    worldSoundLowpassHz,
     worldSoundDopplerRate,
     proximityLowShelfGainDb,
     SOUND_FULL_VOLUME_RADIUS,
     SOUND_SILENCE_RADIUS,
     SOUND_FALLOFF_EXPONENT,
+    SOUND_STEREO_PAN_WIDTH,
+    SOUND_MAX_STEREO_PAN,
+    OTHER_SHIP_WEAPON_VOLUME_SCALE,
+    OTHER_SHIP_HEADROOM_START_RADIUS,
+    SOUND_LOWPASS_START_RADIUS,
+    SOUND_LOWPASS_MAX_HZ,
+    SOUND_LOWPASS_MIN_HZ,
     SOUND_DOPPLER_MIN_RATE,
     SOUND_DOPPLER_MAX_RATE,
     SOUND_PROXIMITY_WEIGHT_RADIUS,
@@ -18,9 +27,15 @@ import { BOUNDARY } from 'nova_ecs/datatypes/position';
 
 describe('sound_attenuation', () => {
     it('returns full volume for close sounds', () => {
-        expect(SOUND_FULL_VOLUME_RADIUS).toBe(380);
-        expect(SOUND_SILENCE_RADIUS).toBe(3_600);
-        expect(SOUND_FALLOFF_EXPONENT).toBeCloseTo(2.2, 5);
+        expect(SOUND_FULL_VOLUME_RADIUS).toBe(200);
+        expect(SOUND_SILENCE_RADIUS).toBe(2_400);
+        expect(SOUND_FALLOFF_EXPONENT).toBeCloseTo(2.8, 5);
+        expect(SOUND_STEREO_PAN_WIDTH).toBe(720);
+        expect(SOUND_MAX_STEREO_PAN).toBeCloseTo(0.88, 5);
+        expect(OTHER_SHIP_WEAPON_VOLUME_SCALE).toBeCloseTo(0.68, 5);
+        expect(OTHER_SHIP_HEADROOM_START_RADIUS).toBe(80);
+        expect(SOUND_LOWPASS_START_RADIUS).toBe(320);
+        expect(SOUND_LOWPASS_MIN_HZ).toBe(1_800);
         expect(distanceAttenuation(0)).toBe(1);
         expect(distanceAttenuation(SOUND_FULL_VOLUME_RADIUS)).toBe(1);
     });
@@ -33,15 +48,29 @@ describe('sound_attenuation', () => {
     });
 
     it('follows the convex power falloff curve between full volume and silence', () => {
-        expect(distanceAttenuation(800)).toBeCloseTo(0.735, 2);
-        expect(distanceAttenuation(1_500)).toBeCloseTo(0.391, 2);
-        expect(distanceAttenuation(2_400)).toBeCloseTo(0.114, 2);
+        expect(distanceAttenuation(500)).toBeCloseTo(0.663, 2);
+        expect(distanceAttenuation(750)).toBeCloseTo(0.447, 2);
+        expect(distanceAttenuation(1_000)).toBeCloseTo(0.282, 2);
+        expect(distanceAttenuation(1_400)).toBeCloseTo(0.110, 2);
         // Strictly monotonically decreasing and noticeably quieter at midpoint than linear 0.5
         const mid = (SOUND_FULL_VOLUME_RADIUS + SOUND_SILENCE_RADIUS) / 2;
         expect(distanceAttenuation(mid)).toBeCloseTo(Math.pow(0.5, SOUND_FALLOFF_EXPONENT), 4);
-        expect(distanceAttenuation(mid)).toBeLessThan(0.25);
-        expect(worldSoundVolume(0.8, { x: 1_500, y: 0 }, { x: 0, y: 0 }))
-            .toBeCloseTo(0.8 * distanceAttenuation(1_500), 4);
+        expect(distanceAttenuation(mid)).toBeLessThan(0.2);
+        expect(worldSoundVolume(0.8, { x: 1_000, y: 0 }, { x: 0, y: 0 }))
+            .toBeCloseTo(0.8 * distanceAttenuation(1_000), 4);
+    });
+
+    it('applies non-player weapon headroom scaling outside point-blank range', () => {
+        expect(worldSoundAttenuation(0, true)).toBe(1);
+        expect(worldSoundAttenuation(OTHER_SHIP_HEADROOM_START_RADIUS, true)).toBe(1);
+        expect(worldSoundAttenuation(200, true)).toBeCloseTo(0.68, 3);
+        expect(worldSoundAttenuation(500, true)).toBeCloseTo(0.451, 2);
+        expect(worldSoundAttenuation(750, true)).toBeCloseTo(0.304, 2);
+        expect(worldSoundAttenuation(1_000, true)).toBeCloseTo(0.192, 2);
+        expect(worldSoundAttenuation(1_400, true)).toBeCloseTo(0.075, 2);
+        expect(worldSoundAttenuation(2_400, true)).toBe(0);
+        // Explosions / non-weapon world cues keep full distanceAttenuation without headroom cut
+        expect(worldSoundAttenuation(750, false)).toBeCloseTo(distanceAttenuation(750), 5);
     });
 
     it('wraps distances across system boundaries', () => {
@@ -50,15 +79,30 @@ describe('sound_attenuation', () => {
         expect(soundDistance(p1, p2)).toBe(100);
     });
 
-    it('calculates stereo pan accurately', () => {
+    it('calculates stereo pan accurately with crisp off-screen directionality', () => {
         const listener = { x: 0, y: 0 };
         const center = { x: 0, y: 500 };
-        const left = { x: -700, y: 0 };
-        const right = { x: 700, y: 0 };
+        const left = { x: -360, y: 0 };
+        const right = { x: 360, y: 0 };
+        const offscreenRight = { x: 750, y: 0 };
+        const offscreenLeft = { x: -750, y: 0 };
 
         expect(worldSoundPan(center, listener)).toBe(0);
         expect(worldSoundPan(left, listener)).toBeCloseTo(-0.5, 2);
         expect(worldSoundPan(right, listener)).toBeCloseTo(0.5, 2);
+        expect(worldSoundPan(offscreenRight, listener, SOUND_STEREO_PAN_WIDTH, SOUND_MAX_STEREO_PAN))
+            .toBeCloseTo(SOUND_MAX_STEREO_PAN, 4);
+        expect(worldSoundPan(offscreenLeft, listener, SOUND_STEREO_PAN_WIDTH, SOUND_MAX_STEREO_PAN))
+            .toBeCloseTo(-SOUND_MAX_STEREO_PAN, 4);
+    });
+
+    it('rolls off low-pass cutoff more steeply for distant off-screen air absorption', () => {
+        expect(worldSoundLowpassHz(0)).toBe(SOUND_LOWPASS_MAX_HZ);
+        expect(worldSoundLowpassHz(SOUND_LOWPASS_START_RADIUS)).toBe(SOUND_LOWPASS_MAX_HZ);
+        expect(worldSoundLowpassHz(750)).toBeLessThan(12_000);
+        expect(worldSoundLowpassHz(1_000)).toBeLessThan(9_000);
+        expect(worldSoundLowpassHz(1_400)).toBeLessThan(6_000);
+        expect(worldSoundLowpassHz(SOUND_SILENCE_RADIUS)).toBe(SOUND_LOWPASS_MIN_HZ);
     });
 
     it('wraps stereo pan across system boundary', () => {

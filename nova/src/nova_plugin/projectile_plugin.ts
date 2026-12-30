@@ -372,11 +372,13 @@ class ProjectileWeaponEntry extends WeaponEntry {
             && (!shot || shot.fastForwardMs <= 250)
             && this.shouldEmitWeaponSound(source ?? owner, shot.createdAt)) {
             const emitVelocity = this.data.loopSound ? movementState.velocity : sourceVelocity;
+            const emitterSource = source ?? owner;
             SoundEvent.emit(this.emit, {
                 id: this.data.sound,
                 loop: this.data.loopSound,
                 position: movementState.position,
                 ...(emitVelocity ? { velocity: emitVelocity } : {}),
+                ...(emitterSource ? { source: emitterSource } : {}),
             });
         }
 

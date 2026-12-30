@@ -47,6 +47,14 @@ import {
     triggerEmpAudioMuffle,
 } from './sound_dsp';
 import { SoundPlugin, VolumeResource } from './sound_plugin';
+import {
+    SOUND_LOWPASS_MAX_HZ,
+    SOUND_MAX_STEREO_PAN,
+    SOUND_STEREO_PAN_WIDTH,
+    worldSoundAttenuation,
+    worldSoundLowpassHz,
+    worldSoundPan,
+} from './sound_attenuation';
 import { MovementPhysicsComponent, MovementStateComponent, MovementType } from 'nova_ecs/plugins/movement_plugin';
 import { Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
@@ -821,10 +829,34 @@ describe('sound_dsp WebAudio immersion pipeline', () => {
         // Filter out ambient noise loop (first 2 loops are player beam & enemy beam)
         const loopSources = created.filter(n => n.kind === 'source' && n.loop && n.buffer === fakeBuffer);
         expect(loopSources.length).toBe(2);
-        // Player's own moving beam stays at exact 1.0 (NOT +12%)
+        // Player's own moving beam stays at exact 1.0 (NOT +12%), full loudness, centered pan, full bandwidth
         expect(loopSources[0]!.playbackRate!.value).toBeCloseTo(1.0, 4);
-        // Enemy approaching at relative closing speed 800 u/s shifts upward
+        // Enemy approaching at relative closing speed 800 u/s shifts upward, with non-player headroom & right pan
         expect(loopSources[1]!.playbackRate!.value).toBeGreaterThan(1.05);
+
+        // Walk each beam voice's exact graph: source -> lowpass -> panner -> gain
+        const playerLp = loopSources[0]!.connections[0]!;
+        const playerPan = playerLp.connections[0]!;
+        const playerGain = playerPan.connections[0]!;
+        expect(playerLp.kind).toBe('biquad');
+        expect(playerLp.frequency!.value).toBeCloseTo(SOUND_LOWPASS_MAX_HZ, 1);
+        expect(playerPan.kind).toBe('panner');
+        expect(playerPan.pan!.value).toBeCloseTo(0, 4);
+        expect(playerGain.kind).toBe('gain');
+        expect(playerGain.gain!.value).toBeCloseTo(1, 4);
+
+        const enemyLp = loopSources[1]!.connections[0]!;
+        const enemyPan = enemyLp.connections[0]!;
+        const enemyGain = enemyPan.connections[0]!;
+        expect(enemyLp.kind).toBe('biquad');
+        expect(enemyLp.frequency!.value).toBeCloseTo(worldSoundLowpassHz(470), 1);
+        expect(enemyPan.kind).toBe('panner');
+        expect(enemyPan.pan!.value).toBeCloseTo(
+            worldSoundPan({ x: 470, y: 0 }, { x: 0, y: 0 }, SOUND_STEREO_PAN_WIDTH, SOUND_MAX_STEREO_PAN),
+            4,
+        );
+        expect(enemyGain.kind).toBe('gain');
+        expect(enemyGain.gain!.value).toBeCloseTo(worldSoundAttenuation(470, true), 4);
 
         world.removePlugin(SoundPlugin);
     });

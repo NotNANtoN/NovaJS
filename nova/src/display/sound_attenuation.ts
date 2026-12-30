@@ -6,23 +6,22 @@ import { VectorLike } from 'nova_ecs/datatypes/vector';
  * side of the system is faint, while your own is not. Without this a distant
  * ship breaking up is indistinguishable from your own death.
  *
- * Anything this close counts as "right here", which covers the player's own
- * ship and the space actually on screen.
+ * Anything this close counts as "right here", covering the player's own ship
+ * and point-blank dogfighting right beside the hull.
  */
-export const SOUND_FULL_VOLUME_RADIUS = 380;
+export const SOUND_FULL_VOLUME_RADIUS = 200;
 
 /**
- * Past this a world sound is silent. It is inside the multiplayer interest
- * radius of 6000, so ships are already inaudible before they stop being
- * replicated.
+ * Past this a world sound is silent. Still reaches well beyond the screen edge
+ * for directional combat ambience while fading out cleanly far away.
  */
-export const SOUND_SILENCE_RADIUS = 3_600;
+export const SOUND_SILENCE_RADIUS = 2_400;
 
 /**
- * Non-linear rolloff exponent: keeps close combat punchy while rapidly
- * softening distant off-screen gunfire and explosions into quiet ambience.
+ * Non-linear rolloff exponent: keeps close combat punchy while steeply
+ * rolling off off-screen gunfire into directional ambience.
  */
-export const SOUND_FALLOFF_EXPONENT = 2.2;
+export const SOUND_FALLOFF_EXPONENT = 2.8;
 
 /**
  * Below this attenuation (~-34 dB), skip voice allocation and network fetches
@@ -31,15 +30,33 @@ export const SOUND_FALLOFF_EXPONENT = 2.2;
 export const SOUND_MIN_AUDIBLE_ATTENUATION = 0.02;
 
 /**
- * Maximum stereo pan magnitude for off-screen world combat sounds so directional
- * cues feel clear without harsh hard-left/right headphone fatigue.
+ * Horizontal world distance (units) that reaches full stereo pan width,
+ * making ships near or just off the left/right viewport edge unmistakably directional.
  */
-export const SOUND_MAX_STEREO_PAN = 0.75;
+export const SOUND_STEREO_PAN_WIDTH = 720;
+
+/**
+ * Maximum stereo pan magnitude for off-screen world combat sounds so directional
+ * cues are crisp and unmistakable without harsh 100% headphone isolation.
+ */
+export const SOUND_MAX_STEREO_PAN = 0.88;
+
+/**
+ * Headroom multiplier for other ships' weapons outside point-blank range so
+ * nearby and off-screen NPC / remote-player gunfire never drowns out your own guns.
+ */
+export const OTHER_SHIP_WEAPON_VOLUME_SCALE = 0.68;
+
+/**
+ * Distance within which even a non-local positional weapon emitter counts as
+ * point-blank (no extra non-player headroom reduction).
+ */
+export const OTHER_SHIP_HEADROOM_START_RADIUS = 80;
 
 /** Distance beyond which air-absorption low-pass filtering begins rolling off highs. */
-export const SOUND_LOWPASS_START_RADIUS = 420;
+export const SOUND_LOWPASS_START_RADIUS = 320;
 export const SOUND_LOWPASS_MAX_HZ = 18_000;
-export const SOUND_LOWPASS_MIN_HZ = 2_800;
+export const SOUND_LOWPASS_MIN_HZ = 1_800;
 
 /** Effective wave speed (u/s) for subtle space-opera Doppler pitch shifts. */
 export const SOUND_DOPPLER_SPEED = 2_400;
@@ -82,8 +99,23 @@ export function distanceAttenuation(distance: number): number {
 }
 
 /**
- * Gentle distance low-pass cutoff frequency (Hz) for air-absorption warmth.
- * Close sounds stay full-bandwidth (18 kHz); far-away fights soften down to ~2.8 kHz.
+ * Effective world sound attenuation, applying the non-local weapon headroom
+ * multiplier when the sound originates from another ship outside point-blank range.
+ */
+export function worldSoundAttenuation(
+    distance: number,
+    isOtherShipWeapon = false,
+): number {
+    const base = distanceAttenuation(distance);
+    if (!isOtherShipWeapon || Number.isNaN(distance) || distance <= OTHER_SHIP_HEADROOM_START_RADIUS) {
+        return base;
+    }
+    return base * OTHER_SHIP_WEAPON_VOLUME_SCALE;
+}
+
+/**
+ * Distance low-pass cutoff frequency (Hz) for air-absorption warmth.
+ * Close sounds stay full-bandwidth (18 kHz); far-away fights soften down to 1.8 kHz.
  */
 export function worldSoundLowpassHz(distance: number): number {
     if (Number.isNaN(distance) || distance <= SOUND_LOWPASS_START_RADIUS) {
@@ -122,7 +154,7 @@ export function worldSoundVolume(
 export function worldSoundPan(
     source: VectorLike | undefined,
     listener: VectorLike | undefined,
-    panWidth = 1400,
+    panWidth = SOUND_STEREO_PAN_WIDTH,
     maxPan = 1,
 ): number {
     if (!source || !listener) {

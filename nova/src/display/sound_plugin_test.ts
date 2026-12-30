@@ -28,6 +28,7 @@ import {
     newTargeters,
 } from './sound_plugin';
 import { BeamDataComponent } from '../nova_plugin/beam_plugin';
+import { OwnerComponent, SourceComponent } from '../nova_plugin/fire_weapon_plugin';
 import { getMasterVolume, setMasterVolume } from './music';
 import {
     INCOMING_MISSILE_SOUND_ID,
@@ -41,8 +42,11 @@ import {
     distanceAttenuation,
     SOUND_LOWPASS_MAX_HZ,
     SOUND_LOWPASS_MIN_HZ,
+    SOUND_LOWPASS_START_RADIUS,
     SOUND_MAX_STEREO_PAN,
+    SOUND_STEREO_PAN_WIDTH,
     soundDistance,
+    worldSoundAttenuation,
     worldSoundLowpassHz,
     worldSoundPan,
     worldSoundVolume,
@@ -345,24 +349,24 @@ describe('world sound attenuation', () => {
     it('keeps your own ship and immediate vicinity at full volume', () => {
         const here = new Position(1_000, -2_000);
         expect(worldSoundVolume(1, here, here)).toBe(1);
-        expect(worldSoundVolume(1, new Position(1_380, -2_000), here)).toBe(1);
+        expect(worldSoundVolume(1, new Position(1_200, -2_000), here)).toBe(1);
     });
 
-    it('softens distant combat smoothly with curved rolloff and silences past 3600u', () => {
+    it('softens distant combat smoothly with curved rolloff and silences past 2400u', () => {
         const player = new Position(0, 0);
-        expect(worldSoundVolume(1, new Position(3_600, 0), player)).toBe(0);
+        expect(worldSoundVolume(1, new Position(2_400, 0), player)).toBe(0);
         expect(worldSoundVolume(1, new Position(5_000, 0), player)).toBe(0);
-        const midRange = worldSoundVolume(1, new Position(1_500, 0), player);
-        expect(midRange).toBeCloseTo(0.391, 2);
-        const farRange = worldSoundVolume(1, new Position(2_400, 0), player);
-        expect(farRange).toBeCloseTo(0.114, 2);
+        const midRange = worldSoundVolume(1, new Position(750, 0), player);
+        expect(midRange).toBeCloseTo(0.447, 2);
+        const farRange = worldSoundVolume(1, new Position(1_400, 0), player);
+        expect(farRange).toBeCloseTo(0.110, 2);
         expect(farRange).toBeLessThan(midRange);
     });
 
     it('scales the master volume rather than replacing it', () => {
-        const quiet = worldSoundVolume(0.5, new Position(1_500, 0),
+        const quiet = worldSoundVolume(0.5, new Position(1_000, 0),
             new Position(0, 0));
-        expect(quiet).toBeCloseTo(0.5 * distanceAttenuation(1_500), 4);
+        expect(quiet).toBeCloseTo(0.5 * distanceAttenuation(1_000), 4);
     });
 
     it('leaves a placeless sound alone', () => {
@@ -586,15 +590,15 @@ function makeMockWebAudioSound(ctx: unknown, id: string) {
 describe('Web Audio spatial mixer and looping tracker', () => {
     it('computes distance low-pass cutoff and clamped stereo pan', () => {
         expect(worldSoundLowpassHz(0)).toBe(SOUND_LOWPASS_MAX_HZ);
-        expect(worldSoundLowpassHz(420)).toBe(SOUND_LOWPASS_MAX_HZ);
-        const mid = worldSoundLowpassHz(1_600);
+        expect(worldSoundLowpassHz(SOUND_LOWPASS_START_RADIUS)).toBe(SOUND_LOWPASS_MAX_HZ);
+        const mid = worldSoundLowpassHz(1_000);
         expect(mid).toBeLessThan(SOUND_LOWPASS_MAX_HZ);
         expect(mid).toBeGreaterThan(SOUND_LOWPASS_MIN_HZ);
-        expect(worldSoundLowpassHz(4_000)).toBe(SOUND_LOWPASS_MIN_HZ);
+        expect(worldSoundLowpassHz(2_400)).toBe(SOUND_LOWPASS_MIN_HZ);
 
-        expect(worldSoundPan({ x: 5_000, y: 0 }, { x: 0, y: 0 }, 1400, SOUND_MAX_STEREO_PAN))
+        expect(worldSoundPan({ x: 5_000, y: 0 }, { x: 0, y: 0 }, SOUND_STEREO_PAN_WIDTH, SOUND_MAX_STEREO_PAN))
             .toBeCloseTo(SOUND_MAX_STEREO_PAN, 4);
-        expect(worldSoundPan({ x: -5_000, y: 0 }, { x: 0, y: 0 }, 1400, SOUND_MAX_STEREO_PAN))
+        expect(worldSoundPan({ x: -5_000, y: 0 }, { x: 0, y: 0 }, SOUND_STEREO_PAN_WIDTH, SOUND_MAX_STEREO_PAN))
             .toBeCloseTo(-SOUND_MAX_STEREO_PAN, 4);
     });
 
@@ -656,10 +660,10 @@ describe('Web Audio spatial mixer and looping tracker', () => {
         spyOn(Date, 'now').and.callFake(() => fakeNow);
 
         // Distant shot #1 plays
-        SoundEvent.emit(world.emit.bind(world), { id: 'nova:201', position: { x: 1_800, y: 0 } });
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:201', position: { x: 1_400, y: 0 } });
         // Distant shot #2 10ms later at same distance is deduplicated
         fakeNow += 10;
-        SoundEvent.emit(world.emit.bind(world), { id: 'nova:201', position: { x: 1_800, y: 0 } });
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:201', position: { x: 1_400, y: 0 } });
         world.step();
         expect(mock.sources.length).toBe(1);
 
@@ -709,7 +713,7 @@ describe('Web Audio spatial mixer and looping tracker', () => {
 
         // A distant low-priority shot of the same ID must be dropped (cannot steal close shots)
         fakeNow += SOUND_DEDUPE_WINDOW_MS + 5;
-        SoundEvent.emit(world.emit.bind(world), { id: 'nova:202', position: { x: 2_000, y: 0 } });
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:202', position: { x: 1_400, y: 0 } });
         world.step();
         expect(mock.sources.length).toBe(MAX_VOICES_PER_SOUND_ID);
         expect(mock.sources[0]!.stop).not.toHaveBeenCalled();
@@ -725,7 +729,7 @@ describe('Web Audio spatial mixer and looping tracker', () => {
         const remaining = MAX_CONCURRENT_VOICES - MAX_VOICES_PER_SOUND_ID;
         for (let i = 0; i < remaining; i++) {
             fakeNow += 5;
-            SoundEvent.emit(world.emit.bind(world), { id: `nova:distant-${i}`, position: { x: 2_200, y: 0 } });
+            SoundEvent.emit(world.emit.bind(world), { id: `nova:distant-${i}`, position: { x: 1_500, y: 0 } });
             world.step();
         }
         const beforeUiCount = mock.sources.length;
@@ -773,10 +777,10 @@ describe('Web Audio spatial mixer and looping tracker', () => {
         // Remove player entity (death aftermath / landing transition) and fire a distant cached sound:
         // must still attenuate using lastListenerPos instead of blasting at 100%!
         world.entities.delete('player');
-        SoundEvent.emit(world.emit.bind(world), { id: 'nova:cached', position: { x: 2_000, y: 0 } });
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:cached', position: { x: 1_400, y: 0 } });
         world.step();
         expect(mock.sources.length).toBe(1);
-        expect(mock.gains[3]!.gain.value).toBeCloseTo(distanceAttenuation(2_000), 4);
+        expect(mock.gains[3]!.gain.value).toBeCloseTo(distanceAttenuation(1_400), 4);
 
         // setMasterVolume() updates active bus masterGain immediately
         const prevVol = getMasterVolume();
@@ -814,12 +818,12 @@ describe('Web Audio spatial mixer and looping tracker', () => {
         };
         world.entities.set('far-beam', new Entity('far-beam')
             .addComponent(BeamDataComponent, beamData)
-            .addComponent(MovementStateComponent, movement(2_000, 0, 0, 0)));
+            .addComponent(MovementStateComponent, movement(1_400, 0, 0, 0)));
         world.step();
 
         expect(mock.sources.length).toBe(1);
         expect(mock.sources[0]!.loop).toBeTrue();
-        expect(mock.gains[3]!.gain.value).toBeCloseTo(distanceAttenuation(2_000), 4);
+        expect(mock.gains[3]!.gain.value).toBeCloseTo(distanceAttenuation(1_400), 4);
 
         // Player fires the same beam right at distance 0 -> existing loop ramps up to 1.0 instead of staying stuck quiet!
         fakeNow += 16;
@@ -911,8 +915,8 @@ describe('Web Audio spatial mixer and looping tracker', () => {
         expect(mock.sources.length).toBe(1);
         expect(mock.gains[3]!.gain.value).toBeCloseTo(1, 4);
 
-        // Distant NPC fires the same beam at x = 2000 -> must NOT duck or pan the close player loop!
-        SoundEvent.emit(world.emit.bind(world), { id: 'nova:beam-close', loop: true, position: { x: 2_000, y: 0 } });
+        // Distant NPC fires the same beam at x = 1400 -> must NOT duck or pan the close player loop!
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:beam-close', loop: true, position: { x: 1_400, y: 0 }, source: 'enemy' });
         world.step();
         expect(mock.gains[3]!.gain.value).toBeCloseTo(1, 4);
         expect(mock.panners[0]!.pan.value).toBeCloseTo(0, 4);
@@ -971,7 +975,7 @@ describe('Web Audio spatial mixer and looping tracker', () => {
 
         // Advance past dedupe window, then fire a distant shot -> dropped by per-ID voice budget
         fakeNow += SOUND_DEDUPE_WINDOW_MS + 10;
-        SoundEvent.emit(world.emit.bind(world), { id: 'nova:206', position: { x: 2_000, y: 0 } });
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:206', position: { x: 1_400, y: 0 } });
         world.step();
         expect(mock.sources.length).toBe(MAX_VOICES_PER_SOUND_ID);
 
@@ -981,9 +985,194 @@ describe('Web Audio spatial mixer and looping tracker', () => {
             s.onended?.();
         }
         fakeNow += 5;
-        SoundEvent.emit(world.emit.bind(world), { id: 'nova:206', position: { x: 2_000, y: 0 } });
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:206', position: { x: 1_400, y: 0 } });
         world.step();
         expect(mock.sources.length).toBe(MAX_VOICES_PER_SOUND_ID + 1);
+
+        world.removePlugin(SoundPlugin);
+    });
+
+    it('keeps local player weapons at full centered volume while attenuating, panning, and low-passing off-screen enemy blasters', async () => {
+        const mock = createMockAudioContext();
+        const blaster = makeMockWebAudioSound(mock.ctx, 'blaster');
+        const explosion = makeMockWebAudioSound(mock.ctx, 'explosion');
+        const world = new World('spatial-other-ship-blasters');
+        world.resources.set(GameDataResource, {
+            data: {
+                Sound: {
+                    getCached: (id: string) => (id === 'nova:302' ? explosion : blaster),
+                },
+            },
+        } as never);
+        await world.addPlugin(SoundPlugin);
+        world.resources.set(VolumeResource, { volume: 0.8 });
+        world.entities.set('player', new Entity('player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(MovementStateComponent, movement(0, 0, 0, 0)));
+
+        let fakeNow = 70_000;
+        spyOn(Date, 'now').and.callFake(() => fakeNow);
+
+        // 1. Local player fires from wing-mounted exit point (+55u) -> full 1.0 loudness, centered (no panner/lowpass)
+        SoundEvent.emit(world.emit.bind(world), {
+            id: 'nova:200',
+            position: { x: 55, y: 0 },
+            source: 'player',
+        });
+        world.step();
+        expect(mock.sources.length).toBe(1);
+        expect(mock.gains[3]!.gain.value).toBeCloseTo(1, 4);
+        expect(mock.panners.length).toBe(0);
+        // Only the bus EMP filter exists so far (filters[0])
+        expect(mock.filters.length).toBe(1);
+
+        // 2. Off-screen enemy blaster at +750u -> steeply attenuated with non-player scale, hard-right panned, low-passed
+        fakeNow += SOUND_DEDUPE_WINDOW_MS + 10;
+        SoundEvent.emit(world.emit.bind(world), {
+            id: 'nova:200',
+            position: { x: 750, y: 0 },
+            source: 'enemy-right',
+        });
+        world.step();
+        expect(mock.sources.length).toBe(2);
+        expect(mock.gains[4]!.gain.value).toBeCloseTo(worldSoundAttenuation(750, true), 4);
+        expect(mock.gains[4]!.gain.value).toBeLessThan(0.35);
+        expect(mock.panners[0]!.pan.value).toBeCloseTo(SOUND_MAX_STEREO_PAN, 4);
+        expect(mock.filters[1]!.frequency.value).toBeCloseTo(worldSoundLowpassHz(750), 1);
+
+        // 3. Off-screen enemy blaster at -1000u -> further attenuated, hard-left panned, deeper low-pass
+        fakeNow += SOUND_DEDUPE_WINDOW_MS + 10;
+        SoundEvent.emit(world.emit.bind(world), {
+            id: 'nova:200',
+            position: { x: -1_000, y: 0 },
+            source: 'enemy-left',
+        });
+        world.step();
+        expect(mock.sources.length).toBe(3);
+        expect(mock.gains[5]!.gain.value).toBeCloseTo(worldSoundAttenuation(1_000, true), 4);
+        expect(mock.gains[5]!.gain.value).toBeLessThan(0.22);
+        expect(mock.panners[1]!.pan.value).toBeCloseTo(-SOUND_MAX_STEREO_PAN, 4);
+        expect(mock.filters[2]!.frequency.value).toBeCloseTo(worldSoundLowpassHz(1_000), 1);
+
+        // 4. Far off-screen enemy blaster at +1400u -> quiet directional ambience (~7.5%)
+        fakeNow += SOUND_DEDUPE_WINDOW_MS + 10;
+        SoundEvent.emit(world.emit.bind(world), {
+            id: 'nova:200',
+            position: { x: 1_400, y: 0 },
+            source: 'enemy-far',
+        });
+        world.step();
+        expect(mock.sources.length).toBe(4);
+        expect(mock.gains[6]!.gain.value).toBeCloseTo(worldSoundAttenuation(1_400, true), 4);
+        expect(mock.gains[6]!.gain.value).toBeLessThan(0.09);
+        expect(mock.panners[2]!.pan.value).toBeCloseTo(SOUND_MAX_STEREO_PAN, 4);
+        expect(mock.filters[3]!.frequency.value).toBeCloseTo(worldSoundLowpassHz(1_400), 1);
+
+        // 5. Explosion (no source) at 750u stays impactful at full distanceAttenuation (no 0.68 weapon headroom cut)
+        fakeNow += SOUND_DEDUPE_WINDOW_MS + 10;
+        SoundEvent.emit(world.emit.bind(world), {
+            id: 'nova:302',
+            position: { x: 750, y: 0 },
+        });
+        world.step();
+        expect(mock.sources.length).toBe(5);
+        expect(mock.gains[7]!.gain.value).toBeCloseTo(distanceAttenuation(750), 4);
+        expect(mock.gains[7]!.gain.value).toBeGreaterThan(mock.gains[4]!.gain.value);
+
+        world.removePlugin(SoundPlugin);
+    });
+
+    it('applies spatial attenuation, panning, lowpass, and non-player headroom to off-screen looping enemy beams while keeping player beam full volume', async () => {
+        const mock = createMockAudioContext();
+        const beamSound = makeMockWebAudioSound(mock.ctx, 'enemy-loop-beam');
+        const world = new World('spatial-looping-enemy-vs-player-beam');
+        world.resources.set(GameDataResource, {
+            data: { Sound: { getCached: () => beamSound } },
+        } as never);
+        await world.addPlugin(SoundPlugin);
+        world.resources.set(VolumeResource, { volume: 0.8 });
+        world.entities.set('player', new Entity('player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(MovementStateComponent, movement(0, 0, 0, 0)));
+
+        let fakeNow = 80_000;
+        spyOn(Date, 'now').and.callFake(() => fakeNow);
+
+        const beamData = {
+            ...getDefaultBeamWeaponData(),
+            sound: 'nova:235',
+            loopSound: true,
+        };
+        // Off-screen enemy beam to the left (-750u) with OwnerComponent fallback
+        world.entities.set('enemy-beam', new Entity('enemy-beam')
+            .addComponent(BeamDataComponent, beamData)
+            .addComponent(OwnerComponent, { owner: 'enemy-ship' })
+            .addComponent(MovementStateComponent, movement(-750, 0, 0, 0)));
+        world.step();
+
+        expect(mock.sources.length).toBe(1);
+        expect(mock.sources[0]!.loop).toBeTrue();
+        expect(mock.gains[3]!.gain.value).toBeCloseTo(worldSoundAttenuation(750, true), 4);
+        expect(mock.panners[0]!.pan.value).toBeCloseTo(-SOUND_MAX_STEREO_PAN, 4);
+        expect(mock.filters[1]!.frequency.value).toBeCloseTo(worldSoundLowpassHz(750), 1);
+
+        // Player fires the same looping beam from a wing mount (+50u) -> overrides to full 1.0, centered, 18 kHz!
+        fakeNow += 16;
+        world.entities.set('player-beam', new Entity('player-beam')
+            .addComponent(BeamDataComponent, beamData)
+            .addComponent(SourceComponent, 'player')
+            .addComponent(MovementStateComponent, movement(50, 0, 0, 0)));
+        world.step();
+
+        expect(mock.sources.length).toBe(1);
+        expect(mock.gains[3]!.gain.value).toBeCloseTo(1, 4);
+        expect(mock.panners[0]!.pan.value).toBeCloseTo(0, 4);
+        expect(mock.filters[1]!.frequency.value).toBeCloseTo(SOUND_LOWPASS_MAX_HZ, 1);
+
+        // Player stops firing -> smoothly returns to the off-screen enemy beam's spatial mix
+        world.entities.delete('player-beam');
+        fakeNow += 16;
+        world.step();
+        expect(mock.gains[3]!.gain.value).toBeCloseTo(worldSoundAttenuation(750, true), 4);
+        expect(mock.panners[0]!.pan.value).toBeCloseTo(-SOUND_MAX_STEREO_PAN, 4);
+        expect(mock.filters[1]!.frequency.value).toBeCloseTo(worldSoundLowpassHz(750), 1);
+
+        world.removePlugin(SoundPlugin);
+    });
+
+    it('dynamically updates fallback non-WebAudio looping beam volume with non-player headroom and distance', async () => {
+        const play = jasmine.createSpy('play');
+        const stop = jasmine.createSpy('stop');
+        const fallbackSound = { volume: 1, play, stop };
+        const world = new World('fallback-looping-beam-spatial');
+        world.resources.set(GameDataResource, {
+            data: { Sound: { getCached: () => fallbackSound } },
+        } as never);
+        await world.addPlugin(SoundPlugin);
+        world.resources.set(VolumeResource, { volume: 0.8 });
+        world.entities.set('player', new Entity('player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(MovementStateComponent, movement(0, 0, 0, 0)));
+
+        const beamData = {
+            ...getDefaultBeamWeaponData(),
+            sound: 'nova:236',
+            loopSound: true,
+        };
+        const enemyBeam = new Entity('enemy-beam')
+            .addComponent(BeamDataComponent, beamData)
+            .addComponent(SourceComponent, 'enemy-ship')
+            .addComponent(MovementStateComponent, movement(750, 0, 0, 0));
+        world.entities.set('enemy-beam', enemyBeam);
+        world.step();
+
+        expect(play).toHaveBeenCalledTimes(1);
+        expect(fallbackSound.volume).toBeCloseTo(0.8 * worldSoundAttenuation(750, true), 4);
+
+        // Enemy moves further off-screen to 1200u -> fallback volume smoothly updates down
+        enemyBeam.components.get(MovementStateComponent)!.position = new Position(1_200, 0);
+        world.step();
+        expect(fallbackSound.volume).toBeCloseTo(0.8 * worldSoundAttenuation(1_200, true), 4);
 
         world.removePlugin(SoundPlugin);
     });

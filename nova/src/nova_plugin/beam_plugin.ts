@@ -342,11 +342,13 @@ class BeamWeaponEntry extends WeaponEntry {
         if (this.data.sound
             && (!shot || shot.fastForwardMs <= 250)
             && this.shouldEmitWeaponSound(source ?? owner, shot.createdAt)) {
+            const emitterSource = source ?? owner;
             SoundEvent.emit(this.emit, {
                 id: this.data.sound,
                 loop: this.data.loopSound,
                 position,
                 ...(_sourceVelocity ? { velocity: _sourceVelocity } : {}),
+                ...(emitterSource ? { source: emitterSource } : {}),
             });
         }
         return beam;
