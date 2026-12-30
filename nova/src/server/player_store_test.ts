@@ -1295,4 +1295,87 @@ describe('SQLite WAL persistence', () => {
             await fs.rm(directory, { recursive: true, force: true });
         }
     });
+
+    it('handles concurrent multi-pilot SQLite saves, indexed realm directory ordering, and snapshot immutability', async () => {
+        const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'novajs-sqlite-concurrent-'));
+        const filePath = path.join(directory, 'players.sqlite');
+        const store = new PlayerStore(filePath);
+        try {
+            await store.ready;
+            const ship: EncodedEntity = {
+                name: 'bench-ship',
+                components: [['ShipComponent', { id: 'nova:128' }]],
+            };
+
+            // Seed concurrent saves across story and ffa_mega realms
+            await Promise.all([
+                store.save('ffa-low', { ...stateFor(1), pilotName: 'Low', gameMode: 'ffa_mega', credits: 15_000, kills: 1 }, ship),
+                store.save('ffa-top', { ...stateFor(1), pilotName: 'Top', gameMode: 'ffa_mega', credits: 250_000, kills: 12 }, ship),
+                store.save('ffa-mid', { ...stateFor(1), pilotName: 'Mid', gameMode: 'ffa_mega', credits: 90_000, kills: 5 }, ship),
+                store.save('story-rich', { ...stateFor(1), pilotName: 'StoryRich', gameMode: 'story', credits: 999_000, kills: 30 }, ship),
+            ]);
+
+            await store.archiveSnapshot('ffa-top', { ...stateFor(2), credits: 250_000, gameMode: 'ffa_mega' }, ship, 'landing');
+            // Mutating returned snapshot must never corrupt internal stored snapshots
+            const readSnaps = await store.getSnapshots('ffa-top');
+            readSnaps[0]!.state.credits = 1;
+            if (readSnaps[0]!.ship) {
+                readSnaps[0]!.ship.name = 'mutated';
+            }
+
+            // Concurrent combat + flight saves across multiple pilots
+            store.saveCombatResources('ffa-low', { shipId: 'nova:128', fuel: 250, ammo: {}, revision: 1 }, 120_000, undefined, undefined, 'ffa_mega', undefined, 40, 2, undefined, 9);
+            await Promise.all([
+                store.saveFlightState('ffa-top', { ...stateFor(5), pilotName: 'Top', gameMode: 'ffa_mega', credits: 250_000, kills: 12 }),
+                store.saveFlightState('ffa-mid', { ...stateFor(5), pilotName: 'Mid', gameMode: 'ffa_mega', credits: 90_000, kills: 5 }),
+            ]);
+
+            // Indexed directory returns ffa_mega pilots ordered by credits DESC (Low moved to #2!)
+            const ffaSummary = await store.getAllPilotsSummary('ffa_mega');
+            expect(ffaSummary.map(p => p.pilotName)).toEqual(['Top', 'Low', 'Mid']);
+            expect(ffaSummary.map(p => p.credits)).toEqual([250_000, 120_000, 90_000]);
+
+            // Verify stored snapshot remained uncorrupted across repeated flight saves
+            const intactSnaps = await store.getSnapshots('ffa-top');
+            expect(intactSnaps[0]!.state.credits).toBe(250_000);
+            expect(intactSnaps[0]!.ship?.name).toBe('bench-ship');
+
+            // Flush and verify SQLite idx_players_realm_credits index & persisted ordering match
+            await store.flush();
+            await store.close();
+
+            const verifyDb = new Database(filePath, { readonly: true });
+            try {
+                const plan = verifyDb
+                    .query<{ detail: string }>(
+                        'EXPLAIN QUERY PLAN SELECT public_id, pilot_name, credits FROM players WHERE realm_mode = ? ORDER BY credits DESC LIMIT 2',
+                    )
+                    .all('ffa_mega')
+                    .map(r => r.detail)
+                    .join(' ');
+                expect(plan).toContain('idx_players_realm_credits');
+                const topDb = verifyDb
+                    .query<{ public_id: string; pilot_name: string; credits: number }>(
+                        'SELECT public_id, pilot_name, credits FROM players WHERE realm_mode = ? ORDER BY credits DESC LIMIT 2',
+                    )
+                    .all('ffa_mega');
+                expect(topDb.map(r => r.pilot_name)).toEqual(['Top', 'Low']);
+                expect(topDb.map(r => r.credits)).toEqual([250_000, 120_000]);
+                expect(topDb[0]!.public_id).toBe(publicPilotId('ffa-top'));
+            } finally {
+                verifyDb.close();
+            }
+
+            // Reopen fresh store and verify all concurrent writes persisted cleanly
+            const reopened = new PlayerStore(filePath);
+            await reopened.ready;
+            expect((await reopened.get('ffa-low'))?.credits).toBe(120_000);
+            expect((await reopened.get('ffa-low'))?.kills).toBe(9);
+            expect((await reopened.getAllPilotsSummary('ffa_mega')).map(p => p.pilotName)).toEqual(['Top', 'Low', 'Mid']);
+            await reopened.close();
+        } finally {
+            await store.close();
+            await fs.rm(directory, { recursive: true, force: true });
+        }
+    });
 });

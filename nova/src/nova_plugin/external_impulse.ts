@@ -10,8 +10,8 @@ import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
 import { MovementDriverComponent, MovementState, MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { suspendInputPredictionWhen } from 'nova_ecs/plugins/input_prediction';
 import {
-    Communicator, CommunicatorResource, InboundMultiplayerPhase, MultiplayerData,
-    MultiplayerPhase, replicationPolicies, ServerClockOffsetResource,
+    Communicator, CommunicatorResource, excludeFromStateHash, InboundMultiplayerPhase,
+    MultiplayerData, MultiplayerPhase, replicationPolicies, ServerClockOffsetResource,
 } from 'nova_ecs/plugins/multiplayer_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { Resource } from 'nova_ecs/resource';
@@ -50,7 +50,17 @@ export const ExternalImpulseComponent =
 replicationPolicies.register(ExternalImpulseComponent, {
     codec: ExternalImpulse,
     authority: 'server',
+    // ExternalImpulse is only consumed by the owning client on the legacy
+    // owner-authored pose path; observers never apply it and receive the
+    // resulting velocity via MovementState, so never broadcast it to observers.
+    projectStateForPeer: (encoded, { owner, recipient }) => (
+        recipient === owner ? encoded : undefined
+    ),
+    filterDeltaForPeer: (delta, { owner, recipient }) => (
+        recipient === owner ? delta : undefined
+    ),
 });
+excludeFromStateHash(ExternalImpulseComponent.name);
 
 /** Called only by server gameplay, with its current movement draft. */
 export function authorExternalImpulse(

@@ -31,6 +31,49 @@ export class CommunicatorServer implements Communicator {
 
         // Handle messages from the channel
         channel.message.subscribe(({ message: commMessage, source }) => {
+            // Fast path for the 99.9% hot-path client -> server message shape,
+            // avoiding per-packet io-ts union/intersection combinator overhead.
+            if (commMessage && typeof commMessage === 'object' && !Array.isArray(commMessage)) {
+                const raw = commMessage as Record<string, unknown>;
+                if (
+                    raw.type === MessageType.message
+                    && 'message' in raw
+                    && (raw.source === undefined || typeof raw.source === 'string')
+                ) {
+                    const dest = raw.destination;
+                    if (dest === undefined) {
+                        this.messages.next({ message: raw.message, source });
+                        return;
+                    }
+                    if (typeof dest === 'string') {
+                        if (dest === this.uuid) {
+                            this.messages.next({ message: raw.message, source });
+                        }
+                        return;
+                    }
+                    if (Array.isArray(dest)) {
+                        let validStrings = true;
+                        let targetsServer = false;
+                        for (let i = 0; i < dest.length; i++) {
+                            const entry = dest[i];
+                            if (typeof entry !== 'string') {
+                                validStrings = false;
+                                break;
+                            }
+                            if (entry === this.uuid) {
+                                targetsServer = true;
+                            }
+                        }
+                        if (validStrings) {
+                            if (targetsServer) {
+                                this.messages.next({ message: raw.message, source });
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+
             const maybeMessage = CommunicatorMessage.decode(commMessage);
             if (isLeft(maybeMessage)) {
                 console.warn(`Failed to decode message from ${source}`);

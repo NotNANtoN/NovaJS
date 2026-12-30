@@ -113,4 +113,26 @@ describe('CommunicatorServer security & hot-path', () => {
         expect(channel.clientsGetterCalls).toBe(baselineGetterCalls);
         expect(channel.sent.length).toBe(3);
     });
+
+    it('rejects malformed MessageType.message envelopes with non-string source', () => {
+        const channel = new MockChannelServer();
+        const server = new CommunicatorServer(channel);
+        const serverInbox: Array<{ source: string; message: unknown }> = [];
+        server.messages.subscribe(m => serverInbox.push(m));
+        const warnSpy = spyOn(console, 'warn');
+
+        channel.connect('alice');
+        channel.message.next({
+            source: 'alice',
+            message: {
+                type: MessageType.message,
+                source: 12345,
+                destination: 'server',
+                message: { forged: true },
+            },
+        });
+
+        expect(serverInbox).toEqual([]);
+        expect(warnSpy).toHaveBeenCalled();
+    });
 });

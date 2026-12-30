@@ -5,7 +5,7 @@ import { Vector } from 'nova_ecs/datatypes/vector';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
-import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
+import { MovementDriverComponent, MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { Query } from 'nova_ecs/query';
@@ -404,8 +404,13 @@ export const MegaSystemGravityAndSwarmSystem = new System({
                 const dvy = ay * dt;
                 if (mp && mp.owner !== 'server') {
                     const shipEnt = entities.get(shipUuid);
-                    if (shipEnt) {
+                    // Input-predicted human ships (server MovementDriverComponent)
+                    // reconcile velocity directly via compact binary inputAcks,
+                    // avoiding 60Hz ExternalImpulse JSON queue accumulation.
+                    if (shipEnt && !shipEnt.components.has(MovementDriverComponent)) {
                         authorExternalImpulse(shipEnt, mov, mp.owner, time.time, dvx, dvy);
+                    } else {
+                        mov.velocity = new Vector(mov.velocity.x + dvx, mov.velocity.y + dvy);
                     }
                 } else {
                     mov.velocity = new Vector(mov.velocity.x + dvx, mov.velocity.y + dvy);

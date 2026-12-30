@@ -124,6 +124,32 @@ describe('MultiRoomCommunicator', () => {
         expect((server as any).roomPeers.has('allowed-room')).toBeFalse();
     });
 
+    it('dispatches messages in O(1) across many rooms and logs invalid payloads only once', () => {
+        const receivedByRoom = new Map<string, number>();
+        const rooms = ['room-a', 'room-b', 'room-c', 'room-d', 'room-e'];
+        for (const name of rooms) {
+            const sr = server.join(name);
+            receivedByRoom.set(name, 0);
+            sr.messages.subscribe(() => {
+                receivedByRoom.set(name, (receivedByRoom.get(name) ?? 0) + 1);
+            });
+        }
+        const c1RoomB = r1.join('room-b');
+        c1RoomB.sendMessage({ ping: 1 });
+        expect(receivedByRoom.get('room-b')).toBe(1);
+        expect(receivedByRoom.get('room-a')).toBe(0);
+        expect(receivedByRoom.get('room-e')).toBe(0);
+
+        const warnSpy = spyOn(console, 'warn');
+        serverCommunicator.messages.next({ source: c1.uuid!, message: { bad: 123 } });
+        // Single shared decoder warns once even with 5 active rooms.
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+
+        server.leave('room-b');
+        c1RoomB.sendMessage({ ping: 2 });
+        expect(receivedByRoom.get('room-b')).toBe(1);
+    });
+
     xit('peer joins its rooms when it connects', () => {
         const serverRoom1 = server.join('room1');
         const r1Room1 = r1.join('room1');
