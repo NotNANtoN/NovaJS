@@ -13,10 +13,12 @@ import {
     conquestStationBonusPercent,
     getPlanetHangarInventory,
     getRareMaterialProfile,
+    HangarLedgerRow,
     isSpaceStationStellar,
     PlanetHangarEntry,
     RARE_MATERIAL_PROFILES,
     removePlanetHangarTons,
+    summarizeAllPlanetHangars,
     summarizeOtherPlanetHangars,
 } from '../nova_plugin/conquest_cargo';
 import { getMegaHubSpec } from '../nova_plugin/mega_system_hubs';
@@ -243,7 +245,7 @@ export class HangarInfoDialog extends ClassicDialog<HangarInfoInput> {
                     id: 'done',
                     label: 'Done',
                     width: 64,
-                    position: { x: 182, y: 210 },
+                    position: { x: 182, y: 238 },
                     isDefault: true,
                     isCancel: true,
                 },
@@ -299,18 +301,25 @@ export class HangarInfoDialog extends ClassicDialog<HangarInfoInput> {
 }
 
 const HANGAR_PAGE_SIZE = 6;
+const HANGAR_LEDGER_PAGE_SIZE = 5;
+
+export type HangarViewMode = 'local' | 'ledger';
 
 /**
  * Physical Per-Planet Hangar Storage showcase built on retail PICT 8507 (614×537):
- * left column shows stored rare materials with crisp artwork thumbnails, while
- * the right side features a HUGE animated 3D hero showcase of the selected item
- * plus its intuitive role tag, origin, and capped discount rules.
+ * supports switching cleanly between current-port storage (thumbnails + 3D hero
+ * showcase + selling) and a compact All-Ports Hangar Ledger showing vaulted rare
+ * materials and ready fabrication discounts across all hubs.
  */
 export class HangarDialog extends Menu<Entity> {
     private planetData?: PlanetData;
+    private viewMode: HangarViewMode = 'local';
     private selectedIndex = 0;
     private scrollOffset = 0;
+    private ledgerSelectedIndex = 0;
+    private ledgerScrollOffset = 0;
     private entries: PlanetHangarEntry[] = [];
+    private ledgerRows: HangarLedgerRow[] = [];
     private busy = false;
     private statusMessage = '';
     private previewSeq = 0;
@@ -321,6 +330,7 @@ export class HangarDialog extends Menu<Entity> {
     private readonly customCanvasTextures = new Map<string, PIXI.Texture>();
 
     private readonly infoDialog: HangarInfoDialog;
+    private readonly tabContainer = new PIXI.Container();
     private readonly listContainer = new PIXI.Container();
     private readonly heroContainer = new PIXI.Container();
     private readonly titleText = new PIXI.Text({
@@ -349,22 +359,29 @@ export class HangarDialog extends Menu<Entity> {
         this.titleText.position.set(0, -254);
         this.container.addChild(this.titleText);
 
-        this.headerText = addMaskedText(this.container, -290, -231, 580, 20, {
+        this.headerText = addMaskedText(this.container, -290, -231, 380, 20, {
             ...CLASSIC_MAC_FONT,
             fontSize: 10,
             fill: 0xb8b8b8,
-            align: 'center',
+            align: 'left',
         });
 
+        this.tabContainer.position.set(98, -236);
         this.listContainer.position.set(-290, -204);
         this.listContainer.eventMode = 'static';
-        this.listContainer.hitArea = new PIXI.Rectangle(0, 0, 290, 336);
+        this.listContainer.hitArea = new PIXI.Rectangle(0, 0, 580, 336);
         this.listContainer.on('wheel', (event: PIXI.FederatedWheelEvent) => {
+            const delta = event.deltaY > 0 ? 1 : -1;
+            if (this.viewMode === 'ledger') {
+                if (this.ledgerRows.length <= HANGAR_LEDGER_PAGE_SIZE) return;
+                this.scrollLedgerBy(delta);
+                return;
+            }
             if (this.entries.length <= HANGAR_PAGE_SIZE) return;
-            this.scrollBy(event.deltaY > 0 ? 1 : -1);
+            this.scrollBy(delta);
         });
         this.heroContainer.position.set(10, -204);
-        this.container.addChild(this.listContainer, this.heroContainer);
+        this.container.addChild(this.tabContainer, this.listContainer, this.heroContainer);
 
         // Divider strip status line
         this.statusText = addMaskedText(this.container, -290, 147, 580, 18, {
@@ -385,11 +402,11 @@ export class HangarDialog extends Menu<Entity> {
             lineHeight: 15,
         }, `COLLECTIBLE ROLES\n${legendText}`);
 
-        // Bottom-right metal button strip (non-overlapping inside PICT 8507)
-        this.infoBtn = new Button(gameData, 'Info', 42, { x: -24, y: 210 });
-        this.sellOneBtn = new Button(gameData, 'Sell 1t', 52, { x: 52, y: 210 });
-        this.sellAllBtn = new Button(gameData, 'Sell All', 52, { x: 138, y: 210 });
-        this.doneBtn = new Button(gameData, 'Done', 42, { x: 224, y: 210 });
+        // Bottom-right metal button strip (vertically centered inside PICT 8507's steel deck)
+        this.infoBtn = new Button(gameData, 'Info', 42, { x: -24, y: 238 });
+        this.sellOneBtn = new Button(gameData, 'Sell 1t', 52, { x: 52, y: 238 });
+        this.sellAllBtn = new Button(gameData, 'Sell All', 52, { x: 138, y: 238 });
+        this.doneBtn = new Button(gameData, 'Done', 42, { x: 224, y: 238 });
 
         this.infoBtn.click.subscribe(() => void this.openSelectedInfo());
         this.sellOneBtn.click.subscribe(() => void this.sellSelected(1));
@@ -405,6 +422,8 @@ export class HangarDialog extends Menu<Entity> {
         this.controls.controls = {
             up: () => this.moveSelection(-1),
             down: () => this.moveSelection(1),
+            left: () => this.setViewMode('local'),
+            right: () => this.setViewMode('ledger'),
             properties: () => void this.openSelectedInfo(),
             depart: () => this.done(),
         };
@@ -414,12 +433,27 @@ export class HangarDialog extends Menu<Entity> {
         this.planetData = planetData;
     }
 
+    getViewMode(): HangarViewMode {
+        return this.viewMode;
+    }
+
+    setViewMode(mode: HangarViewMode): void {
+        if (this.busy || this.viewMode === mode) return;
+        this.viewMode = mode;
+        this.statusMessage = '';
+        playSpaceportSound(this.gameData, 'nova:152');
+        this.renderInventory();
+    }
+
     override async show(input: Entity): Promise<Entity> {
         await this.buildPromise;
         this.setInput(input);
+        this.viewMode = 'local';
         this.statusMessage = '';
         this.selectedIndex = 0;
         this.scrollOffset = 0;
+        this.ledgerSelectedIndex = 0;
+        this.ledgerScrollOffset = 0;
         this.renderInventory();
         try {
             return await super.show(input);
@@ -481,7 +515,38 @@ export class HangarDialog extends Menu<Entity> {
         this.renderInventory();
     }
 
+    private clampLedgerScrollToSelection(): void {
+        const maxOffset = Math.max(0, this.ledgerRows.length - HANGAR_LEDGER_PAGE_SIZE);
+        if (this.ledgerSelectedIndex < this.ledgerScrollOffset) {
+            this.ledgerScrollOffset = this.ledgerSelectedIndex;
+        } else if (this.ledgerSelectedIndex >= this.ledgerScrollOffset + HANGAR_LEDGER_PAGE_SIZE) {
+            this.ledgerScrollOffset = this.ledgerSelectedIndex - HANGAR_LEDGER_PAGE_SIZE + 1;
+        }
+        this.ledgerScrollOffset = Math.max(0, Math.min(maxOffset, this.ledgerScrollOffset));
+    }
+
+    private scrollLedgerBy(delta: number): void {
+        const maxOffset = Math.max(0, this.ledgerRows.length - HANGAR_LEDGER_PAGE_SIZE);
+        const next = Math.max(0, Math.min(maxOffset, this.ledgerScrollOffset + delta));
+        if (next === this.ledgerScrollOffset) return;
+        this.ledgerScrollOffset = next;
+        if (this.ledgerSelectedIndex < this.ledgerScrollOffset) {
+            this.ledgerSelectedIndex = this.ledgerScrollOffset;
+        } else if (this.ledgerSelectedIndex >= this.ledgerScrollOffset + HANGAR_LEDGER_PAGE_SIZE) {
+            this.ledgerSelectedIndex = this.ledgerScrollOffset + HANGAR_LEDGER_PAGE_SIZE - 1;
+        }
+        this.renderInventory();
+    }
+
     private moveSelection(delta: number): void {
+        if (this.viewMode === 'ledger') {
+            if (this.ledgerRows.length === 0) return;
+            this.ledgerSelectedIndex =
+                (this.ledgerSelectedIndex + delta + this.ledgerRows.length) % this.ledgerRows.length;
+            this.clampLedgerScrollToSelection();
+            this.renderInventory();
+            return;
+        }
         if (this.entries.length === 0) return;
         this.selectedIndex = (this.selectedIndex + delta + this.entries.length) % this.entries.length;
         this.clampScrollToSelection();
@@ -501,6 +566,243 @@ export class HangarDialog extends Menu<Entity> {
         }
     }
 
+    private renderTabs(localTons: number, ledgerPortCount: number): void {
+        this.clearChildrenDestroy(this.tabContainer);
+        const tabWidth = 96;
+        const tabHeight = 22;
+        const specs: ReadonlyArray<{ mode: HangarViewMode; label: string; x: number }> = [
+            { mode: 'local', label: `This Port (${localTons}t)`, x: 0 },
+            { mode: 'ledger', label: `All Ports (${ledgerPortCount})`, x: tabWidth },
+        ];
+        for (const spec of specs) {
+            const active = this.viewMode === spec.mode;
+            const tab = new PIXI.Container();
+            tab.position.set(spec.x, 0);
+            tab.eventMode = 'static';
+            tab.cursor = 'pointer';
+
+            const bg = new PIXI.Graphics()
+                .rect(0, 0, tabWidth, tabHeight)
+                .fill({ color: active ? 0x262b33 : 0x090a0c, alpha: 0.96 })
+                .stroke({ color: active ? 0x9ca3af : 0x4b525c, width: 1 });
+            tab.addChild(bg);
+
+            const label = new PIXI.Text({
+                text: spec.label,
+                style: {
+                    ...CLASSIC_MAC_FONT,
+                    fontSize: 9.5,
+                    fontWeight: active ? 'bold' : 'normal',
+                    fill: active ? 0xffffff : 0x9a9fa8,
+                },
+            });
+            label.anchor.set(0.5);
+            label.position.set(tabWidth / 2, tabHeight / 2);
+            tab.addChild(label);
+
+            tab.on('pointertap', () => this.setViewMode(spec.mode));
+            this.tabContainer.addChild(tab);
+        }
+    }
+
+    private renderLedgerView(planetName: string, credits: number): void {
+        const totalVaultTons = this.ledgerRows.reduce((sum, r) => sum + r.totalTons, 0);
+        const totalVaultCredits = this.ledgerRows.reduce((sum, r) => sum + r.estimatedCredits, 0);
+        const hubWord = this.ledgerRows.length === 1 ? 'hub' : 'hubs';
+
+        this.titleText.text = `${planetName} — Hangar Storage`;
+        this.headerText.text = `Credits: ${formatPrice(Math.floor(credits))}   •   All Ports: ${totalVaultTons}t across ${this.ledgerRows.length} ${hubWord}`;
+        this.statusText.text = this.ledgerRows.length > 0
+            ? `Total Vault Value: ~${formatPrice(totalVaultCredits)}   •   Click 'This Port' to inspect or sell ${planetName} items.`
+            : `No rare collectibles vaulted across any port yet.`;
+        this.statusText.style.fill = 0xd4d4d8;
+
+        this.infoBtn.state = 'grey';
+        this.sellOneBtn.state = 'grey';
+        this.sellAllBtn.state = 'grey';
+
+        if (this.ledgerRows.length === 0) {
+            const emptyBox = new PIXI.Graphics()
+                .rect(0, 0, 580, 326)
+                .fill({ color: 0x060608, alpha: 0.92 })
+                .stroke({ color: 0x3b4048, width: 1 });
+            this.listContainer.addChild(emptyBox);
+            const emptyText = new PIXI.Text({
+                text: `No rare collectibles stored at any port yet.\n\nMine comets, Mercury, Charon, outer dwarf planets, or combat salvage —\nrare drops auto-store at whichever port you land on.`,
+                style: {
+                    ...CLASSIC_MAC_FONT,
+                    fontSize: 10,
+                    fill: 0xb8b8b8,
+                    lineHeight: 17,
+                    align: 'center',
+                    wordWrap: true,
+                    wordWrapWidth: 500,
+                },
+            });
+            emptyText.anchor.set(0.5);
+            emptyText.position.set(290, 160);
+            this.listContainer.addChild(emptyText);
+            return;
+        }
+
+        // Crisp column header strip
+        const headerRule = new PIXI.Graphics()
+            .moveTo(0, 20)
+            .lineTo(580, 20)
+            .stroke({ color: 0x2f333a, width: 1 });
+        this.listContainer.addChild(headerRule);
+
+        const colHeaders: ReadonlyArray<{ text: string; x: number }> = [
+            { text: 'PORT', x: 10 },
+            { text: 'STORED MATERIALS', x: 120 },
+            { text: 'DISCOUNTS READY', x: 396 },
+        ];
+        for (const col of colHeaders) {
+            const t = new PIXI.Text({
+                text: col.text,
+                style: {
+                    ...CLASSIC_MAC_FONT,
+                    fontSize: 8.5,
+                    fontWeight: 'bold',
+                    fill: 0xb0b6c0,
+                },
+            });
+            t.position.set(col.x, 4);
+            this.listContainer.addChild(t);
+        }
+
+        this.ledgerSelectedIndex = Math.max(0, Math.min(this.ledgerRows.length - 1, this.ledgerSelectedIndex));
+        this.clampLedgerScrollToSelection();
+        const hasPagination = this.ledgerRows.length > HANGAR_LEDGER_PAGE_SIZE;
+        const rowHeight = hasPagination ? 51 : 54;
+        const rowGap = 6;
+        const startY = 27;
+        const visibleCount = Math.min(HANGAR_LEDGER_PAGE_SIZE, this.ledgerRows.length - this.ledgerScrollOffset);
+
+        for (let slot = 0; slot < visibleCount; slot++) {
+            const idx = this.ledgerScrollOffset + slot;
+            const entry = this.ledgerRows[idx]!;
+            const isSelected = idx === this.ledgerSelectedIndex;
+            const y = startY + slot * (rowHeight + rowGap);
+
+            const row = new PIXI.Container();
+            row.position.set(0, y);
+            row.eventMode = 'static';
+            row.cursor = 'pointer';
+
+            const bg = new PIXI.Graphics()
+                .rect(0, 0, 580, rowHeight)
+                .fill({
+                    color: isSelected ? 0x161a20 : 0x090a0c,
+                    alpha: isSelected ? 0.96 : 0.90,
+                })
+                .stroke({
+                    color: isSelected ? 0x8a93a2 : 0x2f333a,
+                    width: 1,
+                });
+            row.addChild(bg);
+
+            const portLabel = entry.isCurrentPort ? `${entry.planetName} (Here)` : entry.planetName;
+            addMaskedText(row, 10, 9, 104, 18, {
+                ...CLASSIC_MAC_FONT,
+                fontSize: 10,
+                fontWeight: entry.isCurrentPort || isSelected ? 'bold' : 'normal',
+                fill: entry.isCurrentPort ? 0xffffff : 0xe4e4e7,
+            }, portLabel);
+
+            const tonsText = new PIXI.Text({
+                text: `${entry.totalTons}t`,
+                style: {
+                    ...CLASSIC_MAC_FONT,
+                    fontSize: 9,
+                    fill: 0x9a9fa8,
+                },
+            });
+            tonsText.position.set(10, 29);
+            row.addChild(tonsText);
+
+            const materialsSummary = entry.items
+                .map(it => {
+                    const sym = it.profile?.symbol;
+                    const shortName = it.commodity
+                        .replace('Superconducting Lattice', 'Lattice')
+                        .replace('Platinum-Group Metals', 'Platinum-Group')
+                        .replace('Helium-3 Isotope', 'Helium-3');
+                    return sym ? `${it.tons}t ${sym} ${shortName}` : `${it.tons}t ${shortName}`;
+                })
+                .join(', ');
+            addMaskedText(row, 120, 9, 266, rowHeight - 14, {
+                ...CLASSIC_MAC_FONT,
+                fontSize: 9.5,
+                fill: 0xd4d4d8,
+                lineHeight: 14,
+            }, materialsSummary);
+
+            const discountText = entry.readyDiscounts.length > 0
+                ? `Ready: ${entry.readyDiscounts.slice(0, 2).join(', ')}${entry.readyDiscounts.length > 2 ? ` +${entry.readyDiscounts.length - 2}` : ''}`
+                : (entry.partialDiscounts.length > 0
+                    ? `Needs more: ${entry.partialDiscounts[0]}`
+                    : 'Vaulted');
+            addMaskedText(row, 396, 11, 174, rowHeight - 16, {
+                ...CLASSIC_MAC_FONT,
+                fontSize: 9.5,
+                fill: entry.readyDiscounts.length > 0 ? 0xe8e2cc : 0x9a9fa8,
+                lineHeight: 14,
+            }, discountText);
+
+            row.on('pointertap', () => {
+                if (this.busy) return;
+                if (entry.isCurrentPort && this.ledgerSelectedIndex === idx) {
+                    this.setViewMode('local');
+                    return;
+                }
+                this.ledgerSelectedIndex = idx;
+                this.renderInventory();
+            });
+            this.listContainer.addChild(row);
+        }
+
+        if (hasPagination) {
+            const pagerY = startY + visibleCount * (rowHeight + rowGap) + 2;
+            const rangeStart = this.ledgerScrollOffset + 1;
+            const rangeEnd = this.ledgerScrollOffset + visibleCount;
+            const canPrev = this.ledgerScrollOffset > 0;
+            const canNext = this.ledgerScrollOffset + HANGAR_LEDGER_PAGE_SIZE < this.ledgerRows.length;
+
+            const makePagerBtn = (text: string, x: number, enabled: boolean, delta: number) => {
+                const btn = new PIXI.Text({
+                    text,
+                    style: {
+                        ...CLASSIC_MAC_FONT,
+                        fontSize: 9,
+                        fontWeight: 'bold',
+                        fill: enabled ? 0xe8df7a : 0x525864,
+                    },
+                });
+                btn.position.set(x, pagerY);
+                if (enabled) {
+                    btn.eventMode = 'static';
+                    btn.cursor = 'pointer';
+                    btn.on('pointertap', () => this.scrollLedgerBy(delta));
+                }
+                this.listContainer.addChild(btn);
+            };
+            makePagerBtn('▲ Prev', 4, canPrev, -HANGAR_LEDGER_PAGE_SIZE);
+            const countText = new PIXI.Text({
+                text: `${rangeStart}–${rangeEnd} of ${this.ledgerRows.length} ports`,
+                style: {
+                    ...CLASSIC_MAC_FONT,
+                    fontSize: 9,
+                    fill: 0x9a9fa8,
+                },
+            });
+            countText.anchor.set(0.5, 0);
+            countText.position.set(290, pagerY);
+            this.listContainer.addChild(countText);
+            makePagerBtn('Next ▼', 532, canNext, HANGAR_LEDGER_PAGE_SIZE);
+        }
+    }
+
     private renderInventory(): void {
         this.clearChildrenDestroy(this.listContainer);
         this.clearChildrenDestroy(this.heroContainer);
@@ -513,13 +815,36 @@ export class HangarDialog extends Menu<Entity> {
         const isStation = isSpaceStationStellar(this.planetData);
         const stationPct = conquestStationBonusPercent(Boolean(playerState && isFfaMegaMode(playerState)));
         const stationBonus = isStation ? (1 + stationPct / 100) : 1;
+        const resolvePortName = (id: string) =>
+            getMegaHubSpec(id)?.name ?? this.gameData.data.Planet.getCached(id)?.name ?? id;
 
         this.entries = getPlanetHangarInventory(playerState?.planetHangar, planetId);
         const totalTons = this.entries.reduce((sum, e) => sum + e.tons, 0);
+        this.ledgerRows = summarizeAllPlanetHangars(
+            playerState?.planetHangar,
+            planetId,
+            resolvePortName,
+            {
+                isStationPort: id => {
+                    const cached = this.gameData.data.Planet.getCached(id);
+                    if (cached) return isSpaceStationStellar(cached);
+                    const hub = getMegaHubSpec(id);
+                    return Boolean(hub?.isStation);
+                },
+                stationBonusPercent: stationPct,
+            },
+        );
+        this.renderTabs(totalTons, this.ledgerRows.length);
+
+        if (this.viewMode === 'ledger') {
+            this.renderLedgerView(planetName, playerState?.credits ?? 0);
+            return;
+        }
+
         const otherHangars = summarizeOtherPlanetHangars(
             playerState?.planetHangar,
             planetId,
-            id => getMegaHubSpec(id)?.name ?? this.gameData.data.Planet.getCached(id)?.name ?? id,
+            resolvePortName,
         );
         const otherSummaryCompact = otherHangars.length > 0
             ? otherHangars.slice(0, 3).map(h => {
@@ -785,6 +1110,7 @@ export class HangarDialog extends Menu<Entity> {
     }
 
     private async openSelectedInfo(): Promise<void> {
+        if (this.viewMode !== 'local') return;
         const entry = this.selectedEntry();
         if (!entry || this.busy) return;
         this.suspendControls();
@@ -810,6 +1136,7 @@ export class HangarDialog extends Menu<Entity> {
     }
 
     private async sellSelected(quantity: number | undefined): Promise<void> {
+        if (this.viewMode !== 'local') return;
         const entry = this.selectedEntry();
         const playerState = this.input?.components.get(PlayerStateComponent);
         const planetId = this.planetData?.id ?? playerState?.lastLandedPlanet;

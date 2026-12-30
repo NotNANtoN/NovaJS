@@ -16,6 +16,7 @@ import { ClassicDialog } from './classic_dialog';
 import { COMMS_SCROLLBAR_THUMB_COLOR, Comms } from './comms_panel';
 import { GAMBLE_BUTTON_LAYOUT, GambleDialog } from './gamble_dialog';
 import { HangarDialog } from './hangar_dialog';
+import { summarizeAllPlanetHangars } from '../nova_plugin/conquest_cargo';
 import { HIRE_BACKGROUND, HIRE_ESCORT_BUTTON_LAYOUT, HireEscortDialog } from './hire_escort_dialog';
 import { ItemGrid } from './item_grid';
 import { formatPrice } from './outfitter';
@@ -228,6 +229,89 @@ describe('HangarDialog pagination beyond 6 collectibles', () => {
         expect((hangar as any).selectedIndex).toBe(7);
         expect((hangar as any).scrollOffset).toBe(2);
         hangar.destroy();
+        expect(hangar.container.destroyed).toBeTrue();
+    });
+
+    it('switches cleanly between This Port and All Ports Ledger views with ready discounts and disabled sell buttons', async () => {
+        const gameData = stubGameData();
+        spyOn(PIXI.CanvasTextMetrics, 'measureText').and.returnValue({ width: 50, height: 12 } as any);
+
+        const hangar = new HangarDialog(gameData as any, EMPTY);
+        const earth = { ...getDefaultPlanetData(), id: 'nova:128', name: 'Earth' };
+        hangar.setPlanetData(earth);
+
+        const state = createInitialPlayerState();
+        state.gameMode = 'ffa_mega';
+        state.credits = 485_000;
+        state.lastLandedPlanet = 'nova:128';
+        state.planetHangar = {
+            'nova:128': {
+                'Metallic Hydrogen': 3,
+                'Superconducting Lattice': 2,
+                'Helium-3 Isotope': 4,
+            },
+            'conquest:sol_mars': {
+                'Platinum-Group Metals': 2,
+                'Salvage Core': 1,
+            },
+            'nova:160': {
+                'Exotic Matter': 1,
+                'Metallic Hydrogen': 2,
+                'Helium-3 Isotope': 5,
+            },
+        };
+        const player = new Entity('pilot-ledger').addComponent(PlayerStateComponent, state);
+
+        const summary = summarizeAllPlanetHangars(
+            state.planetHangar,
+            'nova:128',
+            id => id === 'nova:128' ? 'Earth' : id === 'nova:160' ? 'Europa' : 'Mars',
+            { isStationPort: id => id === 'nova:160', stationBonusPercent: 25 },
+        );
+        expect(summary.length).toBe(3);
+        expect(summary[0]!.planetName).toBe('Earth');
+        expect(summary[0]!.isCurrentPort).toBeTrue();
+        expect(summary[0]!.totalTons).toBe(9);
+        expect(summary[0]!.readyDiscounts).toContain('Heavy Warships');
+        expect(summary[0]!.readyDiscounts).toContain('Speed & Energy');
+        expect(summary[0]!.partialDiscounts.some(p => p.includes('2/3t'))).toBeTrue();
+        expect(summary[1]!.planetName).toBe('Europa');
+        expect(summary[1]!.totalTons).toBe(8);
+
+        const showPromise = hangar.show(player);
+        try {
+            await new Promise(r => setTimeout(r, 15));
+
+            expect(hangar.getViewMode()).toBe('local');
+            expect((hangar as any).infoBtn.state).toBe('normal');
+            expect((hangar as any).sellOneBtn.state).toBe('normal');
+            expect((hangar as any).doneBtn.container.position.y).toBe(238);
+
+            // Switch to All Ports Ledger view
+            hangar.setViewMode('ledger');
+            expect(hangar.getViewMode()).toBe('ledger');
+            expect((hangar as any).infoBtn.state).toBe('grey');
+            expect((hangar as any).sellOneBtn.state).toBe('grey');
+            expect((hangar as any).sellAllBtn.state).toBe('grey');
+            expect((hangar as any).doneBtn.state).toBe('normal');
+            expect((hangar as any).headerText.text).toContain('All Ports: 20t across 3 hubs');
+            expect((hangar as any).statusText.text).toContain('Total Vault Value:');
+
+            // Selling while in ledger mode must be a safe no-op
+            const creditsBefore = state.credits;
+            await (hangar as any).sellSelected(1);
+            expect(state.credits).toBe(creditsBefore);
+
+            // Switch back to This Port view
+            hangar.setViewMode('local');
+            expect(hangar.getViewMode()).toBe('local');
+            expect((hangar as any).infoBtn.state).toBe('normal');
+            expect((hangar as any).sellOneBtn.state).toBe('normal');
+        } finally {
+            (hangar as any).done();
+            await showPromise;
+            hangar.destroy();
+        }
         expect(hangar.container.destroyed).toBeTrue();
     });
 });

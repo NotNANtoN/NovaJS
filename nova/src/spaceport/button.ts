@@ -40,7 +40,7 @@ export class Button {
     private font = new Map([
         ["normal", { fontFamily: "Charcoal, Geneva, Arial", fontSize: 12, fill: 0xffffff, align: 'center' } as const],
         ["clicked", { fontFamily: "Charcoal, Geneva, Arial", fontSize: 12, fill: 0x808080, align: 'center' } as const],
-        ["grey", { fontFamily: "Charcoal, Geneva, Arial", fontSize: 12, fill: 0x262626, align: 'center' } as const],
+        ["grey", { fontFamily: "Charcoal, Geneva, Arial", fontSize: 12, fill: 0x9ea4ad, align: 'center' } as const],
     ]);
 
 
