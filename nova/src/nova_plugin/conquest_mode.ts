@@ -62,9 +62,9 @@ export * from './conquest_match';
 export * from './conquest_contracts';
 export {
     ConquestRuntimeResource,
-    ConquestRuntimeState,
-    ConquestSystemPlanet,
-    ConquestTelemetryHook,
+    type ConquestRuntimeState,
+    type ConquestSystemPlanet,
+    type ConquestTelemetryHook,
     ConquestTelemetryHookResource,
     createConquestRuntimeState,
     garrisonTiersForGovt,

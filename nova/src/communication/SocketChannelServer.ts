@@ -8,9 +8,17 @@ import {
     tryEncodeFastBinaryPacket,
 } from './binary_packet';
 import { ChannelServer, MessageWithSourceType, SUPERSEDED_SESSION_CLOSE_CODE } from './Channel';
+import { MessageType } from './CommunicatorMessage';
 import { SocketMessage } from './SocketMessage';
 
 export const WS_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
+export const WS_SOFT_BACKPRESSURE_BYTES = 256 * 1024;
+export const WS_HARD_BACKPRESSURE_BYTES = 1 * 1024 * 1024;
+export const WS_MAX_CONSECUTIVE_BACKPRESSURE_DROPS = 120;
+export const WS_MAX_INBOUND_MESSAGES_PER_SECOND = 240;
+export const WS_INBOUND_RATE_BURST = 300;
+export const WS_MAX_CONSECUTIVE_MALFORMED_FRAMES = 20;
+export const BACKPRESSURE_CLOSE_CODE = 1008;
 const WS_OPEN = 1;
 
 export interface NovaWebSocketData {
@@ -26,6 +34,7 @@ export interface ServerWebSocketLike {
     readonly readyState: number;
     readonly data: NovaWebSocketData;
     send(data: string | ArrayBufferView | ArrayBuffer, compress?: boolean): unknown;
+    getBufferedAmount?(): number;
     close(code?: number, reason?: string): void;
     terminate?(): void;
 }
@@ -39,13 +48,102 @@ export interface SocketChannelServerWebSocketHandler {
     open: (ws: ServerWebSocketLike) => void;
     message: (ws: ServerWebSocketLike, message: string | Buffer) => void;
     close: (ws: ServerWebSocketLike) => void;
+    drain?: (ws: ServerWebSocketLike) => void;
+}
+
+export interface SocketChannelServerOptions {
+    warn?: (m: string) => void;
+    timeout?: number;
+    maxPayloadBytes?: number;
+    softBackpressureBytes?: number;
+    hardBackpressureBytes?: number;
+    maxConsecutiveBackpressureDrops?: number;
+    maxInboundMessagesPerSecond?: number;
+    inboundRateBurst?: number;
+    maxMalformedFrames?: number;
+}
+
+export interface SocketChannelServerStats {
+    readonly connectedClients: number;
+    readonly sentMessages: number;
+    readonly sentBytes: number;
+    readonly receivedMessages: number;
+    readonly receivedBytes: number;
+    readonly droppedBackpressure: number;
+    readonly evictedBackpressure: number;
+    readonly droppedRateLimit: number;
+    readonly droppedMalformed: number;
+    readonly evictedMalformed: number;
 }
 
 interface Client {
     socket: ServerWebSocketLike;
     playerToken?: string;
     keepaliveTimeout?: NodeJS.Timeout;
+    sawActivitySinceSchedule: boolean;
+    awaitingPong: boolean;
     binarySession: BinaryPacketSession;
+    consecutiveBackpressureDrops: number;
+    consecutiveMalformedFrames: number;
+    rateTokens: number;
+    rateUpdatedAt: number;
+}
+
+function payloadByteLength(data: string | ArrayBuffer | ArrayBufferView): number {
+    if (typeof data === 'string') {
+        return Buffer.byteLength(data, 'utf8');
+    }
+    return data.byteLength;
+}
+
+/**
+ * Returns true only for high-frequency, self-healing delta-only game updates
+ * that can safely be shed before binary encoding when a slow client crosses
+ * the soft backpressure watermark. Control frames (`ping`/`pong`/`uuid`/`peers`),
+ * room joins, full `state`, `remove`, `chat`, `requestState`, `clockReply`,
+ * and `inputAcks` are never shed by the soft watermark.
+ */
+function isDroppableDeltaSocketMessage(socketMessage: SocketMessage): boolean {
+    if (socketMessage.ping || socketMessage.pong) {
+        return false;
+    }
+    const commMsg = socketMessage.message;
+    if (!commMsg || typeof commMsg !== 'object') {
+        return false;
+    }
+    const commRecord = commMsg as Record<string, unknown>;
+    if (commRecord.type !== MessageType.message) {
+        return false;
+    }
+    const roomMsg = commRecord.message;
+    if (!roomMsg || typeof roomMsg !== 'object') {
+        return false;
+    }
+    const roomRecord = roomMsg as Record<string, unknown>;
+    if (typeof roomRecord.room !== 'string' || !('message' in roomRecord)) {
+        return false;
+    }
+    const inner = roomRecord.message;
+    if (!inner || typeof inner !== 'object') {
+        return false;
+    }
+    const msg = inner as Record<string, unknown>;
+    if (msg.delta === undefined) {
+        return false;
+    }
+    if (
+        msg.state !== undefined
+        || msg.remove !== undefined
+        || msg.chat !== undefined
+        || msg.requestState !== undefined
+        || msg.admins !== undefined
+        || msg.peers !== undefined
+        || msg.clockReply !== undefined
+        || msg.inputAcks !== undefined
+    ) {
+        return false;
+    }
+    return true;
 }
 
 export function extractPlayerTokenFromUrl(rawUrl: string | undefined): string | undefined {
@@ -75,27 +173,70 @@ export class SocketChannelServer implements ChannelServer {
     // Send a ping if a packet hasn't been received in this long.
     // If the ping doesn't get back in this much time, disconnect them.
     readonly timeout: number;
+    readonly maxPayloadBytes: number;
+    readonly softBackpressureBytes: number;
+    readonly hardBackpressureBytes: number;
+    readonly maxConsecutiveBackpressureDrops: number;
+    readonly maxInboundMessagesPerSecond: number;
+    readonly inboundRateBurst: number;
+    readonly maxMalformedFrames: number;
+
+    private sentMessages = 0;
+    private sentBytes = 0;
+    private receivedMessages = 0;
+    private receivedBytes = 0;
+    private droppedBackpressure = 0;
+    private evictedBackpressure = 0;
+    private droppedRateLimit = 0;
+    private droppedMalformed = 0;
+    private evictedMalformed = 0;
 
     /** Native Bun.serve `websocket` handler bound to this channel server. */
     readonly websocketHandler: SocketChannelServerWebSocketHandler;
 
-    constructor({ warn, timeout }: {
-        warn?: (m: string) => void;
-        timeout?: number;
-    } = {}) {
+    constructor({
+        warn,
+        timeout,
+        maxPayloadBytes,
+        softBackpressureBytes,
+        hardBackpressureBytes,
+        maxConsecutiveBackpressureDrops,
+        maxInboundMessagesPerSecond,
+        inboundRateBurst,
+        maxMalformedFrames,
+    }: SocketChannelServerOptions = {}) {
         if (warn) {
             this.warn = warn;
         }
         this.timeout = timeout ?? 30_000;
+        this.maxPayloadBytes = maxPayloadBytes ?? WS_MAX_PAYLOAD_BYTES;
+        this.hardBackpressureBytes = hardBackpressureBytes ?? WS_HARD_BACKPRESSURE_BYTES;
+        this.softBackpressureBytes = Math.min(
+            softBackpressureBytes ?? WS_SOFT_BACKPRESSURE_BYTES,
+            this.hardBackpressureBytes,
+        );
+        this.maxConsecutiveBackpressureDrops =
+            maxConsecutiveBackpressureDrops ?? WS_MAX_CONSECUTIVE_BACKPRESSURE_DROPS;
+        this.maxInboundMessagesPerSecond =
+            maxInboundMessagesPerSecond ?? WS_MAX_INBOUND_MESSAGES_PER_SECOND;
+        this.inboundRateBurst = Math.max(
+            1,
+            inboundRateBurst ?? WS_INBOUND_RATE_BURST,
+        );
+        this.maxMalformedFrames = Math.max(
+            1,
+            maxMalformedFrames ?? WS_MAX_CONSECUTIVE_MALFORMED_FRAMES,
+        );
         this.websocketHandler = {
-            maxPayloadLength: WS_MAX_PAYLOAD_BYTES,
+            maxPayloadLength: this.maxPayloadBytes,
             idleTimeout: Math.min(960, Math.max(120, Math.ceil((this.timeout * 3) / 1000))),
-            backpressureLimit: WS_MAX_PAYLOAD_BYTES,
+            backpressureLimit: this.hardBackpressureBytes,
             closeOnBackpressureLimit: true,
             perMessageDeflate: false,
             open: (ws) => this.handleOpen(ws),
             message: (ws, data) => this.handleMessage(ws, data),
             close: (ws) => this.handleClose(ws),
+            drain: (ws) => this.handleDrain(ws),
         };
     }
 
@@ -107,6 +248,43 @@ export class SocketChannelServer implements ChannelServer {
         return this.clientMap.has(clientId);
     }
 
+    getStats(): SocketChannelServerStats {
+        return {
+            connectedClients: this.clientMap.size,
+            sentMessages: this.sentMessages,
+            sentBytes: this.sentBytes,
+            receivedMessages: this.receivedMessages,
+            receivedBytes: this.receivedBytes,
+            droppedBackpressure: this.droppedBackpressure,
+            evictedBackpressure: this.evictedBackpressure,
+            droppedRateLimit: this.droppedRateLimit,
+            droppedMalformed: this.droppedMalformed,
+            evictedMalformed: this.evictedMalformed,
+        };
+    }
+
+    private evictClientSocket(
+        uuid: string,
+        code: number,
+        reason: string,
+        terminateFallback = true,
+    ): void {
+        const client = this.clientMap.get(uuid);
+        if (!client) {
+            return;
+        }
+        this.handleClientClose(uuid);
+        try {
+            client.socket.close(code, reason);
+        } catch {
+            if (terminateFallback) {
+                try {
+                    client.socket.terminate?.();
+                } catch {}
+            }
+        }
+    }
+
     private sendRawIfOpen(
         destination: string,
         socketMessage: SocketMessage,
@@ -114,45 +292,134 @@ export class SocketChannelServer implements ChannelServer {
         const client = this.clientMap.get(destination);
         if (!client) {
             this.warn(`No such client ${destination}`);
-        } else if (client.socket.readyState === WS_OPEN) {
-            const binary = tryEncodeFastBinaryPacket(socketMessage, client.binarySession);
-            client.socket.send(binary ?? JSON.stringify(socketMessage));
-            return true;
+            return false;
         }
-        return false;
+        if (client.socket.readyState !== WS_OPEN) {
+            return false;
+        }
+
+        // Check WebSocket send buffer BEFORE binary encoding so dropping or
+        // evicting a wedged client never mutates `client.binarySession.txAliases`.
+        const buffered = client.socket.getBufferedAmount?.() ?? 0;
+        if (buffered >= this.hardBackpressureBytes) {
+            this.evictedBackpressure++;
+            this.warn(
+                `Evicting slow client ${destination}: bufferedAmount=${buffered}B `
+                + `exceeds hard limit ${this.hardBackpressureBytes}B`,
+            );
+            this.evictClientSocket(destination, BACKPRESSURE_CLOSE_CODE, 'Slow consumer');
+            return false;
+        }
+        if (
+            buffered >= this.softBackpressureBytes
+            && isDroppableDeltaSocketMessage(socketMessage)
+        ) {
+            this.droppedBackpressure++;
+            client.consecutiveBackpressureDrops++;
+            if (client.consecutiveBackpressureDrops >= this.maxConsecutiveBackpressureDrops) {
+                this.evictedBackpressure++;
+                this.warn(
+                    `Evicting stalled client ${destination}: `
+                    + `${client.consecutiveBackpressureDrops} consecutive backpressured sends`,
+                );
+                this.evictClientSocket(destination, BACKPRESSURE_CLOSE_CODE, 'Stalled consumer');
+            }
+            return false;
+        }
+
+        const binary = tryEncodeFastBinaryPacket(socketMessage, client.binarySession);
+        const wirePayload = binary ?? JSON.stringify(socketMessage);
+        let sendResult: unknown;
+        try {
+            sendResult = client.socket.send(wirePayload);
+        } catch {
+            this.evictedBackpressure++;
+            this.warn(`WebSocket send threw for client ${destination}; closing session`);
+            this.evictClientSocket(destination, BACKPRESSURE_CLOSE_CODE, 'Send failed');
+            return false;
+        }
+        // Bun's ServerWebSocket.send() returns 0 when a frame is dropped (closed
+        // or backpressureLimit exceeded), -1 when queued under backpressure, and
+        // > 0 for bytes transmitted. A dropped frame desyncs the session binary
+        // alias table, so disconnect cleanly to force a fresh reconnect.
+        if (sendResult === 0) {
+            this.evictedBackpressure++;
+            this.warn(`WebSocket send dropped frame for client ${destination}; closing session`);
+            this.evictClientSocket(destination, BACKPRESSURE_CLOSE_CODE, 'Backpressure drop');
+            return false;
+        }
+
+        if (sendResult === -1) {
+            client.consecutiveBackpressureDrops++;
+            if (client.consecutiveBackpressureDrops >= this.maxConsecutiveBackpressureDrops) {
+                this.evictedBackpressure++;
+                this.warn(`Evicting backpressured client ${destination} after sustained send=-1`);
+                this.evictClientSocket(destination, BACKPRESSURE_CLOSE_CODE, 'Sustained backpressure');
+                return false;
+            }
+        } else {
+            client.consecutiveBackpressureDrops = 0;
+        }
+
+        this.sentMessages++;
+        this.sentBytes += payloadByteLength(wirePayload);
+        return true;
     }
 
     send(destination: string, message: unknown) {
         return this.sendRawIfOpen(destination, { message });
     }
 
-    private resetClientTimeout(uuid: string) {
+    /**
+     * Schedules a single keepalive timer per client instead of churning
+     * `clearTimeout`/`setTimeout` on every 60 Hz inbound packet.
+     */
+    private scheduleClientKeepalive(uuid: string): void {
         const client = this.clientMap.get(uuid);
         if (!client) {
-            throw new Error(`Tried to reset keepalive timeout`
-                + ` of nonexistant client ${uuid}`);
+            return;
         }
-
-        if (client.keepaliveTimeout) {
+        if (client.keepaliveTimeout !== undefined) {
             clearTimeout(client.keepaliveTimeout);
         }
-
+        client.sawActivitySinceSchedule = false;
         client.keepaliveTimeout = setTimeout(() => {
-            // Send the client a ping
-            this.sendRawIfOpen(uuid, { ping: true });
-            client.keepaliveTimeout = setTimeout(() => {
-                // Remove the client if it hasn't responded. Terminate the
-                // socket too; otherwise a half-open TCP connection leaks.
-                try {
-                    if (client.socket.terminate) {
-                        client.socket.terminate();
-                    } else {
-                        client.socket.close();
-                    }
-                } catch {}
-                this.handleClientClose(uuid);
-            }, this.timeout);
+            client.keepaliveTimeout = undefined;
+            const current = this.clientMap.get(uuid);
+            if (!current) {
+                return;
+            }
+            if (current.sawActivitySinceSchedule) {
+                current.awaitingPong = false;
+                this.scheduleClientKeepalive(uuid);
+                return;
+            }
+            if (!current.awaitingPong) {
+                current.awaitingPong = true;
+                this.sendRawIfOpen(uuid, { ping: true });
+                // Re-check existence in case sendRawIfOpen evicted the client.
+                if (this.clientMap.has(uuid)) {
+                    this.scheduleClientKeepalive(uuid);
+                }
+                return;
+            }
+            // Awaiting pong and no valid traffic arrived in the timeout window:
+            // terminate the socket so half-open TCP connections cannot leak.
+            try {
+                if (current.socket.terminate) {
+                    current.socket.terminate();
+                } else {
+                    current.socket.close();
+                }
+            } catch {}
+            this.handleClientClose(uuid);
         }, this.timeout);
+    }
+
+    private markClientActivity(client: Client): void {
+        client.sawActivitySinceSchedule = true;
+        client.awaitingPong = false;
+        client.consecutiveMalformedFrames = 0;
     }
 
     getPlayerToken(clientId: string) {
@@ -181,13 +448,20 @@ export class SocketChannelServer implements ChannelServer {
             webSocket.data.clientId = clientUUID;
         }
 
+        const now = Date.now();
         const client: Client = {
             socket: webSocket,
             playerToken,
+            sawActivitySinceSchedule: false,
+            awaitingPong: false,
             binarySession: new BinaryPacketSession(),
+            consecutiveBackpressureDrops: 0,
+            consecutiveMalformedFrames: 0,
+            rateTokens: this.inboundRateBurst,
+            rateUpdatedAt: now,
         };
         this.clientMap.set(clientUUID, client);
-        this.resetClientTimeout(clientUUID);
+        this.scheduleClientKeepalive(clientUUID);
         this.clientConnect.next(clientUUID);
         return clientUUID;
     }
@@ -201,6 +475,17 @@ export class SocketChannelServer implements ChannelServer {
             return;
         }
         this.handleMessageFromClient(clientUUID, serialized);
+    }
+
+    handleDrain(webSocket: ServerWebSocketLike): void {
+        const clientUUID = webSocket.data?.clientId;
+        if (!clientUUID) {
+            return;
+        }
+        const client = this.clientMap.get(clientUUID);
+        if (client) {
+            client.consecutiveBackpressureDrops = 0;
+        }
     }
 
     handleClose(webSocket: ServerWebSocketLike): void {
@@ -233,22 +518,83 @@ export class SocketChannelServer implements ChannelServer {
         }
     }
 
+    private recordMalformedFrame(clientUUID: string, client: Client, reason: string): void {
+        this.droppedMalformed++;
+        client.consecutiveMalformedFrames++;
+        if (client.consecutiveMalformedFrames <= 3
+            || client.consecutiveMalformedFrames >= this.maxMalformedFrames) {
+            this.warn(reason);
+        }
+        if (client.consecutiveMalformedFrames >= this.maxMalformedFrames) {
+            this.evictedMalformed++;
+            this.warn(
+                `Evicting client ${clientUUID}: ${client.consecutiveMalformedFrames} `
+                + `consecutive malformed frames`,
+            );
+            this.evictClientSocket(clientUUID, BACKPRESSURE_CLOSE_CODE, 'Malformed frames');
+        }
+    }
+
+    private consumeInboundRateToken(client: Client, now: number): boolean {
+        if (this.maxInboundMessagesPerSecond <= 0) {
+            return true;
+        }
+        const elapsedMs = Math.max(0, now - client.rateUpdatedAt);
+        if (elapsedMs > 0) {
+            const refill = (elapsedMs * this.maxInboundMessagesPerSecond) / 1000;
+            client.rateTokens = Math.min(this.inboundRateBurst, client.rateTokens + refill);
+            client.rateUpdatedAt = now;
+        }
+        if (client.rateTokens < 1) {
+            return false;
+        }
+        client.rateTokens -= 1;
+        return true;
+    }
+
     // Handles messages received from clients. Forwards messages to their destination.
     private handleMessageFromClient(
         clientUUID: string,
         serialized: string | ArrayBuffer | ArrayBufferView,
     ) {
-        this.resetClientTimeout(clientUUID);
         const client = this.clientMap.get(clientUUID);
         if (!client) {
             throw new Error(`Missing client object for ${clientUUID}`);
         }
 
+        const now = Date.now();
+        const byteLen = payloadByteLength(serialized);
+        if (byteLen > this.maxPayloadBytes) {
+            this.recordMalformedFrame(
+                clientUUID,
+                client,
+                `Rejected oversized payload (${byteLen}B > ${this.maxPayloadBytes}B) from client ${clientUUID}`,
+            );
+            return;
+        }
+
+        if (!this.consumeInboundRateToken(client, now)) {
+            this.droppedRateLimit++;
+            return;
+        }
+
+        this.receivedMessages++;
+        this.receivedBytes += byteLen;
+
         let socketMessage: SocketMessage;
         if (isBinaryPacket(serialized)) {
-            const decodedBinary = decodeFastBinaryPacket(serialized, client.binarySession);
+            let decodedBinary: SocketMessage | undefined;
+            try {
+                decodedBinary = decodeFastBinaryPacket(serialized, client.binarySession);
+            } catch {
+                decodedBinary = undefined;
+            }
             if (!decodedBinary) {
-                this.warn(`Received invalid binary packet from client ${clientUUID}`);
+                this.recordMalformedFrame(
+                    clientUUID,
+                    client,
+                    `Received invalid binary packet from client ${clientUUID}`,
+                );
                 return;
             }
             socketMessage = decodedBinary;
@@ -257,20 +603,30 @@ export class SocketChannelServer implements ChannelServer {
             try {
                 parsed = JSON.parse(String(serialized));
             } catch {
-                this.warn(`Received invalid JSON from client ${clientUUID}`);
+                this.recordMalformedFrame(
+                    clientUUID,
+                    client,
+                    `Received invalid JSON from client ${clientUUID}`,
+                );
                 return;
             }
             const maybeSocketMessage = SocketMessage.decode(parsed);
 
             if (isLeft(maybeSocketMessage)) {
-                console.warn(`Received bad message from client ${clientUUID}: ${maybeSocketMessage.left}`);
+                this.recordMalformedFrame(
+                    clientUUID,
+                    client,
+                    `Received bad message from client ${clientUUID}: ${maybeSocketMessage.left}`,
+                );
                 return;
             }
             socketMessage = maybeSocketMessage.right;
         }
+
+        // Only reset keepalive and malformed streak after a valid frame decodes.
+        this.markClientActivity(client);
+
         if (socketMessage.pong) {
-            // We already reset the client timeout above.
-            // No need to do anything if it's a pong.
             return;
         }
 
@@ -300,6 +656,7 @@ export class SocketChannelServer implements ChannelServer {
 
         if (client.keepaliveTimeout !== undefined) {
             clearTimeout(client.keepaliveTimeout);
+            client.keepaliveTimeout = undefined;
         }
 
         this.clientMap.delete(clientUUID);

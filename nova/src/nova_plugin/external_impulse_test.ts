@@ -333,6 +333,33 @@ describe('external movement impulses', () => {
         expect(server.ship.components.has(ExternalImpulseComponent)).toBeFalse();
         expect(server.velocity()).toEqual(new Vector(120, 0));
     });
+
+    it('projects ExternalImpulse only to the owning client, never to observers', async () => {
+        const { projectEncodedEntityForPeer, projectEntityDeltaForPeer } =
+            await import('nova_ecs/plugins/multiplayer/policy');
+        const server = await fixture('server');
+        server.time.time = 1100;
+        server.author(25, -15);
+        const state = server.ship.components.get(ExternalImpulseComponent)!;
+
+        const encoded = server.world.resources.get(SerializerResource)!.encode(server.ship);
+        const forOwner = projectEncodedEntityForPeer(encoded, 'player', 'player', server.ship, undefined);
+        const forObserver = projectEncodedEntityForPeer(encoded, 'player', 'observer', server.ship, undefined);
+        expect(forOwner.components.some(([name]) => name === ExternalImpulseComponent.name)).toBeTrue();
+        expect(forObserver.components.some(([name]) => name === ExternalImpulseComponent.name)).toBeFalse();
+
+        const deltaState: EntityDelta = {
+            componentStates: new Map([[ExternalImpulseComponent.name, state]]),
+        };
+        expect(projectEntityDeltaForPeer(deltaState, 'player', 'player', server.ship, undefined)?.componentStates?.has(ExternalImpulseComponent.name)).toBeTrue();
+        expect(projectEntityDeltaForPeer(deltaState, 'player', 'observer', server.ship, undefined)).toBeUndefined();
+
+        const deltaPatch: EntityDelta = {
+            componentDeltas: new Map([[ExternalImpulseComponent.name, state]]),
+        };
+        expect(projectEntityDeltaForPeer(deltaPatch, 'player', 'player', server.ship, undefined)?.componentDeltas?.has(ExternalImpulseComponent.name)).toBeTrue();
+        expect(projectEntityDeltaForPeer(deltaPatch, 'player', 'observer', server.ship, undefined)).toBeUndefined();
+    });
 });
 
 describe('external impulses with input prediction', () => {

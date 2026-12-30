@@ -15,4 +15,4 @@ interface GameDataInterface {
     readonly preloadData?: Promise<PreloadData>;
 }
 
-export { GameDataInterface };
+export type { GameDataInterface };

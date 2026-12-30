@@ -462,17 +462,22 @@ export function projectEncodedEntityForPeer(
     }
     let changed = false;
     const context: ReplicationPeerContext = { owner, recipient, sourceEntity, recipientEntity };
-    const components = encodedEntity.components.map(([name, value]) => {
+    const components: Array<[string, unknown]> = [];
+    for (let i = 0; i < encodedEntity.components.length; i++) {
+        const [name, value] = encodedEntity.components[i];
         const project = policyFor(name).projectStateForPeer;
         if (!project) {
-            return [name, value] as [string, unknown];
+            components.push([name, value]);
+            continue;
         }
         const projected = project(value, context);
         if (projected !== value) {
             changed = true;
         }
-        return [name, projected] as [string, unknown];
-    });
+        if (projected !== undefined) {
+            components.push([name, projected]);
+        }
+    }
     return changed ? { ...encodedEntity, components } : encodedEntity;
 }
 
@@ -496,11 +501,15 @@ export function projectEntityDeltaForPeer(
             if (!project) continue;
             const projected = project(value, context);
             if (projected !== value) {
-                if (!changed) {
+                if (componentStates === entityDelta.componentStates) {
                     componentStates = new Map(componentStates);
-                    changed = true;
                 }
-                componentStates.set(name, projected);
+                changed = true;
+                if (projected === undefined) {
+                    componentStates.delete(name);
+                } else {
+                    componentStates.set(name, projected);
+                }
             }
         }
     }

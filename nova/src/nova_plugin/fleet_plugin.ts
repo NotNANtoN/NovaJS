@@ -41,7 +41,7 @@ import {
     FleetMemberData,
     FleetMemberDataCodec,
 } from './fleet_component';
-export { FleetMemberComponent, FleetMemberData, FleetMemberDataCodec };
+export { FleetMemberComponent, type FleetMemberData, FleetMemberDataCodec };
 
 const inheritedTargets = new WeakMap<Entity, string>();
 

@@ -1170,7 +1170,7 @@ export const ServerPlugin: Plugin = {
         });
 
         multiRoom.roomJoined.subscribe(({ room, peer }) => {
-            if (peer === communicator.uuid || communicator.servers.value.has(peer)) {
+            if (room === 'main room' || peer === communicator.uuid || communicator.servers.value.has(peer)) {
                 return;
             }
             const parsed = parseRealmRoomId(room);

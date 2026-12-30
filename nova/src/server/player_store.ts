@@ -288,11 +288,25 @@ function initializePlayerSchema(db: Database): void {
     );
 }
 
-function bindPlayerUpsert(stmt: Statement, token: string, player: StoredPlayer): void {
+export interface IndexedPilotLeaderboardRow {
+    readonly pilotId: string;
+    readonly pilotName: string;
+    readonly gameMode: RealmGameMode;
+    readonly credits: number;
+    readonly kills: number;
+    readonly savedAt: number;
+}
+
+function bindPlayerUpsert(
+    stmt: Statement,
+    token: string,
+    player: StoredPlayer,
+    publicId: string,
+): void {
     stmt.run(
         token,
         player.pilotName || 'Unknown Pilot',
-        publicPilotId(token),
+        publicId,
         normalizeRealmMode(player.gameMode),
         toSafeInteger(player.credits),
         toSafeInteger(player.kills),
@@ -310,7 +324,12 @@ export class PlayerStore implements PlayerStorePort {
     private readonly legacyJsonPath?: string;
     private db?: Database;
     private upsertPlayerStmt?: Statement;
+    private selectTopByRealmStmt?: Statement;
+    private selectTopAllStmt?: Statement;
+    private commitBatchTx?: { immediate(tokens: string[]): void };
     private players = new Map<string, StoredPlayer>();
+    private tokensByRealm = new Map<RealmGameMode, Set<string>>();
+    private publicIdByToken = new Map<string, string>();
     // A flight save may rebase over combat-only revisions, never another
     // whole-state writer (reconnect, snapshot restore, or pilot replacement).
     private lastWholeStateRevision = new Map<string, number>();
@@ -332,6 +351,41 @@ export class PlayerStore implements PlayerStorePort {
         this.dbPath = resolved.dbPath;
         this.legacyJsonPath = resolved.legacyJsonPath;
         this.ready = this.load();
+    }
+
+    private publicIdFor(token: string): string {
+        let cached = this.publicIdByToken.get(token);
+        if (cached === undefined) {
+            cached = publicPilotId(token);
+            this.publicIdByToken.set(token, cached);
+        }
+        return cached;
+    }
+
+    private setCachedPlayer(token: string, player: StoredPlayer): void {
+        const previous = this.players.get(token);
+        const nextMode = normalizeRealmMode(player.gameMode);
+        if (previous !== undefined) {
+            const prevMode = normalizeRealmMode(previous.gameMode);
+            if (prevMode !== nextMode) {
+                this.tokensByRealm.get(prevMode)?.delete(token);
+            }
+        }
+        this.players.set(token, player);
+        let realmSet = this.tokensByRealm.get(nextMode);
+        if (!realmSet) {
+            realmSet = new Set();
+            this.tokensByRealm.set(nextMode, realmSet);
+        }
+        realmSet.add(token);
+    }
+
+    private deleteCachedPlayer(token: string): void {
+        const previous = this.players.get(token);
+        if (previous !== undefined) {
+            this.tokensByRealm.get(normalizeRealmMode(previous.gameMode))?.delete(token);
+            this.players.delete(token);
+        }
     }
 
     setStartingStateFactory(factory: StartingStateFactory | undefined): void {
@@ -426,6 +480,28 @@ export class PlayerStore implements PlayerStorePort {
             `);
             this.db = db;
             this.upsertPlayerStmt = upsertPlayerStmt;
+            this.selectTopByRealmStmt = db.query(`
+                SELECT public_id, pilot_name, realm_mode, credits, kills, saved_at
+                FROM players
+                WHERE realm_mode = ?
+                ORDER BY credits DESC, kills DESC, saved_at DESC
+                LIMIT ?
+            `);
+            this.selectTopAllStmt = db.query(`
+                SELECT public_id, pilot_name, realm_mode, credits, kills, saved_at
+                FROM players
+                ORDER BY credits DESC, kills DESC, saved_at DESC
+                LIMIT ?
+            `);
+            this.commitBatchTx = db.transaction((tokensToUpsert: string[]) => {
+                for (let i = 0; i < tokensToUpsert.length; i++) {
+                    const token = tokensToUpsert[i]!;
+                    const player = this.players.get(token);
+                    if (player) {
+                        bindPlayerUpsert(upsertPlayerStmt, token, player, this.publicIdFor(token));
+                    }
+                }
+            });
 
             const playerCount = db
                 .query<{ count: number }>('SELECT COUNT(*) AS count FROM players')
@@ -466,7 +542,7 @@ export class PlayerStore implements PlayerStorePort {
                 const decoded = decodeStoredPlayerRecord(row.token, parsed);
                 if (decoded.kind === 'valid') {
                     if (!this.dirtyTokens.has(row.token)) {
-                        this.players.set(row.token, decoded.player);
+                        this.setCachedPlayer(row.token, decoded.player);
                     }
                 } else {
                     this.quarantinedPlayers.set(row.token, decoded.raw);
@@ -504,7 +580,7 @@ export class PlayerStore implements PlayerStorePort {
                 );
                 const promoteTx = db.transaction(() => {
                     for (const [token, player] of promotedEntries) {
-                        bindPlayerUpsert(upsertPlayerStmt, token, player);
+                        bindPlayerUpsert(upsertPlayerStmt, token, player, this.publicIdFor(token));
                         deleteQuarantinedStmt.run(token);
                     }
                 });
@@ -512,7 +588,7 @@ export class PlayerStore implements PlayerStorePort {
                 for (const [token, player] of promotedEntries) {
                     this.quarantinedPlayers.delete(token);
                     if (!this.dirtyTokens.has(token)) {
-                        this.players.set(token, player);
+                        this.setCachedPlayer(token, player);
                     }
                 }
             }
@@ -520,6 +596,9 @@ export class PlayerStore implements PlayerStorePort {
             if (isSqliteCorruptionError(error)) {
                 this.db = undefined;
                 this.upsertPlayerStmt = undefined;
+                this.selectTopByRealmStmt = undefined;
+                this.selectTopAllStmt = undefined;
+                this.commitBatchTx = undefined;
                 if (db) {
                     try {
                         db.close(false);
@@ -527,7 +606,7 @@ export class PlayerStore implements PlayerStorePort {
                 }
                 for (const token of [...this.players.keys()]) {
                     if (!this.dirtyTokens.has(token)) {
-                        this.players.delete(token);
+                        this.deleteCachedPlayer(token);
                     }
                 }
                 this.quarantinedPlayers.clear();
@@ -537,6 +616,9 @@ export class PlayerStore implements PlayerStorePort {
             }
             this.db = undefined;
             this.upsertPlayerStmt = undefined;
+            this.selectTopByRealmStmt = undefined;
+            this.selectTopAllStmt = undefined;
+            this.commitBatchTx = undefined;
             if (db) {
                 try {
                     db.close(false);
@@ -598,7 +680,7 @@ export class PlayerStore implements PlayerStorePort {
         const migratedAt = Date.now();
         const migrateTx = db.transaction(() => {
             for (const [token, player] of validEntries) {
-                bindPlayerUpsert(upsertStmt, token, player);
+                bindPlayerUpsert(upsertStmt, token, player, this.publicIdFor(token));
             }
             for (const entry of quarantinedEntries) {
                 upsertQuarantinedStmt.run(
@@ -616,7 +698,7 @@ export class PlayerStore implements PlayerStorePort {
 
         for (const [token, player] of validEntries) {
             if (!this.dirtyTokens.has(token)) {
-                this.players.set(token, player);
+                this.setCachedPlayer(token, player);
             }
         }
         for (const entry of quarantinedEntries) {
@@ -647,14 +729,14 @@ export class PlayerStore implements PlayerStorePort {
             const starting = await this.startingState();
             this.assertWritable(token);
             if (!this.players.has(token)) {
-                this.players.set(token, initialPlayerState(starting));
+                this.setCachedPlayer(token, initialPlayerState(starting));
                 this.markDirty(token);
             }
         }
         let player = this.players.get(token);
         if (!player) {
             player = initialPlayerState();
-            this.players.set(token, player);
+            this.setCachedPlayer(token, player);
             this.markDirty(token);
         }
         return clonePlayer(player);
@@ -745,11 +827,14 @@ export class PlayerStore implements PlayerStorePort {
             delete persistedState.combatResources;
         }
         const next = revision + 1;
-        this.players.set(token, {
+        // Snapshots inside PlayerStore are immutable once created and cloned on
+        // external reads (get / getSnapshots / restoreSnapshot); shallow-copying
+        // the array avoids up to 10x structuredClone(ship) per 250ms flight save.
+        this.setCachedPlayer(token, {
             ...persistedState,
             schemaVersion: CURRENT_PLAYER_RECORD_SCHEMA_VERSION,
             savedAt: Date.now(),
-            snapshots: previous?.snapshots.map(cloneSnapshot) ?? [],
+            snapshots: previous ? previous.snapshots.slice() : [],
             ...(ship === undefined ? { ship: previous?.ship } : { ship }),
             revision: next,
         });
@@ -767,14 +852,14 @@ export class PlayerStore implements PlayerStorePort {
         const starting = await this.startingState();
         this.assertWritable(token);
         const previous = this.players.get(token);
-        this.players.set(token, {
+        this.setCachedPlayer(token, {
             ...initialPlayerState(starting),
             pilotName: metadata.pilotName,
             shipName: metadata.shipName,
             gender: metadata.gender,
             ...(metadata.gameMode ? { gameMode: metadata.gameMode } : {}),
             ...(metadata.conquestFaction ? { conquestFaction: metadata.conquestFaction } : {}),
-            snapshots: previous?.snapshots.map(cloneSnapshot) ?? [],
+            snapshots: previous ? previous.snapshots.slice() : [],
             revision: (previous?.revision ?? 0) + 1,
         });
         this.lastWholeStateRevision.set(token, (previous?.revision ?? 0) + 1);
@@ -810,11 +895,11 @@ export class PlayerStore implements PlayerStorePort {
         persisted.fuel = balance.fuel;
         persisted.shipId = balance.shipId;
         delete persisted.planetHangar;
-        this.players.set(token, {
+        this.setCachedPlayer(token, {
             ...persisted,
             schemaVersion: CURRENT_PLAYER_RECORD_SCHEMA_VERSION,
             savedAt: Date.now(),
-            snapshots: previous?.snapshots.map(cloneSnapshot) ?? [],
+            snapshots: previous ? previous.snapshots.slice() : [],
             revision: nextRevision,
         });
         this.lastWholeStateRevision.set(token, nextRevision);
@@ -895,7 +980,7 @@ export class PlayerStore implements PlayerStorePort {
         player.combatResources = copyCombatResources(balance);
         player.fuel = balance.fuel;
         player.shipId = balance.shipId;
-        this.players.set(token, player);
+        this.setCachedPlayer(token, player);
         this.markDirty(token);
         return player.revision;
     }
@@ -977,7 +1062,7 @@ export class PlayerStore implements PlayerStorePort {
     }
 
     getPublicPilotId(token: string): string {
-        return publicPilotId(token);
+        return this.publicIdFor(token);
     }
 
     async getSnapshots(token: string): Promise<PlayerSnapshot[]> {
@@ -1058,14 +1143,14 @@ export class PlayerStore implements PlayerStorePort {
             delete restored.combatResources;
         }
         delete restored.diedAt;
-        this.players.set(token, {
+        this.setCachedPlayer(token, {
             ...restored,
             schemaVersion: CURRENT_PLAYER_RECORD_SCHEMA_VERSION,
             savedAt: Date.now(),
             // A restore is a write. Advancing the revision makes a session
             // holding the pre-restore value fail instead of overwriting it.
             revision: (player.revision ?? 0) + 1,
-            snapshots: player.snapshots.map(cloneSnapshot),
+            snapshots: player.snapshots.slice(),
             // A snapshot taken before ships were stored has none. Keeping the
             // newer ship would pair it with an older pilot's state, so the
             // hull is rebuilt from the restored shipId instead.
@@ -1086,14 +1171,17 @@ export class PlayerStore implements PlayerStorePort {
             ? normalizeRealmMode(gameMode)
             : undefined;
         const onlineTokens = new Set(this.peerTokens.values());
-        const entries = [];
-        for (const [token, player] of this.players) {
+        const entries: Array<PilotDirectoryEntry & { gameMode: RealmGameMode }> = [];
+        const tokensToVisit: Iterable<string> = filterMode
+            ? (this.tokensByRealm.get(filterMode) ?? [])
+            : this.players.keys();
+
+        for (const token of tokensToVisit) {
+            const player = this.players.get(token);
+            if (!player) continue;
             const pilotMode = normalizeRealmMode(player.gameMode);
-            if (filterMode && pilotMode !== filterMode) {
-                continue;
-            }
             entries.push({
-                pilotId: publicPilotId(token),
+                pilotId: this.publicIdFor(token),
                 pilotName: player.pilotName || 'Unknown Pilot',
                 shipName: player.shipName || 'Vessel',
                 shipId: player.shipId || 'nova:128',
@@ -1108,7 +1196,52 @@ export class PlayerStore implements PlayerStorePort {
                 wingId: player.wingId,
             });
         }
+        entries.sort((a, b) =>
+            (b.credits - a.credits)
+            || (b.kills - a.kills)
+            || ((b.savedAt ?? 0) - (a.savedAt ?? 0))
+            || a.pilotId.localeCompare(b.pilotId),
+        );
         return entries;
+    }
+
+    /**
+     * Indexed SQLite query backed by `idx_players_realm_credits` for top-N
+     * realm leaderboard reads directly from persisted storage.
+     */
+    async getTopPilotsFromDb(
+        gameMode?: string,
+        limit = 100,
+    ): Promise<IndexedPilotLeaderboardRow[]> {
+        await this.ready;
+        if (this.closed || !this.db) {
+            return [];
+        }
+        const safeLimit = Math.max(1, Math.min(1_000, Math.floor(limit)));
+        const filterMode = gameMode && (ALL_REALM_MODES as readonly string[]).includes(gameMode)
+            ? normalizeRealmMode(gameMode)
+            : undefined;
+        const rows = (filterMode
+            ? this.selectTopByRealmStmt?.all(filterMode, safeLimit)
+            : this.selectTopAllStmt?.all(safeLimit)) as Array<{
+                public_id: string;
+                pilot_name: string;
+                realm_mode: string;
+                credits: number;
+                kills: number;
+                saved_at: number;
+            }> | undefined;
+        if (!rows) {
+            return [];
+        }
+        return rows.map(row => ({
+            pilotId: row.public_id,
+            pilotName: row.pilot_name,
+            gameMode: normalizeRealmMode(row.realm_mode),
+            credits: row.credits,
+            kills: row.kills,
+            savedAt: row.saved_at,
+        }));
     }
 
     bindPeer(peerId: string, token: string) {
@@ -1175,19 +1308,10 @@ export class PlayerStore implements PlayerStorePort {
         if (this.fileQuarantined) {
             throw new PlayerDataFileQuarantinedError(this.filePath);
         }
-        if (this.closed || !this.db || !this.upsertPlayerStmt) {
+        if (this.closed || !this.db || !this.commitBatchTx) {
             throw new Error(`PlayerStore '${this.dbPath}' is closed`);
         }
-        const upsertStmt = this.upsertPlayerStmt;
-        const commitBatch = this.db.transaction(() => {
-            for (const token of tokensToUpsert) {
-                const player = this.players.get(token);
-                if (player) {
-                    bindPlayerUpsert(upsertStmt, token, player);
-                }
-            }
-        });
-        commitBatch.immediate();
+        this.commitBatchTx.immediate(tokensToUpsert);
     }
 
     close(): Promise<void> {
@@ -1231,6 +1355,9 @@ export class PlayerStore implements PlayerStorePort {
         const db = this.db;
         this.db = undefined;
         this.upsertPlayerStmt = undefined;
+        this.selectTopByRealmStmt = undefined;
+        this.selectTopAllStmt = undefined;
+        this.commitBatchTx = undefined;
         if (db) {
             checkpointAndCloseDatabase(db, this.dbPath);
         }

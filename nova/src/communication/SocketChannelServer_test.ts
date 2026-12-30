@@ -4,11 +4,19 @@ import { firstValueFrom, Subject } from 'rxjs';
 import { take } from 'rxjs/operators';
 import { serveBun } from '../server/bun_runtime';
 import {
+    BACKPRESSURE_CLOSE_CODE,
     extractPlayerTokenFromUrl,
     NovaWebSocketData,
     ServerWebSocketLike,
     SocketChannelServer,
+    WS_HARD_BACKPRESSURE_BYTES,
 } from './SocketChannelServer';
+import { MessageType } from './CommunicatorMessage';
+import {
+    BinaryPacketSession,
+    decodeFastBinaryPacket,
+    isBinaryPacket,
+} from './binary_packet';
 import { SocketMessage } from './SocketMessage';
 
 class MockClientSocket implements ServerWebSocketLike {
@@ -16,8 +24,12 @@ class MockClientSocket implements ServerWebSocketLike {
     readonly data: NovaWebSocketData;
     readonly messagesFromServer = new Subject<SocketMessage>();
     readonly closeCalls: Array<{ code?: number; reason?: string }> = [];
+    readonly rawFramesSent: Array<string | ArrayBufferView | ArrayBuffer> = [];
     terminated = false;
     lastMessage?: SocketMessage;
+    bufferedAmount = 0;
+    nextSendReturn: number | 'throw' = 1;
+    private readonly rxBinarySession = new BinaryPacketSession();
 
     constructor(
         private readonly server: SocketChannelServer,
@@ -26,20 +38,37 @@ class MockClientSocket implements ServerWebSocketLike {
         this.data = { playerToken };
     }
 
-    send(data: string | ArrayBufferView | ArrayBuffer): void {
+    getBufferedAmount(): number {
+        return this.bufferedAmount;
+    }
+
+    send(data: string | ArrayBufferView | ArrayBuffer): number {
+        if (this.nextSendReturn === 'throw') {
+            throw new Error('simulated socket write failure');
+        }
+        if (this.nextSendReturn === 0) {
+            return 0;
+        }
+        this.rawFramesSent.push(data);
+        if (isBinaryPacket(data)) {
+            const decoded = decodeFastBinaryPacket(data, this.rxBinarySession);
+            if (!decoded) {
+                throw new Error('Failed to decode binary SocketMessage');
+            }
+            this.messagesFromServer.next(decoded);
+            this.lastMessage = decoded;
+            return this.nextSendReturn;
+        }
         const text = typeof data === 'string'
             ? data
-            : Buffer.from(
-                ArrayBuffer.isView(data)
-                    ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
-                    : new Uint8Array(data),
-            ).toString('utf8');
+            : Buffer.from(data as Uint8Array).toString('utf8');
         const socketMessage = SocketMessage.decode(JSON.parse(text) as unknown);
         if (isLeft(socketMessage)) {
             throw new Error(`Failed to parse SocketMessage: ${text}`);
         }
         this.messagesFromServer.next(socketMessage.right);
         this.lastMessage = socketMessage.right;
+        return this.nextSendReturn;
     }
 
     close(code?: number, reason?: string): void {
@@ -239,6 +268,174 @@ describe('SocketChannelServer', function() {
             expect(await disconnectPromise).toBe(peerId);
         } finally {
             bunServer.stop(true);
+        }
+    });
+
+    it('sheds droppable delta frames above soft backpressure without corrupting binary session aliases', () => {
+        const server = new SocketChannelServer({
+            timeout: 30_000,
+            warn: () => {},
+            softBackpressureBytes: 1_000,
+            hardBackpressureBytes: 4_000,
+            maxConsecutiveBackpressureDrops: 5,
+        });
+        expect(server.websocketHandler.backpressureLimit).toBe(4_000);
+        expect(WS_HARD_BACKPRESSURE_BYTES).toBe(1024 * 1024);
+
+        const client = new MockClientSocket(server);
+        const id = client.open()!;
+
+        const makeDeltaMsg = (entityId: string, x: number) => ({
+            type: MessageType.message,
+            source: 'server',
+            message: {
+                room: 'ffa_mega:nova:130',
+                message: {
+                    sentAt: 1_000,
+                    delta: [[entityId, {
+                        componentStates: [['MovementState', {
+                            position: { x, y: 0 },
+                            velocity: { x: 10, y: 0 },
+                            rotation: { angle: 0 },
+                            turning: 0,
+                            turnBack: false,
+                            accelerating: 1,
+                        }]],
+                    }]],
+                },
+            },
+        });
+
+        // Establish initial binary session alias.
+        expect(server.send(id, makeDeltaMsg('ship-initial', 10))).toBeTrue();
+        expect(client.rawFramesSent.length).toBe(1);
+
+        // Cross soft backpressure watermark: droppable delta with brand-new entity UUID
+        // must be dropped BEFORE encoding so txAliases is never desynced.
+        client.bufferedAmount = 1_500;
+        expect(server.send(id, makeDeltaMsg('ship-dropped-while-bp', 20))).toBeFalse();
+        expect(client.rawFramesSent.length).toBe(1);
+        expect(server.getStats().droppedBackpressure).toBe(1);
+
+        // Non-droppable control/state frames still pass under soft backpressure.
+        expect(server.send(id, {
+            type: MessageType.message,
+            source: 'server',
+            message: {
+                room: 'ffa_mega:nova:130',
+                message: { sentAt: 1_016, remove: ['old-ship'] },
+            },
+        })).toBeTrue();
+        expect(client.rawFramesSent.length).toBe(2);
+
+        // Once socket drains, subsequent binary deltas with new entity UUIDs decode cleanly!
+        client.bufferedAmount = 0;
+        server.handleDrain(client);
+        expect(server.send(id, makeDeltaMsg('ship-after-drain', 30))).toBeTrue();
+        expect(client.rawFramesSent.length).toBe(3);
+        const decoded = client.lastMessage?.message as {
+            message?: { message?: { delta?: Array<[string, unknown]> } };
+        };
+        expect(decoded?.message?.message?.delta?.[0]?.[0]).toBe('ship-after-drain');
+        client.disconnect();
+    });
+
+    it('evicts slow or wedged clients on hard backpressure, sustained drops, or send() === 0 without hurting healthy peers', () => {
+        const server = new SocketChannelServer({
+            timeout: 30_000,
+            warn: () => {},
+            softBackpressureBytes: 1_000,
+            hardBackpressureBytes: 2_000,
+            maxConsecutiveBackpressureDrops: 3,
+        });
+        const healthy = new MockClientSocket(server);
+        const slowHard = new MockClientSocket(server);
+        const slowSustained = new MockClientSocket(server);
+        const failedSend = new MockClientSocket(server);
+
+        const healthyId = healthy.open()!;
+        const slowHardId = slowHard.open()!;
+        const slowSustainedId = slowSustained.open()!;
+        const failedSendId = failedSend.open()!;
+
+        const deltaPayload = {
+            type: MessageType.message,
+            source: 'server',
+            message: {
+                room: 'ffa_mega:nova:130',
+                message: { sentAt: 2_000, delta: [] },
+            },
+        };
+
+        // 1. Hard backpressure eviction
+        slowHard.bufferedAmount = 2_500;
+        expect(server.send(slowHardId, deltaPayload)).toBeFalse();
+        expect(server.hasClient(slowHardId)).toBeFalse();
+        expect(slowHard.closeCalls[0]?.code).toBe(BACKPRESSURE_CLOSE_CODE);
+
+        // 2. Consecutive soft backpressure drop eviction
+        slowSustained.bufferedAmount = 1_200;
+        expect(server.send(slowSustainedId, deltaPayload)).toBeFalse();
+        expect(server.send(slowSustainedId, deltaPayload)).toBeFalse();
+        expect(server.hasClient(slowSustainedId)).toBeTrue();
+        expect(server.send(slowSustainedId, deltaPayload)).toBeFalse();
+        expect(server.hasClient(slowSustainedId)).toBeFalse();
+        expect(slowSustained.closeCalls[0]?.code).toBe(BACKPRESSURE_CLOSE_CODE);
+
+        // 3. send() returning 0 (Bun frame drop) evicts to prevent binary session desync
+        failedSend.nextSendReturn = 0;
+        expect(server.send(failedSendId, deltaPayload)).toBeFalse();
+        expect(server.hasClient(failedSendId)).toBeFalse();
+        expect(failedSend.closeCalls[0]?.code).toBe(BACKPRESSURE_CLOSE_CODE);
+
+        // Healthy peer stays completely unaffected
+        expect(server.hasClient(healthyId)).toBeTrue();
+        expect(server.send(healthyId, { ok: true })).toBeTrue();
+        expect(healthy.lastMessage?.message).toEqual({ ok: true });
+        expect(server.getStats().evictedBackpressure).toBe(3);
+
+        healthy.disconnect();
+    });
+
+    it('rejects oversized payloads, rate-limits inbound floods, and evicts clients spamming malformed frames', () => {
+        const server = new SocketChannelServer({
+            timeout: 30_000,
+            warn: () => {},
+            maxPayloadBytes: 64,
+            maxMalformedFrames: 3,
+            maxInboundMessagesPerSecond: 10,
+            inboundRateBurst: 4,
+        });
+        const badClient = new MockClientSocket(server);
+        const floodClient = new MockClientSocket(server);
+        const badId = badClient.open()!;
+        const floodId = floodClient.open()!;
+
+        // Malformed frames (invalid JSON, oversized payload, truncated binary packet)
+        server.handleMessage(badClient, '{not-json');
+        server.handleMessage(badClient, JSON.stringify({ message: 'x'.repeat(128) }));
+        expect(server.hasClient(badId)).toBeTrue();
+        server.handleMessage(badClient, new Uint8Array([0x4e, 0x02, 0xff]));
+        expect(server.hasClient(badId)).toBeFalse();
+        expect(badClient.closeCalls[0]?.code).toBe(BACKPRESSURE_CLOSE_CODE);
+        expect(server.getStats().evictedMalformed).toBe(1);
+        expect(server.getStats().droppedMalformed).toBe(3);
+
+        // Rapid-fire inbound flood drops excess messages beyond burst without crashing
+        let received = 0;
+        const sub = server.message.subscribe(ev => {
+            if (ev.source === floodId) received++;
+        });
+        try {
+            for (let i = 0; i < 10; i++) {
+                floodClient.sendMessage({ message: { seq: i } });
+            }
+            expect(received).toBe(4);
+            expect(server.getStats().droppedRateLimit).toBe(6);
+            expect(server.hasClient(floodId)).toBeTrue();
+        } finally {
+            sub.unsubscribe();
+            floodClient.disconnect();
         }
     });
 });

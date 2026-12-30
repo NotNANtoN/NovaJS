@@ -15,6 +15,7 @@ export interface BunServerWebSocket<T = unknown> {
     readonly data: T;
     readonly remoteAddress?: string;
     send(data: string | ArrayBufferView | ArrayBuffer, compress?: boolean): number;
+    getBufferedAmount?(): number;
     close(code?: number, reason?: string): void;
     terminate(): void;
 }
