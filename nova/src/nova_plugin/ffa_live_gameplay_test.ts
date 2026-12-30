@@ -409,7 +409,7 @@ async function flushAsyncWorlds(...worlds: World[]): Promise<void> {
         await Promise.all(
             worlds.map(w => w.resources.get(AsyncSystemResource)?.done ?? Promise.resolve()),
         );
-        await new Promise(resolve => setTimeout(resolve, 2));
+        await Promise.resolve();
     }
 }
 

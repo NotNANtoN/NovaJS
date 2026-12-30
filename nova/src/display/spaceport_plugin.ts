@@ -80,7 +80,7 @@ import { ResizeEvent, ScreenSize } from './screen_size_plugin';
 import { persistDeparture } from './spaceport_departure';
 import { STAGE_Z } from './stage_layers';
 import { Stage } from './stage_resource';
-import { StatusBarResource } from './status_bar';
+import { StatusBarResource } from './status_bar_resource';
 import { MegaSystemMapResource, StarmapResource } from './starmap_plugin';
 import { combatShopTransaction } from '../nova_plugin/combat_resources';
 import { BayAmmoComponent } from '../nova_plugin/weapon_plugin';

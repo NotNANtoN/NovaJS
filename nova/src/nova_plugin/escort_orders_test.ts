@@ -51,7 +51,12 @@ for (const inherentAI of [1, 3, 4]) it(`follows D/F/V orders over the network (i
     ship.components.set(MultiplayerData, { owner: 'pilot' });
     client.entities.set('player', ship);
 
-    const step = async () => { client.step(); server.step(); network.advance(); await new Promise(r => setTimeout(r, 0)); };
+    const flushMicrotasks = async () => {
+        for (let i = 0; i < 4; i++) {
+            await Promise.resolve();
+        }
+    };
+    const step = async () => { client.step(); server.step(); network.advance(); await flushMicrotasks(); };
     const escortEntry = () => [...server.entities].find(([, e]) => e.components.has(HiredEscortComponent))!;
     const dist = (w: World, a: string, b: string) => {
         const pa = w.entities.get(a)!.components.get(MovementStateComponent)!.position;

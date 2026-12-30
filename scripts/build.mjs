@@ -3,14 +3,17 @@ import { cp, mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execSync } from "node:child_process";
-import { build } from "esbuild";
+import { build, context } from "esbuild";
 import { packedPngPlugin } from "./packed_png_plugin.mjs";
 
+const watchMode = process.argv.includes("--watch");
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const distPath = path.join(projectRoot, "dist");
 const buildInfoFile = path.join(projectRoot, "nova/src/client/build_info.json");
 
-await rm(distPath, { recursive: true, force: true });
+if (!watchMode) {
+    await rm(distPath, { recursive: true, force: true });
+}
 await mkdir(distPath, { recursive: true });
 const sourceAssetsDir = path.join(projectRoot, "nova/assets");
 if (existsSync(sourceAssetsDir)) {
@@ -69,6 +72,26 @@ const browserOptimizationPlugin = {
     },
 };
 
+function watchTimingPlugin(label) {
+    return {
+        name: `watch-timing-${label}`,
+        setup(buildContext) {
+            let startedAt = 0;
+            buildContext.onStart(() => {
+                startedAt = Date.now();
+            });
+            buildContext.onEnd((result) => {
+                const elapsedMs = Date.now() - startedAt;
+                if (result.errors.length > 0) {
+                    console.error(`[watch] ${label} failed (${result.errors.length} error(s)) in ${elapsedMs}ms`);
+                } else {
+                    console.log(`[watch] ${label} built in ${elapsedMs}ms`);
+                }
+            });
+        },
+    };
+}
+
 const commonOptions = {
     absWorkingDir: projectRoot,
     bundle: true,
@@ -77,7 +100,7 @@ const commonOptions = {
         __BUILD_MESSAGE__: JSON.stringify(commitMessage),
         __BUILD_DATE__: JSON.stringify(commitDate),
     },
-    logLevel: "info",
+    logLevel: watchMode ? "warning" : "info",
     plugins: [packedPngPlugin(projectRoot)],
     resolveExtensions: [".mjs", ".js", ".ts", ".tsx", ".jsx"],
     sourcemap: true,
@@ -86,43 +109,83 @@ const commonOptions = {
     tsconfig: path.join(projectRoot, "tsconfig.json"),
 };
 
-await Promise.all([
-    build({
-        ...commonOptions,
-        chunkNames: "chunks/[name]-[hash]",
-        entryPoints: {
-            browser_bundle: path.join(projectRoot, "nova/src/browser.ts"),
-        },
-        format: "esm",
-        mainFields: ["browser", "module", "main"],
-        minify: true,
-        outdir: distPath,
-        platform: "browser",
-        plugins: [packedPngPlugin(projectRoot), browserOptimizationPlugin],
-        splitting: true,
-    }),
-    build({
-        ...commonOptions,
-        entryPoints: [path.join(projectRoot, "nova/src/server/parsing/nova_parse_worker.ts")],
-        external: ["lamejs"],
-        format: "esm",
-        banner: {
-            js: 'import { createRequire as __createRequire } from "node:module"; import { fileURLToPath as __fileURLToPath } from "node:url"; import { dirname as __dirnameFunc } from "node:path"; const require = __createRequire(import.meta.url); const __filename = __fileURLToPath(import.meta.url); const __dirname = __dirnameFunc(__filename);',
-        },
-        keepNames: true,
-        outfile: path.join(distPath, "nova_parse_worker.js"),
-        platform: "node",
-    }),
-    build({
-        ...commonOptions,
-        entryPoints: [path.join(projectRoot, "nova/server.ts")],
-        external: ["sharp"],
-        format: "esm",
-        banner: {
-            js: 'import { createRequire as __createRequire } from "node:module"; import { fileURLToPath as __fileURLToPath } from "node:url"; import { dirname as __dirnameFunc } from "node:path"; const require = __createRequire(import.meta.url); const __filename = __fileURLToPath(import.meta.url); const __dirname = __dirnameFunc(__filename);',
-        },
-        keepNames: true,
-        outfile: path.join(distPath, "server.js"),
-        platform: "node",
-    }),
-]);
+const nodeBanner = {
+    js: 'import { createRequire as __createRequire } from "node:module"; import { fileURLToPath as __fileURLToPath } from "node:url"; import { dirname as __dirnameFunc } from "node:path"; const require = __createRequire(import.meta.url); const __filename = __fileURLToPath(import.meta.url); const __dirname = __dirnameFunc(__filename);',
+};
+
+const browserOptions = {
+    ...commonOptions,
+    chunkNames: "chunks/[name]-[hash]",
+    entryPoints: {
+        browser_bundle: path.join(projectRoot, "nova/src/browser.ts"),
+    },
+    format: "esm",
+    mainFields: ["browser", "module", "main"],
+    minify: !watchMode,
+    outdir: distPath,
+    platform: "browser",
+    plugins: [
+        packedPngPlugin(projectRoot),
+        browserOptimizationPlugin,
+        ...(watchMode ? [watchTimingPlugin("browser_bundle")] : []),
+    ],
+    splitting: true,
+};
+
+const parseWorkerOptions = {
+    ...commonOptions,
+    entryPoints: [path.join(projectRoot, "nova/src/server/parsing/nova_parse_worker.ts")],
+    external: ["lamejs"],
+    format: "esm",
+    banner: nodeBanner,
+    keepNames: true,
+    outfile: path.join(distPath, "nova_parse_worker.js"),
+    platform: "node",
+    plugins: [
+        packedPngPlugin(projectRoot),
+        ...(watchMode ? [watchTimingPlugin("nova_parse_worker")] : []),
+    ],
+};
+
+const serverOptions = {
+    ...commonOptions,
+    entryPoints: [path.join(projectRoot, "nova/server.ts")],
+    external: ["sharp", "bun:sqlite"],
+    format: "esm",
+    banner: nodeBanner,
+    keepNames: true,
+    outfile: path.join(distPath, "server.js"),
+    platform: "node",
+    plugins: [
+        packedPngPlugin(projectRoot),
+        ...(watchMode ? [watchTimingPlugin("server")] : []),
+    ],
+};
+
+if (watchMode) {
+    const contexts = await Promise.all([
+        context(browserOptions),
+        context(parseWorkerOptions),
+        context(serverOptions),
+    ]);
+    await Promise.all(contexts.map(ctx => ctx.watch()));
+    console.log("[watch] Watching browser_bundle, nova_parse_worker, and server for changes...");
+
+    let shuttingDown = false;
+    const shutdown = async () => {
+        if (shuttingDown) {
+            return;
+        }
+        shuttingDown = true;
+        await Promise.all(contexts.map(ctx => ctx.dispose()));
+        process.exit(0);
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+} else {
+    await Promise.all([
+        build(browserOptions),
+        build(parseWorkerOptions),
+        build(serverOptions),
+    ]);
+}
