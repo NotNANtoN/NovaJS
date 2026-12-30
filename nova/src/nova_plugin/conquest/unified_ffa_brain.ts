@@ -191,6 +191,7 @@ export const UNIFIED_TRUNK_IN =
     + UNIFIED_RADAR_OUT_CH * 4; // 4-quadrant circular-conv radar (32) => 60 + 224 = 284
 export const UNIFIED_V5_TRUNK_IN = UNIFIED_TRUNK_IN - UNIFIED_CORE_DIM + UNIFIED_CORE_EMB_DIM; // 64 + 224 = 288
 
+export const UNIFIED_MAX_RES_H = 1024;
 export const UNIFIED_GRU_H = 32;
 export const UNIFIED_MAX_GRU_H = 64;
 export type UnifiedRnnType = 'gru' | 'none';
@@ -566,7 +567,7 @@ export function loadUnifiedFfaWeights(
     const isV12 = isV13 || json.obsDim === UNIFIED_V12_OBS_DIM;
     const isV4 = isV12 || json.obsDim === UNIFIED_OBS_DIM;
     const isV3 = json.obsDim === UNIFIED_V3_OBS_DIM;
-    if (!(H > 0 && H <= 512) || !(G > 0 && G <= UNIFIED_MAX_GRU_H && G % 4 === 0) || (!isV4 && !isV3)) {
+    if (!(H > 0 && H <= UNIFIED_MAX_RES_H) || !(G > 0 && G <= UNIFIED_MAX_GRU_H && G % 4 === 0) || (!isV4 && !isV3)) {
         return undefined;
     }
     const coreDim = isV13 ? UNIFIED_V13_CORE_DIM : (isV12 ? UNIFIED_V12_CORE_DIM : UNIFIED_CORE_DIM);
@@ -656,7 +657,7 @@ export function loadUnifiedFfaWeights(
     const hasIntentHead = Boolean(!hasDualRouter && json.hasIntentHead && json.wIntH && json.wIntG && json.bInt && json.wIntGate && json.wIntShift);
     const wIntH = hasIntentHead && json.wIntH && json.scaleWIntH !== undefined ? decodeQuant(json.wIntH, json.scaleWIntH, eb) : undefined;
 
-    const simdArena = W1A1SimdArena.create(Math.max(512 * 1024, H * H * (hasFc2d ? 4 : (hasFc2c ? 3 : 2)) + 256 * 1024));
+    const simdArena = W1A1SimdArena.create(Math.max(512 * 1024, H * H * (hasFc2d ? 4 : (hasFc2c ? 3 : 2)) + 512 * 1024));
     const simdW1 = simdArena?.registerLayer(w1Bin, H, trunkIn, w1Alpha, b1);
     const simdWGi = simdArena?.registerLayer(wGiBin, 3 * G, H, wGiAlpha, bGi);
     const simdW2 = simdArena?.registerLayer(w2Bin, H, H, w2Alpha, b2);
@@ -813,14 +814,14 @@ const SCRATCH_U_ENC1 = new Float32Array(UNIFIED_ATTN_H);
 const SCRATCH_U_EMB = new Float32Array(12 * UNIFIED_ATTN_H);
 const SCRATCH_U_LOGIT0 = new Float32Array(12);
 const SCRATCH_U_LOGIT1 = new Float32Array(12);
-const SCRATCH_U_H1 = new Float32Array(512);
-const SCRATCH_U_H2 = new Float32Array(512);
-const SCRATCH_U_TMP = new Float32Array(512);
-const SCRATCH_U_V_JS = new Float32Array(5 * 512);
+const SCRATCH_U_H1 = new Float32Array(UNIFIED_MAX_RES_H);
+const SCRATCH_U_H2 = new Float32Array(UNIFIED_MAX_RES_H);
+const SCRATCH_U_TMP = new Float32Array(UNIFIED_MAX_RES_H);
+const SCRATCH_U_V_JS = new Float32Array(5 * UNIFIED_MAX_RES_H);
 const SCRATCH_U_CORE_EMB = new Float32Array(UNIFIED_CORE_EMB_DIM);
 const SCRATCH_U_SHIP_EMB = new Float32Array(UNIFIED_MAX_SHIPS * UNIFIED_ATTN_H);
 const SCRATCH_U_TGT_Q = new Float32Array(UNIFIED_ATTN_H);
-const SCRATCH_U_PACK = new Int32Array(16);
+const SCRATCH_U_PACK = new Int32Array(UNIFIED_MAX_RES_H >>> 5);
 const SCRATCH_U_PACK_G = new Int32Array(4);
 const SCRATCH_U_GRU_I = new Float32Array(3 * UNIFIED_MAX_GRU_H);
 const SCRATCH_U_GRU_H = new Float32Array(3 * UNIFIED_MAX_GRU_H);

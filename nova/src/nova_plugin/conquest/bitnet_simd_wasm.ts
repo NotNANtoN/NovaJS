@@ -751,28 +751,28 @@ export class W1A1SimdArena {
         this.packSignsFn = packSignsFn;
         this.siluFn = siluFn;
         this.softcapFn = softcapFn;
-        // Reserve first 8 KB for scratch buffers:
-        //   0..511:    packed bit input (up to 4096 bits)
-        //   512..2559: matvec float output (512 f32)
-        //   2560..4607: f32_gemv float input (512 f32)
-        //   4608..6655: f32_gemv float output (512 f32)
-        //   6656..6719: alpha weights scratch (16 f32)
+        // Reserve first 16 KB for scratch buffers (supports resH up to 1024):
+        //   0..511:       packed bit input (up to 4096 bits)
+        //   512..4607:    matvec float output (1024 f32)
+        //   4608..8703:   f32_gemv float input (1024 f32)
+        //   8704..12799:  f32_gemv float output (1024 f32)
+        //   12800..12863: alpha weights scratch (16 f32)
         this.xOff = 0;
         this.outOff = 512;
-        this.f32InOff = 2560;
-        this.f32OutOff = 4608;
-        this.alphaScratchOff = 6656;
-        this.cursor = 8192;
+        this.f32InOff = 4608;
+        this.f32OutOff = 8704;
+        this.alphaScratchOff = 12800;
+        this.cursor = 16384;
         this.xView = new Int32Array(memory.buffer, this.xOff, 128);
-        this.outView = new Float32Array(memory.buffer, this.outOff, 512);
-        this.f32InView = new Float32Array(memory.buffer, this.f32InOff, 512);
-        this.f32OutView = new Float32Array(memory.buffer, this.f32OutOff, 512);
+        this.outView = new Float32Array(memory.buffer, this.outOff, 1024);
+        this.f32InView = new Float32Array(memory.buffer, this.f32InOff, 1024);
+        this.f32OutView = new Float32Array(memory.buffer, this.f32OutOff, 1024);
         this.alphaScratchView = new Float32Array(memory.buffer, this.alphaScratchOff, 16);
     }
 
     static create(totalBytesNeeded = 512 * 1024): W1A1SimdArena | undefined {
         try {
-            const pages = Math.max(8, Math.ceil((totalBytesNeeded + 16384) / 65536));
+            const pages = Math.max(8, Math.ceil((totalBytesNeeded + 24576) / 65536));
             const bytes = buildW1A1SimdWasmBytes(pages);
             const mod = new WebAssembly.Module(bytes as BufferSource);
             const inst = new WebAssembly.Instance(mod);
