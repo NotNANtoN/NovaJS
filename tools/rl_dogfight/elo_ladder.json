@@ -238,7 +238,7 @@
       "generation": 13,
       "date": "2026-12-29",
       "deployed_live": true,
-      "is_current_live": true,
+      "is_current_live": false,
       "gauntlet": "",
       "weights_path": "nova/src/nova_plugin/conquest/unified_ffa_weights.json",
       "highlight": "Balanced Apex (6E/2M/4Endg PFSP vs 3x v15b + 2x v15c + v15d + v14d/c, zero-churn, 0 pD)"
@@ -267,8 +267,8 @@
       "label": "v16c-u048",
       "generation": 16,
       "date": "2026-12-30",
-      "deployed_live": false,
-      "is_current_live": false,
+      "deployed_live": true,
+      "is_current_live": true,
       "gauntlet": "",
       "weights_path": "tools/rl_dogfight/runs/v16c_early_apex/cand_u048.json",
       "highlight": "v16c Clean Core Apex (d3+NoRNN, 6E/2M/4Endg, 344KB)"
