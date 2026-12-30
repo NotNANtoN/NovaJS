@@ -12,7 +12,6 @@ import { MovementState, MovementStateComponent } from "nova_ecs/plugins/movement
 import { MultiplayerData } from "nova_ecs/plugins/multiplayer_plugin";
 import { TimeResource } from "nova_ecs/plugins/time_plugin";
 import { Query } from "nova_ecs/query";
-import { Resource } from "nova_ecs/resource";
 import { StatusBarResource } from "./status_bar_resource";
 import { System } from "nova_ecs/system";
 import { SingletonComponent } from "nova_ecs/world";

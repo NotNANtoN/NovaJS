@@ -150,7 +150,7 @@ const parseWorkerOptions = {
 const serverOptions = {
     ...commonOptions,
     entryPoints: [path.join(projectRoot, "nova/server.ts")],
-    external: ["sharp", "bun:sqlite"],
+    external: ["sharp"],
     format: "esm",
     banner: nodeBanner,
     keepNames: true,
@@ -163,12 +163,25 @@ const serverOptions = {
 };
 
 if (watchMode) {
-    const contexts = await Promise.all([
+    const settled = await Promise.allSettled([
         context(browserOptions),
         context(parseWorkerOptions),
         context(serverOptions),
     ]);
-    await Promise.all(contexts.map(ctx => ctx.watch()));
+    const contexts = settled
+        .filter(result => result.status === "fulfilled")
+        .map(result => result.value);
+    const firstFailure = settled.find(result => result.status === "rejected");
+    if (firstFailure) {
+        await Promise.allSettled(contexts.map(ctx => ctx.dispose()));
+        throw firstFailure.reason;
+    }
+    try {
+        await Promise.all(contexts.map(ctx => ctx.watch()));
+    } catch (error) {
+        await Promise.allSettled(contexts.map(ctx => ctx.dispose()));
+        throw error;
+    }
     console.log("[watch] Watching browser_bundle, nova_parse_worker, and server for changes...");
 
     let shuttingDown = false;
@@ -177,8 +190,11 @@ if (watchMode) {
             return;
         }
         shuttingDown = true;
-        await Promise.all(contexts.map(ctx => ctx.dispose()));
-        process.exit(0);
+        try {
+            await Promise.allSettled(contexts.map(ctx => ctx.dispose()));
+        } finally {
+            process.exit(0);
+        }
     };
     process.on("SIGINT", shutdown);
     process.on("SIGTERM", shutdown);

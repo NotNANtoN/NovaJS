@@ -102,9 +102,15 @@ function drainStream(stream, chunks) {
                     chunks.push(decoder.decode(value, { stream: true }));
                 }
             }
+            const tail = decoder.decode();
+            if (tail) {
+                chunks.push(tail);
+            }
         } catch {}
     })();
 }
+
+let stopping = false;
 
 try {
     // Schedule larger test files first (LPT) so heavy simulations start immediately
@@ -141,7 +147,7 @@ try {
         banner: {
             js: 'import { createRequire as __createRequire } from "node:module"; import { fileURLToPath as __fileURLToPath } from "node:url"; import { dirname as __dirnameFunc } from "node:path"; const require = __createRequire(import.meta.url); const __filename = __fileURLToPath(import.meta.url); const __dirname = __dirnameFunc(__filename);',
         },
-        external: ['jasmine', 'sharp', 'esbuild', 'bun:sqlite', 'rxjs'],
+        external: ['jasmine', 'sharp', 'esbuild', 'rxjs'],
         tsconfig: path.join(root, 'tsconfig.json'),
         logLevel: 'error',
     });
@@ -154,9 +160,13 @@ try {
     };
 
     function spawnPersistentWorker() {
+        let exited = false;
+        let exitCode = null;
         let resolveNext = null;
+        const pendingMessages = [];
         const stdoutChunks = [];
         const stderrChunks = [];
+
         const proc = Bun.spawn([process.execPath, runner, '--worker'], {
             cwd: root,
             env: workerEnv,
@@ -167,38 +177,67 @@ try {
                     const resolve = resolveNext;
                     resolveNext = null;
                     resolve(msg);
+                } else {
+                    pendingMessages.push(msg);
                 }
             },
         });
         activeWorkers.add(proc);
-        drainStream(proc.stdout, stdoutChunks);
-        drainStream(proc.stderr, stderrChunks);
+        const stdoutDone = drainStream(proc.stdout, stdoutChunks);
+        const stderrDone = drainStream(proc.stderr, stderrChunks);
 
-        const waitMessage = () => new Promise(resolve => {
-            resolveNext = resolve;
-            proc.exited.then(code => {
-                activeWorkers.delete(proc);
-                if (resolveNext === resolve) {
-                    resolveNext = null;
-                    resolve({
-                        ok: false,
-                        exited: true,
-                        failures: [`Test worker exited unexpectedly with code ${code}`],
-                    });
-                }
-            });
+        const exitedPromise = proc.exited.then(code => {
+            exited = true;
+            exitCode = code;
+            activeWorkers.delete(proc);
+            if (resolveNext) {
+                const resolve = resolveNext;
+                resolveNext = null;
+                resolve({
+                    ok: false,
+                    exited: true,
+                    exitCode: code,
+                    failures: [`Test worker exited unexpectedly with code ${code}`],
+                });
+            }
+            return code;
         });
+
+        const waitMessage = () => {
+            if (pendingMessages.length > 0) {
+                return Promise.resolve(pendingMessages.shift());
+            }
+            if (exited) {
+                return Promise.resolve({
+                    ok: false,
+                    exited: true,
+                    exitCode,
+                    failures: [`Test worker exited unexpectedly with code ${exitCode}`],
+                });
+            }
+            return new Promise(resolve => {
+                resolveNext = resolve;
+            });
+        };
 
         return {
             proc,
             stdoutChunks,
             stderrChunks,
+            stdoutDone,
+            stderrDone,
+            isExited() {
+                return exited;
+            },
             waitMessage,
-            kill() {
+            async killAndDrain() {
                 activeWorkers.delete(proc);
-                try {
-                    proc.kill();
-                } catch {}
+                if (!exited) {
+                    try {
+                        proc.kill();
+                    } catch {}
+                }
+                await Promise.allSettled([exitedPromise, stdoutDone, stderrDone]);
             },
         };
     }
@@ -207,25 +246,65 @@ try {
 
     async function runWorkerPool() {
         let worker = null;
+
+        async function ensureWorker() {
+            if (worker && !worker.isExited()) {
+                return worker;
+            }
+            if (worker) {
+                await worker.killAndDrain();
+                worker = null;
+            }
+            if (stopping) {
+                return null;
+            }
+            const nextWorker = spawnPersistentWorker();
+            const ready = await nextWorker.waitMessage();
+            if (!ready?.ready) {
+                await nextWorker.killAndDrain();
+                const details = [
+                    ...(ready?.failures ?? []),
+                    nextWorker.stderrChunks.join('').trim(),
+                ].filter(Boolean).join('\n');
+                stopping = true;
+                throw new Error(
+                    details
+                        ? `Test worker failed to initialize:\n${details}`
+                        : 'Test worker failed to initialize',
+                );
+            }
+            worker = nextWorker;
+            return worker;
+        }
+
         try {
-            while (nextIndex < compiledEntries.length) {
+            while (!stopping && nextIndex < compiledEntries.length) {
                 const { test, output } = compiledEntries[nextIndex++];
-                if (!worker) {
-                    worker = spawnPersistentWorker();
-                    const ready = await worker.waitMessage();
-                    if (!ready?.ready) {
-                        worker.kill();
-                        worker = null;
-                        throw new Error('Test worker failed to initialize');
-                    }
+                let active = await ensureWorker();
+                if (!active) {
+                    break;
                 }
 
-                worker.stdoutChunks.length = 0;
-                worker.stderrChunks.length = 0;
+                active.stdoutChunks.length = 0;
+                active.stderrChunks.length = 0;
                 const testStart = Date.now();
-                const responsePromise = worker.waitMessage();
-                worker.proc.send({ file: output });
-                const result = await responsePromise;
+                let sent = false;
+                try {
+                    active.proc.send({ file: output });
+                    sent = true;
+                } catch {
+                    await active.killAndDrain();
+                    worker = null;
+                    active = await ensureWorker();
+                    if (!active) {
+                        break;
+                    }
+                    active.stdoutChunks.length = 0;
+                    active.stderrChunks.length = 0;
+                    active.proc.send({ file: output });
+                    sent = true;
+                }
+                const result = sent ? await active.waitMessage() : null;
                 const elapsedMs = Date.now() - testStart;
 
                 timings.push({
@@ -235,26 +314,26 @@ try {
 
                 if (!result?.ok) {
                     failures++;
-                    // Give buffered stdout/stderr pipes a brief moment to flush on failure.
-                    await new Promise(resolve => setTimeout(resolve, 15));
+                    // Recycle worker on any failure or crash and wait for stdout/stderr EOF
+                    // so output is complete and shared-chunk singletons cannot leak.
+                    await active.killAndDrain();
+                    worker = null;
                     console.error(`\nFAILED: ${path.relative(root, test)}`);
                     if (result?.failures?.length) {
                         for (const failure of result.failures) {
                             console.error(failure);
                         }
                     }
-                    const stdout = worker.stdoutChunks.join('');
-                    const stderr = worker.stderrChunks.join('');
+                    const stdout = active.stdoutChunks.join('');
+                    const stderr = active.stderrChunks.join('');
                     if (stdout) {
                         console.log(stdout);
                     }
                     if (stderr) {
                         console.error(stderr);
                     }
-                }
-
-                if (result?.exited) {
-                    worker.kill();
+                } else if (result.exited || active.isExited()) {
+                    await active.killAndDrain();
                     worker = null;
                 }
 
@@ -262,13 +341,21 @@ try {
                 process.stdout.write(`\r[${completed}/${tests.length}] Running test suite...`);
             }
         } finally {
-            worker?.kill();
+            if (worker) {
+                await worker.killAndDrain();
+                worker = null;
+            }
         }
     }
 
     const workers = Array.from({ length: concurrency }, () => runWorkerPool());
-    await Promise.all(workers);
+    const results = await Promise.allSettled(workers);
+    const firstRejection = results.find(r => r.status === 'rejected');
+    if (firstRejection) {
+        throw firstRejection.reason;
+    }
 } finally {
+    stopping = true;
     process.off('SIGINT', onSigInt);
     process.off('SIGTERM', onSigTerm);
     cleanedUp = true;

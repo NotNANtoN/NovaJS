@@ -14,6 +14,38 @@ function formatExpectations(expectations) {
         .join('\n');
 }
 
+function copyFunctionDescriptors(target, source) {
+    const descriptors = Object.getOwnPropertyDescriptors(source);
+    delete descriptors.length;
+    delete descriptors.name;
+    delete descriptors.prototype;
+    for (const key of Reflect.ownKeys(descriptors)) {
+        try {
+            Object.defineProperty(target, key, descriptors[key]);
+        } catch {}
+    }
+    return target;
+}
+
+function captureDescriptors(obj, keys) {
+    const saved = new Map();
+    for (const key of keys) {
+        const desc = Object.getOwnPropertyDescriptor(obj, key);
+        if (desc) {
+            saved.set(key, desc);
+        }
+    }
+    return saved;
+}
+
+function restoreDescriptors(obj, saved) {
+    for (const [key, desc] of saved) {
+        try {
+            Object.defineProperty(obj, key, desc);
+        } catch {}
+    }
+}
+
 async function runSingleFile(file) {
     const jasmine = new Jasmine();
     jasmine.exitOnCompletion = false;
@@ -34,14 +66,39 @@ function runWorkerLoop() {
     const realClearTimeout = globalThis.clearTimeout;
     const realSetInterval = globalThis.setInterval;
     const realClearInterval = globalThis.clearInterval;
-    const realFetch = globalThis.fetch;
-    const realRandom = Math.random;
+    const realSetImmediate = globalThis.setImmediate;
+    const realClearImmediate = globalThis.clearImmediate;
     const realDate = globalThis.Date;
     const realPerformance = globalThis.performance;
-    const realConsoleLog = console.log;
-    const realConsoleWarn = console.warn;
-    const realConsoleError = console.error;
+    const realConsole = globalThis.console;
+    const defaultTimeoutInterval = jasmineCore.jasmine?.DEFAULT_TIMEOUT_INTERVAL ?? 5000;
+
     const baseGlobalKeys = new Set(Object.getOwnPropertyNames(globalThis));
+    const baseGlobalDescriptors = captureDescriptors(globalThis, [
+        'setTimeout',
+        'clearTimeout',
+        'setInterval',
+        'clearInterval',
+        'setImmediate',
+        'clearImmediate',
+        'fetch',
+        'Date',
+        'performance',
+        'console',
+    ]);
+    const baseMathDescriptors = captureDescriptors(Math, ['random']);
+    const baseDateDescriptors = captureDescriptors(realDate, ['now']);
+    const basePerformanceDescriptors = realPerformance
+        ? captureDescriptors(realPerformance, ['now'])
+        : new Map();
+    const baseConsoleDescriptors = captureDescriptors(realConsole, [
+        'log',
+        'warn',
+        'error',
+        'info',
+        'debug',
+    ]);
+    const baseEnv = { ...process.env };
 
     process.on('message', async (msg) => {
         if (!msg || typeof msg.file !== 'string') {
@@ -49,11 +106,12 @@ function runWorkerLoop() {
         }
         const activeTimeouts = new Set();
         const activeIntervals = new Set();
+        const activeImmediates = new Set();
         const failures = [];
         const prevRejectionListeners = new Set(process.listeners('unhandledRejection'));
         const prevExceptionListeners = new Set(process.listeners('uncaughtException'));
 
-        globalThis.setTimeout = Object.assign((fn, delay, ...args) => {
+        globalThis.setTimeout = copyFunctionDescriptors((fn, delay, ...args) => {
             const id = realSetTimeout((...cbArgs) => {
                 activeTimeouts.delete(id);
                 if (typeof fn === 'function') {
@@ -69,7 +127,7 @@ function runWorkerLoop() {
             return realClearTimeout(id);
         };
 
-        globalThis.setInterval = Object.assign((fn, delay, ...args) => {
+        globalThis.setInterval = copyFunctionDescriptors((fn, delay, ...args) => {
             const id = realSetInterval(fn, delay, ...args);
             activeIntervals.add(id);
             return id;
@@ -80,10 +138,31 @@ function runWorkerLoop() {
             return realClearInterval(id);
         };
 
+        if (typeof realSetImmediate === 'function' && typeof realClearImmediate === 'function') {
+            globalThis.setImmediate = copyFunctionDescriptors((fn, ...args) => {
+                const id = realSetImmediate((...cbArgs) => {
+                    activeImmediates.delete(id);
+                    if (typeof fn === 'function') {
+                        fn(...cbArgs);
+                    }
+                }, ...args);
+                activeImmediates.add(id);
+                return id;
+            }, realSetImmediate);
+
+            globalThis.clearImmediate = (id) => {
+                activeImmediates.delete(id);
+                return realClearImmediate(id);
+            };
+        }
+
         let ok = false;
         let specs = 0;
         try {
             jasmineCore.reset();
+            if (jasmineCore.jasmine) {
+                jasmineCore.jasmine.DEFAULT_TIMEOUT_INTERVAL = defaultTimeoutInterval;
+            }
             const jasmine = new Jasmine();
             jasmine.exitOnCompletion = false;
             jasmine.clearReporters();
@@ -122,7 +201,12 @@ function runWorkerLoop() {
             const result = await jasmine.execute();
             ok = result.overallStatus === 'passed';
             if (!ok && failures.length === 0) {
-                failures.push(`Jasmine finished with overallStatus=${result.overallStatus}`);
+                const reason = result.overallStatus === 'incomplete' && result.incompleteReason
+                    ? ` (${result.incompleteReason})`
+                    : '';
+                failures.push(
+                    `Jasmine finished with overallStatus=${result.overallStatus}${reason}`,
+                );
             }
         } catch (err) {
             ok = false;
@@ -131,27 +215,53 @@ function runWorkerLoop() {
             try {
                 globalThis.jasmine?.clock?.().uninstall();
             } catch {}
+            try {
+                if (jasmineCore.jasmine) {
+                    jasmineCore.jasmine.DEFAULT_TIMEOUT_INTERVAL = defaultTimeoutInterval;
+                }
+            } catch {}
             for (const id of activeIntervals) {
-                realClearInterval(id);
+                try {
+                    realClearInterval(id);
+                } catch {}
             }
             for (const id of activeTimeouts) {
-                realClearTimeout(id);
+                try {
+                    realClearTimeout(id);
+                } catch {}
             }
-            globalThis.setTimeout = realSetTimeout;
-            globalThis.clearTimeout = realClearTimeout;
-            globalThis.setInterval = realSetInterval;
-            globalThis.clearInterval = realClearInterval;
-            globalThis.fetch = realFetch;
-            Math.random = realRandom;
-            globalThis.Date = realDate;
-            globalThis.performance = realPerformance;
-            console.log = realConsoleLog;
-            console.warn = realConsoleWarn;
-            console.error = realConsoleError;
+            if (typeof realClearImmediate === 'function') {
+                for (const id of activeImmediates) {
+                    try {
+                        realClearImmediate(id);
+                    } catch {}
+                }
+            }
+            restoreDescriptors(globalThis, baseGlobalDescriptors);
+            restoreDescriptors(Math, baseMathDescriptors);
+            restoreDescriptors(realDate, baseDateDescriptors);
+            if (realPerformance) {
+                restoreDescriptors(realPerformance, basePerformanceDescriptors);
+            }
+            restoreDescriptors(realConsole, baseConsoleDescriptors);
             for (const key of Object.getOwnPropertyNames(globalThis)) {
                 if (!baseGlobalKeys.has(key)) {
                     try {
                         delete globalThis[key];
+                    } catch {}
+                }
+            }
+            for (const key of Object.keys(process.env)) {
+                if (!(key in baseEnv)) {
+                    try {
+                        delete process.env[key];
+                    } catch {}
+                }
+            }
+            for (const [key, value] of Object.entries(baseEnv)) {
+                if (process.env[key] !== value) {
+                    try {
+                        process.env[key] = value;
                     } catch {}
                 }
             }
