@@ -16,6 +16,7 @@ import { ClassicDialog } from './classic_dialog';
 import { COMMS_SCROLLBAR_THUMB_COLOR, Comms } from './comms_panel';
 import { GAMBLE_BUTTON_LAYOUT, GambleDialog } from './gamble_dialog';
 import { HangarDialog } from './hangar_dialog';
+import { summarizeAllPlanetHangars } from '../nova_plugin/conquest_cargo';
 import { HIRE_BACKGROUND, HIRE_ESCORT_BUTTON_LAYOUT, HireEscortDialog } from './hire_escort_dialog';
 import { ItemGrid } from './item_grid';
 import { formatPrice } from './outfitter';
@@ -228,6 +229,142 @@ describe('HangarDialog pagination beyond 6 collectibles', () => {
         expect((hangar as any).selectedIndex).toBe(7);
         expect((hangar as any).scrollOffset).toBe(2);
         hangar.destroy();
+        expect(hangar.container.destroyed).toBeTrue();
+    });
+
+    it('merges aliased planet and commodity keys in summarizeAllPlanetHangars and applies ffa_mega station bonus over raw Planet cache', async () => {
+        const gameData = stubGameData();
+        spyOn(PIXI.CanvasTextMetrics, 'measureText').and.returnValue({ width: 50, height: 12 } as any);
+
+        // 1. Alias planet bucket merging (`nova:128` empty + `128` populated, split stock, and aliased commodities)
+        const mergedEmptyFirst = summarizeAllPlanetHangars(
+            {
+                'nova:128': {},
+                '128': { 'Quantum Dust': 1, 'Exotic Matter': 1 },
+            },
+            'nova:128',
+            id => (id === 'nova:128' || id === '128' ? 'Earth' : id),
+        );
+        expect(mergedEmptyFirst.length).toBe(1);
+        expect(mergedEmptyFirst[0]!.planetId).toBe('nova:128');
+        expect(mergedEmptyFirst[0]!.isCurrentPort).toBeTrue();
+        expect(mergedEmptyFirst[0]!.totalTons).toBe(2);
+        expect(mergedEmptyFirst[0]!.items.length).toBe(1);
+        expect(mergedEmptyFirst[0]!.items[0]!.tons).toBe(2);
+        expect(mergedEmptyFirst[0]!.readyDiscounts).toContain('Flagships, Cloak & Attunement');
+        expect(mergedEmptyFirst[0]!.partialDiscounts).toEqual([]);
+
+        const mergedSplit = summarizeAllPlanetHangars(
+            {
+                'nova:128': { 'Exotic Matter': 1 },
+                '128': { 'Exotic Matter': 1, 'Salvage Core': 1 },
+            },
+            'nova:128',
+            () => 'Earth',
+        );
+        expect(mergedSplit.length).toBe(1);
+        expect(mergedSplit[0]!.totalTons).toBe(3);
+        expect(mergedSplit[0]!.items.find(i => i.commodity === 'Exotic Matter')?.tons).toBe(2);
+        expect(mergedSplit[0]!.items.find(i => i.commodity === 'Salvage Core')?.tons).toBe(1);
+
+        // 2. Cached raw retail Europa (`nova:160`, NOT a station in retail flags) must STILL get +15% station bonus in ffa_mega,
+        //    and must NOT get station bonus in story mode.
+        const rawRetailEuropa = { ...getDefaultPlanetData(), id: 'nova:160', name: 'Europa', flags: 0x0400 };
+        gameData.data.Planet.map.set('nova:160', rawRetailEuropa);
+        await gameData.data.Planet.get('nova:160');
+
+        const controlEvents = new Subject<any>();
+        const hangar = new HangarDialog(gameData as any, controlEvents);
+        const earth = { ...getDefaultPlanetData(), id: 'nova:128', name: 'Earth' };
+        hangar.setPlanetData(earth);
+
+        const state = createInitialPlayerState();
+        state.gameMode = 'ffa_mega';
+        state.credits = 485_000;
+        state.lastLandedPlanet = 'nova:128';
+        state.planetHangar = {
+            'nova:128': { 'Metallic Hydrogen': 3, 'Superconducting Lattice': 2 },
+            'nova:160': { 'Exotic Matter': 2 },
+            'conquest:sol_mars': { 'Platinum-Group Metals': 2 },
+            'conquest:dwarf_ceres': { 'Salvage Core': 3 },
+            'conquest:moon_titan': { 'Helium-3 Isotope': 4 },
+            'conquest:sol_venus': { 'Helium-3 Isotope': 2 },
+        };
+        const player = new Entity('pilot-ledger').addComponent(PlayerStateComponent, state);
+
+        const showPromise = hangar.show(player);
+        try {
+            await new Promise(r => setTimeout(r, 15));
+
+            expect(hangar.getViewMode()).toBe('local');
+            expect((hangar as any).infoBtn.state).toBe('normal');
+            expect((hangar as any).sellOneBtn.state).toBe('normal');
+            expect((hangar as any).doneBtn.container.position.y).toBe(238);
+            expect(((hangar as any).infoDialog as any).getButton('done')!.container.position.y).toBe(238);
+
+            // Switch to All Ports Ledger via keyboard `right` control event
+            controlEvents.next({ action: 'right', state: 'start' });
+            expect(hangar.getViewMode()).toBe('ledger');
+            expect((hangar as any).infoBtn.state).toBe('grey');
+            expect((hangar as any).sellOneBtn.state).toBe('grey');
+            expect((hangar as any).sellAllBtn.state).toBe('grey');
+            expect((hangar as any).doneBtn.state).toBe('normal');
+            expect((hangar as any).headerText.text).toContain('All Ports: 18t (6 hubs)');
+            expect((hangar as any).statusText.text).toContain('Total Vault Value:');
+
+            // Verify Europa row received +15% ffa_mega station bonus despite raw non-station Planet cache
+            const europaRow = (hangar as any).ledgerRows.find((r: any) => r.planetId === 'nova:160');
+            expect(europaRow).toBeDefined();
+            const baseExoticValue = europaRow.items[0].basePrice * 2;
+            expect(europaRow.estimatedCredits).toBe(Math.round(baseExoticValue * 1.15));
+
+            // Keyboard `properties` (`I`) must be a no-op in ledger mode (does not open infoDialog)
+            const openInfoSpy = spyOn((hangar as any).infoDialog, 'show').and.callThrough();
+            controlEvents.next({ action: 'properties', state: 'start' });
+            expect(openInfoSpy).not.toHaveBeenCalled();
+
+            // Selling while in ledger mode must be a safe no-op
+            const creditsBefore = state.credits;
+            await (hangar as any).sellSelected(1);
+            expect(state.credits).toBe(creditsBefore);
+
+            // Ledger pagination across 6 hubs (HANGAR_LEDGER_PAGE_SIZE = 5)
+            expect((hangar as any).ledgerScrollOffset).toBe(0);
+            for (let i = 0; i < 5; i++) {
+                controlEvents.next({ action: 'down', state: 'start' });
+            }
+            expect((hangar as any).ledgerSelectedIndex).toBe(5);
+            expect((hangar as any).ledgerScrollOffset).toBe(1);
+
+            // Busy guard must block selection/scroll/tab changes while a sale is in-flight
+            (hangar as any).busy = true;
+            controlEvents.next({ action: 'up', state: 'start' });
+            controlEvents.next({ action: 'left', state: 'start' });
+            (hangar as any).scrollLedgerBy(-1);
+            expect((hangar as any).ledgerSelectedIndex).toBe(5);
+            expect(hangar.getViewMode()).toBe('ledger');
+            (hangar as any).busy = false;
+
+            // Non-ffa_mega mode must NOT apply Mega station bonus to raw retail Europa
+            state.gameMode = 'story';
+            (hangar as any).renderInventory();
+            const europaStoryRow = (hangar as any).ledgerRows.find((r: any) => r.planetId === 'nova:160');
+            expect(europaStoryRow.estimatedCredits).toBe(baseExoticValue);
+
+            // Empty ledger state renders cleanly
+            state.planetHangar = {};
+            (hangar as any).renderInventory();
+            expect((hangar as any).ledgerRows.length).toBe(0);
+            expect((hangar as any).statusText.text).toContain('No rare collectibles vaulted');
+
+            // Switch back to This Port via keyboard `left` control event
+            controlEvents.next({ action: 'left', state: 'start' });
+            expect(hangar.getViewMode()).toBe('local');
+        } finally {
+            (hangar as any).done();
+            await showPromise;
+            hangar.destroy();
+        }
         expect(hangar.container.destroyed).toBeTrue();
     });
 });

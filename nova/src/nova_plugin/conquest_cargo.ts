@@ -578,6 +578,116 @@ export interface OtherPlanetHangarSummary {
     readonly items: readonly PlanetHangarEntry[];
 }
 
+export interface HangarLedgerRow {
+    readonly planetId: string;
+    readonly planetName: string;
+    readonly isCurrentPort: boolean;
+    readonly totalTons: number;
+    readonly estimatedCredits: number;
+    readonly items: readonly PlanetHangarEntry[];
+    readonly readyDiscounts: readonly string[];
+    readonly partialDiscounts: readonly string[];
+}
+
+/**
+ * Summarizes stored rare Hangar materials across ALL ports for the cross-port
+ * Hangar Ledger, placing the currently docked port first and computing ready
+ * fabrication discounts and estimated credit value per port.
+ */
+export function summarizeAllPlanetHangars(
+    hangar: Record<string, Record<string, number>> | undefined,
+    currentPlanetId: string | undefined,
+    resolvePlanetName: (planetId: string) => string,
+    options?: {
+        isStationPort?: (planetId: string) => boolean;
+        stationBonusPercent?: number;
+    },
+): HangarLedgerRow[] {
+    if (!hangar) return [];
+    const grouped: Array<{ planetId: string; mergedStock: Map<string, number> }> = [];
+    const stationPct = options?.stationBonusPercent ?? 0;
+
+    for (const [rawPlanetId, rawStock] of Object.entries(hangar)) {
+        if (!rawStock || typeof rawStock !== 'object') continue;
+        let bucket = grouped.find(g => sameResourceId(g.planetId, rawPlanetId));
+        if (!bucket) {
+            bucket = { planetId: rawPlanetId, mergedStock: new Map() };
+            grouped.push(bucket);
+        } else if (
+            (currentPlanetId && rawPlanetId === currentPlanetId && bucket.planetId !== currentPlanetId)
+            || (!bucket.planetId.startsWith('nova:') && rawPlanetId.startsWith('nova:'))
+        ) {
+            bucket.planetId = rawPlanetId;
+        }
+        for (const [commodity, rawTons] of Object.entries(rawStock)) {
+            const tons = Number.isFinite(rawTons) ? Math.floor(rawTons) : 0;
+            if (tons <= 0) continue;
+            const spec = conquestCommodityInfo(commodity);
+            bucket.mergedStock.set(spec.name, (bucket.mergedStock.get(spec.name) ?? 0) + tons);
+        }
+    }
+
+    const rows: HangarLedgerRow[] = [];
+    for (const { planetId, mergedStock } of grouped) {
+        if (mergedStock.size === 0) continue;
+        const items: PlanetHangarEntry[] = [];
+        for (const [commodityName, tons] of mergedStock) {
+            const spec = conquestCommodityInfo(commodityName);
+            items.push({
+                commodity: spec.name,
+                tons,
+                rarity: spec.rarity,
+                basePrice: spec.basePrice,
+                profile: getRareMaterialProfile(spec.name),
+            });
+        }
+        items.sort((a, b) => (b.basePrice - a.basePrice) || a.commodity.localeCompare(b.commodity));
+
+        const isCurrentPort = Boolean(currentPlanetId && sameResourceId(planetId, currentPlanetId));
+        const totalTons = items.reduce((sum, item) => sum + item.tons, 0);
+        const isStation = options?.isStationPort?.(planetId) ?? false;
+        const stationMult = isStation && stationPct > 0 ? (1 + stationPct / 100) : 1;
+        let estimatedCredits = 0;
+        const readyDiscounts: string[] = [];
+        const partialDiscounts: string[] = [];
+        for (const item of items) {
+            estimatedCredits += Math.round(item.tons * item.basePrice * stationMult);
+            const prof = item.profile ?? getRareMaterialProfile(item.commodity);
+            if (!prof) continue;
+            if (item.tons >= prof.requiredTons) {
+                if (!readyDiscounts.includes(prof.roleTag)) {
+                    readyDiscounts.push(prof.roleTag);
+                }
+            } else {
+                const label = `${item.tons}/${prof.requiredTons}t ${prof.roleTag}`;
+                if (!partialDiscounts.includes(label)) {
+                    partialDiscounts.push(label);
+                }
+            }
+        }
+        rows.push({
+            planetId,
+            planetName: resolvePlanetName(planetId),
+            isCurrentPort,
+            totalTons,
+            estimatedCredits,
+            items,
+            readyDiscounts,
+            partialDiscounts,
+        });
+    }
+
+    rows.sort((a, b) => {
+        if (a.isCurrentPort !== b.isCurrentPort) {
+            return a.isCurrentPort ? -1 : 1;
+        }
+        return (b.totalTons - a.totalTons)
+            || a.planetName.localeCompare(b.planetName)
+            || a.planetId.localeCompare(b.planetId);
+    });
+    return rows;
+}
+
 /**
  * Lists all planets with stored rare Hangar materials (optionally excluding
  * `excludePlanetId`) so Hangar dialogs, Ship Info, and Sol Map can show where
