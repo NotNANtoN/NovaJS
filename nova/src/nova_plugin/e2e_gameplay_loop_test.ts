@@ -343,18 +343,12 @@ describe('E2E core gameplay loop', () => {
         await gameData.data.Weapon.get('nova:300');
         await gameData.data.Weapon.get('nova:301');
 
-        let totalTicks = 0;
         const step = async (ticks = 1) => {
             for (let i = 0; i < ticks; i++) {
                 client.step();
                 server.step();
                 network.advance();
-                totalTicks++;
-                if ((totalTicks & 3) === 0) {
-                    await new Promise(resolve => setTimeout(resolve, 0));
-                } else {
-                    await Promise.resolve();
-                }
+                for (let j = 0; j < 4; j++) await Promise.resolve();
             }
         };
 

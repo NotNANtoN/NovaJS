@@ -17,7 +17,7 @@ import {
 import { ScreenSize } from './screen_size_plugin';
 import { STAGE_Z } from './stage_layers';
 import { Stage } from './stage_resource';
-import { StatusBarResource } from './status_bar';
+import { StatusBarResource } from './status_bar_resource';
 
 export {
     COMM_COLOR_BROADCAST,

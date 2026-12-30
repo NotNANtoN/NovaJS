@@ -52,6 +52,17 @@ async function setupLanding() {
 }
 
 describe('spaceport landing recovery', () => {
+    beforeAll(async () => {
+        // Pre-warm lazy chunks imported inside CombatLedger.transact so
+        // synchronous jasmine.clock() and single-tick settle() specs do not
+        // race first-time ESM chunk loading when code-splitting is enabled.
+        await Promise.all([
+            import('../nova_plugin/availability_core'),
+            import('../nova_plugin/player_contribute'),
+            import('../nova_plugin/cron_plugin'),
+        ]);
+    });
+
     it('restores the actual LandSystem entity after an open rejection without running landing side effects', async () => {
         const { authority, world, spaceport, land, state, settle } = await setupLanding();
         authority.position = [1000, 0];
@@ -293,7 +304,7 @@ describe('spaceport landing recovery', () => {
         try {
             jasmine.clock().mockDate(new Date(100_000));
             const showPromise = spaceport.show(ship, [], false);
-            for (let i = 0; i < 30; i++) await Promise.resolve();
+            for (let i = 0; i < 100; i++) await Promise.resolve();
 
             expect((spaceport as any).repairNotice.text).toContain('Repairing ship...');
 

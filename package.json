@@ -29,6 +29,7 @@
         "check:deadcode": "bun x knip --no-progress",
         "check:invariants": "bun scripts/check_invariants.ts",
         "dev": "bun run build && bun dist/server.js",
+        "dev:watch": "bun scripts/build.mjs --watch",
         "lint": "oxlint --config .oxlintrc.json",
         "prepare": "bun scripts/install-git-hooks.mjs",
         "start": "bun dist/server.js",

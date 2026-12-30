@@ -53,6 +53,7 @@ flycheck_*.el
 node_modules/
 dist/
 build/
+.tsbuildinfo
 
 # Python
 __pycache__/

@@ -41,7 +41,7 @@ describe('networked flagship swap', () => {
             client.step();
             server.step();
             network.advance();
-            await new Promise(r => setTimeout(r, 0));
+            for (let j = 0; j < 4; j++) await Promise.resolve();
         };
         for (let i = 0; i < 60; i++) await step();
 
