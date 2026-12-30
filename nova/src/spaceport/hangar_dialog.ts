@@ -21,6 +21,7 @@ import {
     summarizeAllPlanetHangars,
     summarizeOtherPlanetHangars,
 } from '../nova_plugin/conquest_cargo';
+import { sameResourceId } from '../common/resource_id';
 import { getMegaHubSpec } from '../nova_plugin/mega_system_hubs';
 import { isFfaMegaMode } from '../nova_plugin/conquest_config';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
@@ -371,6 +372,7 @@ export class HangarDialog extends Menu<Entity> {
         this.listContainer.eventMode = 'static';
         this.listContainer.hitArea = new PIXI.Rectangle(0, 0, 580, 336);
         this.listContainer.on('wheel', (event: PIXI.FederatedWheelEvent) => {
+            if (this.busy) return;
             const delta = event.deltaY > 0 ? 1 : -1;
             if (this.viewMode === 'ledger') {
                 if (this.ledgerRows.length <= HANGAR_LEDGER_PAGE_SIZE) return;
@@ -503,6 +505,7 @@ export class HangarDialog extends Menu<Entity> {
     }
 
     private scrollBy(delta: number): void {
+        if (this.busy) return;
         const maxOffset = Math.max(0, this.entries.length - HANGAR_PAGE_SIZE);
         const next = Math.max(0, Math.min(maxOffset, this.scrollOffset + delta));
         if (next === this.scrollOffset) return;
@@ -526,6 +529,7 @@ export class HangarDialog extends Menu<Entity> {
     }
 
     private scrollLedgerBy(delta: number): void {
+        if (this.busy) return;
         const maxOffset = Math.max(0, this.ledgerRows.length - HANGAR_LEDGER_PAGE_SIZE);
         const next = Math.max(0, Math.min(maxOffset, this.ledgerScrollOffset + delta));
         if (next === this.ledgerScrollOffset) return;
@@ -539,6 +543,7 @@ export class HangarDialog extends Menu<Entity> {
     }
 
     private moveSelection(delta: number): void {
+        if (this.busy) return;
         if (this.viewMode === 'ledger') {
             if (this.ledgerRows.length === 0) return;
             this.ledgerSelectedIndex =
@@ -611,7 +616,7 @@ export class HangarDialog extends Menu<Entity> {
         const hubWord = this.ledgerRows.length === 1 ? 'hub' : 'hubs';
 
         this.titleText.text = `${planetName} — Hangar Storage`;
-        this.headerText.text = `Credits: ${formatPrice(Math.floor(credits))}   •   All Ports: ${totalVaultTons}t across ${this.ledgerRows.length} ${hubWord}`;
+        this.headerText.text = `Credits: ${formatPrice(Math.floor(credits))} • All Ports: ${totalVaultTons}t (${this.ledgerRows.length} ${hubWord})`;
         this.statusText.text = this.ledgerRows.length > 0
             ? `Total Vault Value: ~${formatPrice(totalVaultCredits)}   •   Click 'This Port' to inspect or sell ${planetName} items.`
             : `No rare collectibles vaulted across any port yet.`;
@@ -813,10 +818,14 @@ export class HangarDialog extends Menu<Entity> {
         const planetId = this.planetData?.id ?? playerState?.lastLandedPlanet ?? '';
         const planetName = this.planetData?.name ?? planetId;
         const isStation = isSpaceStationStellar(this.planetData);
-        const stationPct = conquestStationBonusPercent(Boolean(playerState && isFfaMegaMode(playerState)));
+        const isMega = Boolean(playerState && isFfaMegaMode(playerState));
+        const stationPct = conquestStationBonusPercent(isMega);
         const stationBonus = isStation ? (1 + stationPct / 100) : 1;
         const resolvePortName = (id: string) =>
-            getMegaHubSpec(id)?.name ?? this.gameData.data.Planet.getCached(id)?.name ?? id;
+            (isMega ? getMegaHubSpec(id)?.name : undefined)
+            ?? (this.planetData && sameResourceId(id, planetId) ? this.planetData.name : undefined)
+            ?? this.gameData.data.Planet.getCached(id)?.name
+            ?? id;
 
         this.entries = getPlanetHangarInventory(playerState?.planetHangar, planetId);
         const totalTons = this.entries.reduce((sum, e) => sum + e.tons, 0);
@@ -826,10 +835,15 @@ export class HangarDialog extends Menu<Entity> {
             resolvePortName,
             {
                 isStationPort: id => {
+                    if (isMega) {
+                        const hub = getMegaHubSpec(id);
+                        if (hub) return hub.isStation;
+                    }
+                    if (this.planetData && sameResourceId(id, planetId)) {
+                        return isStation;
+                    }
                     const cached = this.gameData.data.Planet.getCached(id);
-                    if (cached) return isSpaceStationStellar(cached);
-                    const hub = getMegaHubSpec(id);
-                    return Boolean(hub?.isStation);
+                    return cached ? isSpaceStationStellar(cached) : false;
                 },
                 stationBonusPercent: stationPct,
             },
@@ -854,8 +868,8 @@ export class HangarDialog extends Menu<Entity> {
             : undefined;
 
         this.titleText.text = `${planetName} — Hangar Storage`;
-        this.headerText.text = `Credits: ${formatPrice(Math.floor(playerState?.credits ?? 0))}   •   Stored at ${planetName}: ${totalTons}t`
-            + (isStation ? `   •   Station +${stationPct}% Bonus` : '');
+        this.headerText.text = `Credits: ${formatPrice(Math.floor(playerState?.credits ?? 0))} • Stored: ${totalTons}t`
+            + (isStation ? ` • +${stationPct}% Stn` : '');
         this.statusText.text = this.statusMessage
             || (otherSummaryCompact
                 ? `Other Hangars: ${otherSummaryCompact}`

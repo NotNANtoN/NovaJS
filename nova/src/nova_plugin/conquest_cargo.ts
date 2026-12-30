@@ -604,17 +604,44 @@ export function summarizeAllPlanetHangars(
     },
 ): HangarLedgerRow[] {
     if (!hangar) return [];
-    const seenIds: string[] = [];
-    const rows: HangarLedgerRow[] = [];
+    const grouped: Array<{ planetId: string; mergedStock: Map<string, number> }> = [];
     const stationPct = options?.stationBonusPercent ?? 0;
 
-    for (const planetId of Object.keys(hangar)) {
-        if (seenIds.some(prev => sameResourceId(prev, planetId))) {
-            continue;
+    for (const [rawPlanetId, rawStock] of Object.entries(hangar)) {
+        if (!rawStock || typeof rawStock !== 'object') continue;
+        let bucket = grouped.find(g => sameResourceId(g.planetId, rawPlanetId));
+        if (!bucket) {
+            bucket = { planetId: rawPlanetId, mergedStock: new Map() };
+            grouped.push(bucket);
+        } else if (
+            (currentPlanetId && rawPlanetId === currentPlanetId && bucket.planetId !== currentPlanetId)
+            || (!bucket.planetId.startsWith('nova:') && rawPlanetId.startsWith('nova:'))
+        ) {
+            bucket.planetId = rawPlanetId;
         }
-        seenIds.push(planetId);
-        const items = getPlanetHangarInventory(hangar, planetId);
-        if (items.length === 0) continue;
+        for (const [commodity, rawTons] of Object.entries(rawStock)) {
+            const tons = Number.isFinite(rawTons) ? Math.floor(rawTons) : 0;
+            if (tons <= 0) continue;
+            const spec = conquestCommodityInfo(commodity);
+            bucket.mergedStock.set(spec.name, (bucket.mergedStock.get(spec.name) ?? 0) + tons);
+        }
+    }
+
+    const rows: HangarLedgerRow[] = [];
+    for (const { planetId, mergedStock } of grouped) {
+        if (mergedStock.size === 0) continue;
+        const items: PlanetHangarEntry[] = [];
+        for (const [commodityName, tons] of mergedStock) {
+            const spec = conquestCommodityInfo(commodityName);
+            items.push({
+                commodity: spec.name,
+                tons,
+                rarity: spec.rarity,
+                basePrice: spec.basePrice,
+                profile: getRareMaterialProfile(spec.name),
+            });
+        }
+        items.sort((a, b) => (b.basePrice - a.basePrice) || a.commodity.localeCompare(b.commodity));
 
         const isCurrentPort = Boolean(currentPlanetId && sameResourceId(planetId, currentPlanetId));
         const totalTons = items.reduce((sum, item) => sum + item.tons, 0);
@@ -654,7 +681,9 @@ export function summarizeAllPlanetHangars(
         if (a.isCurrentPort !== b.isCurrentPort) {
             return a.isCurrentPort ? -1 : 1;
         }
-        return (b.totalTons - a.totalTons) || a.planetName.localeCompare(b.planetName);
+        return (b.totalTons - a.totalTons)
+            || a.planetName.localeCompare(b.planetName)
+            || a.planetId.localeCompare(b.planetId);
     });
     return rows;
 }
