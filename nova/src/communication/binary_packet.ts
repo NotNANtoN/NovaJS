@@ -2165,6 +2165,21 @@ export function isBinaryPacket(data: unknown): data is ArrayBuffer | ArrayBuffer
         && view[1] === BINARY_PACKET_VERSION_SESSION;
 }
 
+/**
+ * O(1) header check for whether a session-scoped binary packet would mutate
+ * `BinaryPacketSession.rxStrings` (via `SESSION_FLAG_RESET` or `newCount > 0`),
+ * or is truncated before the 4-byte session header.
+ */
+export function binaryPacketMutatesSession(data: ArrayBuffer | ArrayBufferView): boolean {
+    if (!isBinaryPacket(data)) {
+        return false;
+    }
+    const view = data instanceof ArrayBuffer
+        ? new Uint8Array(data)
+        : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    return view.byteLength < 4 || view[2] !== 0 || view[3] !== 0;
+}
+
 export function decodeFastBinaryPacket(
     data: ArrayBuffer | ArrayBufferView,
     session: BinaryPacketSession,

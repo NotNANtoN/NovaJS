@@ -1340,14 +1340,31 @@ describe('SQLite WAL persistence', () => {
             expect(intactSnaps[0]!.state.credits).toBe(250_000);
             expect(intactSnaps[0]!.ship?.name).toBe('bench-ship');
 
-            // Flush and verify SQLite idx_players_realm_credits query matches
+            // Flush and verify SQLite idx_players_realm_credits index & persisted ordering match
             await store.flush();
-            const topDb = await store.getTopPilotsFromDb('ffa_mega', 2);
-            expect(topDb.map(r => r.pilotName)).toEqual(['Top', 'Low']);
-            expect(topDb.map(r => r.credits)).toEqual([250_000, 120_000]);
-            expect(topDb[0]!.pilotId).toBe(publicPilotId('ffa-top'));
-
             await store.close();
+
+            const verifyDb = new Database(filePath, { readonly: true });
+            try {
+                const plan = verifyDb
+                    .query<{ detail: string }>(
+                        'EXPLAIN QUERY PLAN SELECT public_id, pilot_name, credits FROM players WHERE realm_mode = ? ORDER BY credits DESC LIMIT 2',
+                    )
+                    .all('ffa_mega')
+                    .map(r => r.detail)
+                    .join(' ');
+                expect(plan).toContain('idx_players_realm_credits');
+                const topDb = verifyDb
+                    .query<{ public_id: string; pilot_name: string; credits: number }>(
+                        'SELECT public_id, pilot_name, credits FROM players WHERE realm_mode = ? ORDER BY credits DESC LIMIT 2',
+                    )
+                    .all('ffa_mega');
+                expect(topDb.map(r => r.pilot_name)).toEqual(['Top', 'Low']);
+                expect(topDb.map(r => r.credits)).toEqual([250_000, 120_000]);
+                expect(topDb[0]!.public_id).toBe(publicPilotId('ffa-top'));
+            } finally {
+                verifyDb.close();
+            }
 
             // Reopen fresh store and verify all concurrent writes persisted cleanly
             const reopened = new PlayerStore(filePath);

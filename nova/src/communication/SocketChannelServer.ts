@@ -3,6 +3,7 @@ import { BehaviorSubject, Subject } from 'rxjs';
 import { v4 } from 'uuid';
 import {
     BinaryPacketSession,
+    binaryPacketMutatesSession,
     decodeFastBinaryPacket,
     isBinaryPacket,
     tryEncodeFastBinaryPacket,
@@ -12,12 +13,12 @@ import { MessageType } from './CommunicatorMessage';
 import { SocketMessage } from './SocketMessage';
 
 export const WS_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
-export const WS_SOFT_BACKPRESSURE_BYTES = 256 * 1024;
+const WS_SOFT_BACKPRESSURE_BYTES = 256 * 1024;
 export const WS_HARD_BACKPRESSURE_BYTES = 1 * 1024 * 1024;
-export const WS_MAX_CONSECUTIVE_BACKPRESSURE_DROPS = 120;
-export const WS_MAX_INBOUND_MESSAGES_PER_SECOND = 240;
-export const WS_INBOUND_RATE_BURST = 300;
-export const WS_MAX_CONSECUTIVE_MALFORMED_FRAMES = 20;
+const WS_MAX_CONSECUTIVE_BACKPRESSURE_DROPS = 120;
+const WS_MAX_INBOUND_MESSAGES_PER_SECOND = 240;
+const WS_INBOUND_RATE_BURST = 300;
+const WS_MAX_CONSECUTIVE_MALFORMED_FRAMES = 20;
 export const BACKPRESSURE_CLOSE_CODE = 1008;
 const WS_OPEN = 1;
 
@@ -39,7 +40,7 @@ export interface ServerWebSocketLike {
     terminate?(): void;
 }
 
-export interface SocketChannelServerWebSocketHandler {
+interface SocketChannelServerWebSocketHandler {
     maxPayloadLength: number;
     idleTimeout: number;
     backpressureLimit: number;
@@ -51,7 +52,7 @@ export interface SocketChannelServerWebSocketHandler {
     drain?: (ws: ServerWebSocketLike) => void;
 }
 
-export interface SocketChannelServerOptions {
+interface SocketChannelServerOptions {
     warn?: (m: string) => void;
     timeout?: number;
     maxPayloadBytes?: number;
@@ -63,7 +64,7 @@ export interface SocketChannelServerOptions {
     maxMalformedFrames?: number;
 }
 
-export interface SocketChannelServerStats {
+interface SocketChannelServerStats {
     readonly connectedClients: number;
     readonly sentMessages: number;
     readonly sentBytes: number;
@@ -96,12 +97,76 @@ function payloadByteLength(data: string | ArrayBuffer | ArrayBufferView): number
     return data.byteLength;
 }
 
+function isMovementOnlyComponentSection(section: unknown): 'empty' | 'movement-only' | 'other' {
+    if (section === undefined) {
+        return 'empty';
+    }
+    if (section instanceof Map) {
+        if (section.size === 0) {
+            return 'empty';
+        }
+        for (const name of section.keys()) {
+            if (name !== 'MovementState') {
+                return 'other';
+            }
+        }
+        return 'movement-only';
+    }
+    if (Array.isArray(section)) {
+        if (section.length === 0) {
+            return 'empty';
+        }
+        for (let i = 0; i < section.length; i++) {
+            const pair = section[i];
+            if (!Array.isArray(pair) || pair.length !== 2 || pair[0] !== 'MovementState') {
+                return 'other';
+            }
+        }
+        return 'movement-only';
+    }
+    return 'other';
+}
+
+function isEmptyComponentRemoval(removeComponents: unknown): boolean {
+    if (removeComponents === undefined) {
+        return true;
+    }
+    if (removeComponents instanceof Set) {
+        return removeComponents.size === 0;
+    }
+    if (Array.isArray(removeComponents)) {
+        return removeComponents.length === 0;
+    }
+    return false;
+}
+
+function isPureMovementEntityDelta(entityDelta: unknown): boolean {
+    if (!entityDelta || typeof entityDelta !== 'object' || Array.isArray(entityDelta)) {
+        return false;
+    }
+    const rec = entityDelta as Record<string, unknown>;
+    if (!isEmptyComponentRemoval(rec.removeComponents)) {
+        return false;
+    }
+    const statesKind = isMovementOnlyComponentSection(rec.componentStates);
+    if (statesKind === 'other') {
+        return false;
+    }
+    const deltasKind = isMovementOnlyComponentSection(rec.componentDeltas);
+    if (deltasKind === 'other') {
+        return false;
+    }
+    return statesKind === 'movement-only' || deltasKind === 'movement-only';
+}
+
 /**
- * Returns true only for high-frequency, self-healing delta-only game updates
+ * Returns true ONLY for pure, self-healing `MovementState`-only delta updates
  * that can safely be shed before binary encoding when a slow client crosses
  * the soft backpressure watermark. Control frames (`ping`/`pong`/`uuid`/`peers`),
- * room joins, full `state`, `remove`, `chat`, `requestState`, `clockReply`,
- * and `inputAcks` are never shed by the soft watermark.
+ * room membership updates, full `state`, `remove`, `chat`, `requestState`,
+ * `clockProbe`, `clockReply`, `inputs`, `inputAcks`, and any non-`MovementState`
+ * component delta (`PlayerState`, `Shield`, `Armor`, `WeaponsState`, removals,
+ * etc.) are NEVER shed by the soft watermark.
  */
 function isDroppableDeltaSocketMessage(socketMessage: SocketMessage): boolean {
     if (socketMessage.ping || socketMessage.pong) {
@@ -120,7 +185,13 @@ function isDroppableDeltaSocketMessage(socketMessage: SocketMessage): boolean {
         return false;
     }
     const roomRecord = roomMsg as Record<string, unknown>;
-    if (typeof roomRecord.room !== 'string' || !('message' in roomRecord)) {
+    if (
+        typeof roomRecord.room !== 'string'
+        || !('message' in roomRecord)
+        || roomRecord.peers !== undefined
+        || roomRecord.inRoom !== undefined
+        || roomRecord.getPeers !== undefined
+    ) {
         return false;
     }
     const inner = roomRecord.message;
@@ -128,9 +199,6 @@ function isDroppableDeltaSocketMessage(socketMessage: SocketMessage): boolean {
         return false;
     }
     const msg = inner as Record<string, unknown>;
-    if (msg.delta === undefined) {
-        return false;
-    }
     if (
         msg.state !== undefined
         || msg.remove !== undefined
@@ -138,12 +206,39 @@ function isDroppableDeltaSocketMessage(socketMessage: SocketMessage): boolean {
         || msg.requestState !== undefined
         || msg.admins !== undefined
         || msg.peers !== undefined
+        || msg.clockProbe !== undefined
         || msg.clockReply !== undefined
+        || msg.inputs !== undefined
         || msg.inputAcks !== undefined
     ) {
         return false;
     }
-    return true;
+
+    const delta = msg.delta;
+    if (delta instanceof Map) {
+        if (delta.size === 0) {
+            return false;
+        }
+        for (const entityDelta of delta.values()) {
+            if (!isPureMovementEntityDelta(entityDelta)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (Array.isArray(delta)) {
+        if (delta.length === 0) {
+            return false;
+        }
+        for (let i = 0; i < delta.length; i++) {
+            const pair = delta[i];
+            if (!Array.isArray(pair) || pair.length !== 2 || !isPureMovementEntityDelta(pair[1])) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
 }
 
 export function extractPlayerTokenFromUrl(rawUrl: string | undefined): string | undefined {
@@ -350,12 +445,18 @@ export class SocketChannelServer implements ChannelServer {
         }
 
         if (sendResult === -1) {
-            client.consecutiveBackpressureDrops++;
-            if (client.consecutiveBackpressureDrops >= this.maxConsecutiveBackpressureDrops) {
-                this.evictedBackpressure++;
-                this.warn(`Evicting backpressured client ${destination} after sustained send=-1`);
-                this.evictClientSocket(destination, BACKPRESSURE_CLOSE_CODE, 'Sustained backpressure');
-                return false;
+            const bufferedAfterSend =
+                client.socket.getBufferedAmount?.() ?? this.softBackpressureBytes;
+            if (bufferedAfterSend >= this.softBackpressureBytes) {
+                client.consecutiveBackpressureDrops++;
+                if (client.consecutiveBackpressureDrops >= this.maxConsecutiveBackpressureDrops) {
+                    this.evictedBackpressure++;
+                    this.warn(`Evicting backpressured client ${destination} after sustained send=-1`);
+                    this.evictClientSocket(destination, BACKPRESSURE_CLOSE_CODE, 'Sustained backpressure');
+                    return false;
+                }
+            } else {
+                client.consecutiveBackpressureDrops = 0;
             }
         } else {
             client.consecutiveBackpressureDrops = 0;
@@ -565,6 +666,16 @@ export class SocketChannelServer implements ChannelServer {
         const now = Date.now();
         const byteLen = payloadByteLength(serialized);
         if (byteLen > this.maxPayloadBytes) {
+            if (isBinaryPacket(serialized) && binaryPacketMutatesSession(serialized)) {
+                this.droppedMalformed++;
+                this.evictedMalformed++;
+                this.warn(
+                    `Evicting client ${clientUUID}: oversized session-mutating binary frame `
+                    + `(${byteLen}B > ${this.maxPayloadBytes}B)`,
+                );
+                this.evictClientSocket(clientUUID, BACKPRESSURE_CLOSE_CODE, 'Oversized binary frame');
+                return;
+            }
             this.recordMalformedFrame(
                 clientUUID,
                 client,
@@ -575,6 +686,16 @@ export class SocketChannelServer implements ChannelServer {
 
         if (!this.consumeInboundRateToken(client, now)) {
             this.droppedRateLimit++;
+            // Dropping a binary frame that resets or appends to rxStrings would
+            // silently desynchronize all subsequent alias lookups; evict so the
+            // client reconnects with a fresh BinaryPacketSession.
+            if (isBinaryPacket(serialized) && binaryPacketMutatesSession(serialized)) {
+                this.evictedBackpressure++;
+                this.warn(
+                    `Evicting client ${clientUUID}: rate-limited session-mutating binary frame`,
+                );
+                this.evictClientSocket(clientUUID, BACKPRESSURE_CLOSE_CODE, 'Rate limit exceeded');
+            }
             return;
         }
 

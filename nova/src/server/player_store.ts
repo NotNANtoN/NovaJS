@@ -288,15 +288,6 @@ function initializePlayerSchema(db: Database): void {
     );
 }
 
-export interface IndexedPilotLeaderboardRow {
-    readonly pilotId: string;
-    readonly pilotName: string;
-    readonly gameMode: RealmGameMode;
-    readonly credits: number;
-    readonly kills: number;
-    readonly savedAt: number;
-}
-
 function bindPlayerUpsert(
     stmt: Statement,
     token: string,
@@ -324,8 +315,6 @@ export class PlayerStore implements PlayerStorePort {
     private readonly legacyJsonPath?: string;
     private db?: Database;
     private upsertPlayerStmt?: Statement;
-    private selectTopByRealmStmt?: Statement;
-    private selectTopAllStmt?: Statement;
     private commitBatchTx?: { immediate(tokens: string[]): void };
     private players = new Map<string, StoredPlayer>();
     private tokensByRealm = new Map<RealmGameMode, Set<string>>();
@@ -480,19 +469,6 @@ export class PlayerStore implements PlayerStorePort {
             `);
             this.db = db;
             this.upsertPlayerStmt = upsertPlayerStmt;
-            this.selectTopByRealmStmt = db.query(`
-                SELECT public_id, pilot_name, realm_mode, credits, kills, saved_at
-                FROM players
-                WHERE realm_mode = ?
-                ORDER BY credits DESC, kills DESC, saved_at DESC
-                LIMIT ?
-            `);
-            this.selectTopAllStmt = db.query(`
-                SELECT public_id, pilot_name, realm_mode, credits, kills, saved_at
-                FROM players
-                ORDER BY credits DESC, kills DESC, saved_at DESC
-                LIMIT ?
-            `);
             this.commitBatchTx = db.transaction((tokensToUpsert: string[]) => {
                 for (let i = 0; i < tokensToUpsert.length; i++) {
                     const token = tokensToUpsert[i]!;
@@ -596,8 +572,6 @@ export class PlayerStore implements PlayerStorePort {
             if (isSqliteCorruptionError(error)) {
                 this.db = undefined;
                 this.upsertPlayerStmt = undefined;
-                this.selectTopByRealmStmt = undefined;
-                this.selectTopAllStmt = undefined;
                 this.commitBatchTx = undefined;
                 if (db) {
                     try {
@@ -616,8 +590,6 @@ export class PlayerStore implements PlayerStorePort {
             }
             this.db = undefined;
             this.upsertPlayerStmt = undefined;
-            this.selectTopByRealmStmt = undefined;
-            this.selectTopAllStmt = undefined;
             this.commitBatchTx = undefined;
             if (db) {
                 try {
@@ -1205,45 +1177,6 @@ export class PlayerStore implements PlayerStorePort {
         return entries;
     }
 
-    /**
-     * Indexed SQLite query backed by `idx_players_realm_credits` for top-N
-     * realm leaderboard reads directly from persisted storage.
-     */
-    async getTopPilotsFromDb(
-        gameMode?: string,
-        limit = 100,
-    ): Promise<IndexedPilotLeaderboardRow[]> {
-        await this.ready;
-        if (this.closed || !this.db) {
-            return [];
-        }
-        const safeLimit = Math.max(1, Math.min(1_000, Math.floor(limit)));
-        const filterMode = gameMode && (ALL_REALM_MODES as readonly string[]).includes(gameMode)
-            ? normalizeRealmMode(gameMode)
-            : undefined;
-        const rows = (filterMode
-            ? this.selectTopByRealmStmt?.all(filterMode, safeLimit)
-            : this.selectTopAllStmt?.all(safeLimit)) as Array<{
-                public_id: string;
-                pilot_name: string;
-                realm_mode: string;
-                credits: number;
-                kills: number;
-                saved_at: number;
-            }> | undefined;
-        if (!rows) {
-            return [];
-        }
-        return rows.map(row => ({
-            pilotId: row.public_id,
-            pilotName: row.pilot_name,
-            gameMode: normalizeRealmMode(row.realm_mode),
-            credits: row.credits,
-            kills: row.kills,
-            savedAt: row.saved_at,
-        }));
-    }
-
     bindPeer(peerId: string, token: string) {
         this.peerTokens.set(peerId, token);
     }
@@ -1355,8 +1288,6 @@ export class PlayerStore implements PlayerStorePort {
         const db = this.db;
         this.db = undefined;
         this.upsertPlayerStmt = undefined;
-        this.selectTopByRealmStmt = undefined;
-        this.selectTopAllStmt = undefined;
         this.commitBatchTx = undefined;
         if (db) {
             checkpointAndCloseDatabase(db, this.dbPath);

@@ -35,7 +35,11 @@ export class CommunicatorServer implements Communicator {
             // avoiding per-packet io-ts union/intersection combinator overhead.
             if (commMessage && typeof commMessage === 'object' && !Array.isArray(commMessage)) {
                 const raw = commMessage as Record<string, unknown>;
-                if (raw.type === MessageType.message && 'message' in raw) {
+                if (
+                    raw.type === MessageType.message
+                    && 'message' in raw
+                    && (raw.source === undefined || typeof raw.source === 'string')
+                ) {
                     const dest = raw.destination;
                     if (dest === undefined) {
                         this.messages.next({ message: raw.message, source });

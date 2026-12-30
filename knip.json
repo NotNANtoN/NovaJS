@@ -5,6 +5,7 @@
     "nova/src/browser.ts",
     "nova/src/server/parsing/nova_parse_worker.ts",
     "scripts/bench_perf.ts",
+    "scripts/bench_multiplayer.ts",
     "scripts/pixi_browser_entry.mjs",
     "scripts/xmldom_browser_shim.mjs",
     "scripts/run_one_test.mjs",
