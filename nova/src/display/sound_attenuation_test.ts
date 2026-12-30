@@ -60,9 +60,22 @@ describe('sound_attenuation', () => {
             .toBeCloseTo(0.8 * distanceAttenuation(1_000), 4);
     });
 
-    it('applies non-player weapon headroom scaling outside point-blank range', () => {
+    it('smoothly ramps non-player weapon headroom scaling between 80u and 200u without discontinuity', () => {
+        expect(worldSoundAttenuation(-10, true)).toBe(1);
+        expect(worldSoundAttenuation(NaN, true)).toBe(1);
         expect(worldSoundAttenuation(0, true)).toBe(1);
         expect(worldSoundAttenuation(OTHER_SHIP_HEADROOM_START_RADIUS, true)).toBe(1);
+        // Smooth linear ramp from 1.0 at 80u to 0.68 at 200u (midpoint 140u -> 0.84)
+        const at110 = worldSoundAttenuation(110, true);
+        const at140 = worldSoundAttenuation(140, true);
+        const at170 = worldSoundAttenuation(170, true);
+        expect(at110).toBeCloseTo(0.92, 4);
+        expect(at140).toBeCloseTo(0.84, 4);
+        expect(at170).toBeCloseTo(0.76, 4);
+        expect(at110).toBeGreaterThan(at140);
+        expect(at140).toBeGreaterThan(at170);
+        expect(at170).toBeGreaterThan(worldSoundAttenuation(200, true));
+
         expect(worldSoundAttenuation(200, true)).toBeCloseTo(0.68, 3);
         expect(worldSoundAttenuation(500, true)).toBeCloseTo(0.451, 2);
         expect(worldSoundAttenuation(750, true)).toBeCloseTo(0.304, 2);
@@ -94,6 +107,12 @@ describe('sound_attenuation', () => {
             .toBeCloseTo(SOUND_MAX_STEREO_PAN, 4);
         expect(worldSoundPan(offscreenLeft, listener, SOUND_STEREO_PAN_WIDTH, SOUND_MAX_STEREO_PAN))
             .toBeCloseTo(-SOUND_MAX_STEREO_PAN, 4);
+        // Non-finite coordinates or non-positive panWidth safely return center (0)
+        expect(worldSoundPan({ x: NaN, y: 0 }, listener)).toBe(0);
+        expect(worldSoundPan(right, { x: Infinity, y: 0 })).toBe(0);
+        expect(worldSoundPan(right, listener, 0)).toBe(0);
+        expect(worldSoundPan(right, listener, -100)).toBe(0);
+        expect(worldSoundPan(right, listener, NaN)).toBe(0);
     });
 
     it('rolls off low-pass cutoff more steeply for distant off-screen air absorption', () => {

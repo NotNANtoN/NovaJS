@@ -99,8 +99,10 @@ export function distanceAttenuation(distance: number): number {
 }
 
 /**
- * Effective world sound attenuation, applying the non-local weapon headroom
- * multiplier when the sound originates from another ship outside point-blank range.
+ * Effective world sound attenuation, smoothly ramping the non-local weapon
+ * headroom multiplier from 1.0 at `OTHER_SHIP_HEADROOM_START_RADIUS` (80u) down
+ * to `OTHER_SHIP_WEAPON_VOLUME_SCALE` (0.68) at `SOUND_FULL_VOLUME_RADIUS` (200u)
+ * so close flybys have no audible step discontinuity.
  */
 export function worldSoundAttenuation(
     distance: number,
@@ -109,6 +111,11 @@ export function worldSoundAttenuation(
     const base = distanceAttenuation(distance);
     if (!isOtherShipWeapon || Number.isNaN(distance) || distance <= OTHER_SHIP_HEADROOM_START_RADIUS) {
         return base;
+    }
+    if (distance < SOUND_FULL_VOLUME_RADIUS) {
+        const t = (distance - OTHER_SHIP_HEADROOM_START_RADIUS)
+            / (SOUND_FULL_VOLUME_RADIUS - OTHER_SHIP_HEADROOM_START_RADIUS);
+        return base * (1 - t * (1 - OTHER_SHIP_WEAPON_VOLUME_SCALE));
     }
     return base * OTHER_SHIP_WEAPON_VOLUME_SCALE;
 }
@@ -157,7 +164,14 @@ export function worldSoundPan(
     panWidth = SOUND_STEREO_PAN_WIDTH,
     maxPan = 1,
 ): number {
-    if (!source || !listener) {
+    if (
+        !source
+        || !listener
+        || !Number.isFinite(source.x)
+        || !Number.isFinite(listener.x)
+        || !Number.isFinite(panWidth)
+        || panWidth <= 0
+    ) {
         return 0;
     }
     let dx = source.x - listener.x;
@@ -165,7 +179,7 @@ export function worldSoundPan(
     if (dx < -BOUNDARY) dx += BOUNDARY * 2;
 
     const pan = dx / panWidth;
-    const limit = Math.max(0, Math.min(1, maxPan));
+    const limit = Number.isFinite(maxPan) ? Math.max(0, Math.min(1, maxPan)) : 1;
     return Math.max(-limit, Math.min(limit, pan));
 }
 

@@ -1176,4 +1176,124 @@ describe('Web Audio spatial mixer and looping tracker', () => {
 
         world.removePlugin(SoundPlugin);
     });
+
+    it('keeps local player wing-mount looping beam centered with unity Doppler even when a point-blank enemy beam ties at 1.0 attenuation', async () => {
+        const mock = createMockAudioContext();
+        const beamSound = makeMockWebAudioSound(mock.ctx, 'tie-beam');
+        const world = new World('spatial-loop-tie-player-wins');
+        world.resources.set(GameDataResource, {
+            data: { Sound: { getCached: () => beamSound } },
+        } as never);
+        await world.addPlugin(SoundPlugin);
+        world.resources.set(VolumeResource, { volume: 0.8 });
+        world.entities.set('player', new Entity('player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(MovementStateComponent, movement(0, 0, 0, 0)));
+        world.entities.set('enemy', new Entity('enemy')
+            .addComponent(MovementStateComponent, movement(-40, 0, 400, 0)));
+
+        const beamData = {
+            ...getDefaultBeamWeaponData(),
+            sound: 'nova:237',
+            loopSound: true,
+        };
+        // Point-blank enemy beam at -40u (attenuation 1.0, closer than player's +55u wing mount!)
+        world.entities.set('enemy-beam', new Entity('enemy-beam')
+            .addComponent(BeamDataComponent, beamData)
+            .addComponent(OwnerComponent, { owner: 'enemy' })
+            .addComponent(MovementStateComponent, movement(-40, 0, 0, 0)));
+        // Player's own wing-mount beam at +55u (also attenuation 1.0)
+        world.entities.set('player-beam', new Entity('player-beam')
+            .addComponent(BeamDataComponent, beamData)
+            .addComponent(SourceComponent, 'player')
+            .addComponent(MovementStateComponent, movement(55, 0, 0, 0)));
+
+        world.step();
+
+        expect(mock.sources.length).toBe(1);
+        expect(mock.gains[3]!.gain.value).toBeCloseTo(1, 4);
+        expect(mock.panners[0]!.pan.value).toBeCloseTo(0, 4);
+        expect(mock.sources[0]!.playbackRate.value).toBeCloseTo(1, 4);
+
+        // Even a direct event-driven point-blank enemy loop emission must not pan or Doppler-shift the player's loop
+        SoundEvent.emit(world.emit.bind(world), {
+            id: 'nova:237',
+            loop: true,
+            position: { x: -40, y: 0 },
+            velocity: { x: 400, y: 0 },
+            source: 'enemy',
+        });
+        world.step();
+        expect(mock.panners[0]!.pan.value).toBeCloseTo(0, 4);
+        expect(mock.sources[0]!.playbackRate.value).toBeCloseTo(1, 4);
+
+        // When player stops firing, enemy beam takes over and resolves OwnerComponent ship velocity for Doppler!
+        world.entities.delete('player-beam');
+        world.step();
+        expect(mock.panners[0]!.pan.value).toBeLessThan(0);
+        expect(mock.sources[0]!.playbackRate.value).toBeGreaterThan(1.05);
+
+        world.removePlugin(SoundPlugin);
+    });
+
+    it('updates HTMLAudioMedia-shaped fallback IMediaInstance volume on spatial updates and setMasterVolume()', async () => {
+        const instance = {
+            volume: 1,
+            stop: jasmine.createSpy('instance-stop'),
+        };
+        const htmlAudioSound = {
+            media: { kind: 'html-audio' },
+            volume: 1,
+            play: jasmine.createSpy('play').and.callFake((opts?: { volume?: number }) => {
+                if (opts?.volume !== undefined) {
+                    instance.volume = opts.volume;
+                }
+                return instance;
+            }),
+            stop: jasmine.createSpy('sound-stop'),
+        };
+        const world = new World('html-audio-fallback-spatial');
+        world.resources.set(GameDataResource, {
+            data: { Sound: { getCached: () => htmlAudioSound } },
+        } as never);
+        await world.addPlugin(SoundPlugin);
+        world.resources.set(VolumeResource, { volume: 0.8 });
+        world.entities.set('player', new Entity('player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(MovementStateComponent, movement(0, 0, 0, 0)));
+
+        const beamData = {
+            ...getDefaultBeamWeaponData(),
+            sound: 'nova:238',
+            loopSound: true,
+        };
+        const enemyBeam = new Entity('enemy-beam')
+            .addComponent(BeamDataComponent, beamData)
+            .addComponent(SourceComponent, 'enemy-ship')
+            .addComponent(MovementStateComponent, movement(750, 0, 0, 0));
+        world.entities.set('enemy-beam', enemyBeam);
+        world.step();
+
+        expect(htmlAudioSound.play).toHaveBeenCalledTimes(1);
+        expect(instance.volume).toBeCloseTo(0.8 * worldSoundAttenuation(750, true), 4);
+        // Never mutates shared sound.volume when sound.media is present
+        expect(htmlAudioSound.volume).toBe(1);
+
+        // Moving further away updates active IMediaInstance volume dynamically
+        enemyBeam.components.get(MovementStateComponent)!.position = new Position(1_200, 0);
+        world.step();
+        expect(instance.volume).toBeCloseTo(0.8 * worldSoundAttenuation(1_200, true), 4);
+
+        // Changing master volume immediately rescales the active HTMLAudio IMediaInstance
+        const prevVol = getMasterVolume();
+        try {
+            setMasterVolume(0.25);
+            expect(instance.volume).toBeCloseTo(0.25 * worldSoundAttenuation(1_200, true), 4);
+        } finally {
+            setMasterVolume(prevVol);
+        }
+
+        world.removePlugin(SoundPlugin);
+        expect(instance.stop).toHaveBeenCalledTimes(1);
+    });
 });
