@@ -80,8 +80,8 @@ import {
 export { parseRealmRoomId, RealmModeResource, realmRoomId } from './realm';
 export type { ArenaRealmMode, RealmGameMode } from './realm';
 
-/** Keep Arena rooms alive for 10 minutes after the last player leaves that realm. */
-export const CONQUEST_IDLE_SHUTDOWN_MS = 10 * 60 * 1000;
+/** Keep Arena rooms alive for 1 hour after startup or after the last player leaves that realm. */
+export const CONQUEST_IDLE_SHUTDOWN_MS = 60 * 60 * 1000;
 export const ARENA_PERSIST_INTERVAL_MS = 30 * 1000;
 export const ConquestIdleShutdownMsResource =
     new Resource<number>('ConquestIdleShutdownMsResource');
