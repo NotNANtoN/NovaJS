@@ -1031,6 +1031,27 @@ const ENDGAME_CAPITAL_PRESETS: readonly MidgameWarshipPreset[] = [
     { shipId: 'nova:174', tier: 6, credits: 8_200_000, outfits: { 'nova:188': 1, 'conquest:vellos_arrow_license': 1 } }, // Vell-os Arrow + 8.2M -> buys Javelin License (7.5M) + Javelin!
 ];
 
+// Asymmetric Live-Server Underdog presets (mirrors persistent ffa_mega where 2 Tier-5..8 Apex
+// warships dominate Sol while 12 Tier-0 Shuttles & 2 Tier-1/2 ships must evade, farm, and climb!).
+const UNDERDOG_APEX_PRESETS: readonly MidgameWarshipPreset[] = [
+    { shipId: 'nova:175', tier: 7, credits: 1_500_000, outfits: { 'nova:188': 1, 'conquest:vellos_arrow_license': 1, 'conquest:vellos_javelin_license': 1, 'nova:224': 1, 'nova:336': 1, 'nova:226': 3 } }, // Vell-os Javelin (exact live ffa-12!)
+    { shipId: 'nova:154', tier: 5, credits: 2_200_000, outfits: { 'nova:188': 1, 'conquest:hyperthrusters': 2, 'conquest:hull_nanites': 1, 'conquest:shield_overcharger': 1 } }, // Aurora Cruiser / Mod Starbridge apex (live ffa-9!)
+    { shipId: 'nova:380', tier: 8, credits: 3_500_000, outfits: { 'nova:188': 1 } }, // Aurora Thunderforge (T8 apex)
+    { shipId: 'nova:164', tier: 8, credits: 3_000_000, outfits: { 'nova:188': 1, 'nova:269': 1 } }, // Polaris Raven + Cloak (T8 apex)
+    { shipId: 'nova:143', tier: 7, credits: 2_500_000, outfits: { 'nova:188': 1 } }, // Fed Carrier (T7 apex)
+    { shipId: 'nova:147', tier: 7, credits: 2_500_000, outfits: { 'nova:188': 1 } }, // Pirate Carrier (T7 apex)
+];
+const UNDERDOG_MID_PRESETS: readonly MidgameWarshipPreset[] = [
+    { shipId: 'nova:166', tier: 2, credits: 150_000, outfits: { 'nova:188': 1 } }, // Argosy / T2 climber
+    { shipId: 'nova:138', tier: 2, credits: 110_000, outfits: { 'nova:188': 1 } }, // T2 fighter climber
+    { shipId: 'nova:129', tier: 1, credits: 45_000 }, // Heavy Shuttle T1 climber
+];
+const UNDERDOG_SHUTTLE_PRESETS: readonly MidgameWarshipPreset[] = [
+    { shipId: 'nova:128', tier: 0, credits: 0 },
+    { shipId: 'nova:128', tier: 0, credits: 5_000 },
+    { shipId: 'nova:128', tier: 0, credits: 12_000 },
+];
+
 async function runPpoRollout(
     req: {
         weightsPath: string;
@@ -1042,7 +1063,7 @@ async function runPpoRollout(
         oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum' | 'league' | 'vs_v3' | 'dual_league' | 'v3_v6_gauntlet' | 'triple_league' | 'v7_gauntlet' | 'quad_league' | 'v8_gauntlet' | 'pure_rl_league' | 'pure_rl_eval' | 'h2h_8v8';
         leaguePoolPaths?: string[];
         leagueSlotPaths?: string[];
-        startPhase?: 'early' | 'midgame' | 'skirmish' | 'endgame';
+        startPhase?: 'early' | 'midgame' | 'skirmish' | 'endgame' | 'underdog';
         turnStd?: number;
         bernTemp?: number;
         shopTemp?: number;
@@ -1140,7 +1161,7 @@ async function runPpoRollout(
     // Every group gets the EXACT same balanced mix of real-retail Tier 1-6 ships & credits
     // so the unified brain masters warship dogfighting, target selection, missiles, bays,
     // cloaking, Asteroid Miners, Escape Pods, and high-tier shopping on the persistent arena!
-    if (req.startPhase === 'midgame' || req.startPhase === 'skirmish' || req.startPhase === 'endgame') {
+    if (req.startPhase === 'midgame' || req.startPhase === 'skirmish' || req.startPhase === 'endgame' || req.startPhase === 'underdog') {
         for (const world of sim.worlds.values()) {
             for (const [u, e] of [...world.entities]) {
                 if (e.components.has(ConquestBotComponent)) {
@@ -1149,7 +1170,18 @@ async function runPpoRollout(
             }
         }
         let groupPresets: MidgameWarshipPreset[];
-        if (req.startPhase === 'endgame') {
+        if (req.startPhase === 'underdog') {
+            // Exact live-server asymmetric lobby: 2 Apex T5..T8 Predators + 2 T1/T2 Climbers + 12 Underdog T0 Shuttles
+            // (in 8v8/pure_rl_league: 1 Apex + 1 Mid + 6 Shuttles per 8-bot side; in four_way: 1 Apex + 3 Shuttles per 4-bot group).
+            const pickApex = () => UNDERDOG_APEX_PRESETS[Math.floor(rng() * UNDERDOG_APEX_PRESETS.length)]!;
+            const pickMid = () => UNDERDOG_MID_PRESETS[Math.floor(rng() * UNDERDOG_MID_PRESETS.length)]!;
+            const pickShuttle = () => UNDERDOG_SHUTTLE_PRESETS[Math.floor(rng() * UNDERDOG_SHUTTLE_PRESETS.length)]!;
+            const is4Way = oppMode === 'four_way' || oppMode === 'vs_v3' || oppMode === 'v3_v6_gauntlet'
+                || oppMode === 'v7_gauntlet' || oppMode === 'v8_gauntlet' || oppMode === 'pure_rl_eval';
+            groupPresets = is4Way
+                ? [pickApex(), pickShuttle(), pickShuttle(), pickShuttle()]
+                : [pickApex(), pickMid(), pickShuttle(), pickShuttle(), pickShuttle(), pickShuttle(), pickShuttle(), pickShuttle()];
+        } else if (req.startPhase === 'endgame') {
             // Interleaved [saving, cap, saving, cap] so both interleaved (k/4) and contiguous (k%4) modes get exact 50/50 split!
             const savingBand = ENDGAME_CAPITAL_PRESETS.slice(0, 9);
             const capBand = ENDGAME_CAPITAL_PRESETS.slice(9);
@@ -1440,7 +1472,7 @@ async function runPpoRollout(
                 if (ship) {
                     const maxHp = Math.max(40, (sh?.max ?? 0) + (ar?.max ?? 0));
                     const dmgFrac = clamp(dealt / maxHp, 0, 1);
-                    pendingDmgRew.set(attackerBot.botId, (pendingDmgRew.get(attackerBot.botId) ?? 0) + dmgFrac * 1.10);
+                    pendingDmgRew.set(attackerBot.botId, (pendingDmgRew.get(attackerBot.botId) ?? 0) + dmgFrac * 1.15);
                 } else if (ast) {
                     // Dense asteroid-hit credit bridges the 4-8s ore-scatter/scoop delay for Pure RL!
                     const maxAst = Math.max(15, ar?.max ?? 50);
@@ -1489,7 +1521,7 @@ async function runPpoRollout(
                         killCounts.set(killerBot.botId, (killCounts.get(killerBot.botId) ?? 0) + 1);
                         if (unifiedSet.has(killerBot.botId)) {
                             const victimTier = bot ? bot.tier : 0;
-                            const killRew = 2.00 + 0.50 * Math.min(7, Math.max(0, victimTier));
+                            const killRew = 2.15 + 0.55 * Math.min(7, Math.max(0, victimTier));
                             pendingKillRew.set(killerBot.botId, (pendingKillRew.get(killerBot.botId) ?? 0) + killRew);
                         }
                     }
@@ -1697,8 +1729,9 @@ async function runPpoRollout(
                             // Forgive ONLY the unavoidable 20% hull trade-in fee, NEVER stripped Shuttle outfit waste!
                             const hullTradeTax = hullUpgradedStep ? Math.floor(0.20 * tr.lastHullVal) : 0;
                             const dWl = clamp(worthLog(worthNow + hullTradeTax) - tr.lastWorthLog, -2.5, 2.0);
+                            const hullStepMult = tr.lastTier <= 1 ? 1.05 : 0.75;
                             const hullStepBonus = hullUpgradedStep
-                                ? 0.75 * Math.log2(hullVal / Math.max(10_000, tr.lastHullVal))
+                                ? hullStepMult * Math.log2(hullVal / Math.max(10_000, tr.lastHullVal))
                                 : 0;
                             const dTier = Math.max(0, rb.tier - tr.lastTier);
                             const dOut = Math.max(0, outfitCnt - tr.lastOutfits);
@@ -1706,30 +1739,18 @@ async function runPpoRollout(
                             const dHp = hpNow - tr.lastHpRatio;
                             const killBonus = pendingKillRew.get(botId) ?? 0;
                             if (killBonus > 0) pendingKillRew.set(botId, 0);
-                            const dmgBonus = Math.min(1.40, pendingDmgRew.get(botId) ?? 0);
+                            const dmgBonus = Math.min(1.45, pendingDmgRew.get(botId) ?? 0);
                             if (dmgBonus > 0) pendingDmgRew.set(botId, 0);
                             const rawAstDmg = pendingAstDmgRew.get(botId) ?? 0;
                             if (rawAstDmg > 0) pendingAstDmgRew.set(botId, 0);
                             // Only reward mining rock hits while cargo hold has room (< 95% full)
                             const astDmgBonus = obs[19]! < 0.95 ? Math.min(0.25, rawAstDmg) : 0;
 
-                            // Balanced trigger discipline & exact real ArenaProtectionPlugin feedback:
-                            // NEVER penalize firing during an active open-space dogfight (obs[47] >= 0.5)!
+                            // Exact real ArenaProtectionPlugin feedback ONLY (no open-space off-cone fire tax,
+                            // which caused 180-upd un-anchored PPO to drift into Early/Midgame pacifism!):
                             let disciplinePen = 0;
                             const prevFirePri = flat[prevBase + flActOff + 3]!;
                             const prevFireSec = flat[prevBase + flActOff + 4]!;
-                            if (prevFirePri >= 0.5) {
-                                const enemyInRange = flat[prevBase + 47]! >= 0.5;
-                                const astAimed = flat[prevBase + 50]! < 0.60 && flat[prevBase + 49]! > 0.65;
-                                if (!enemyInRange && !astAimed) {
-                                    disciplinePen -= 0.0010;
-                                }
-                            }
-                            if (prevFireSec >= 0.5 && flat[prevBase + 47]! < 0.5) {
-                                // Mild discipline on secondary ordnance when no unprotected enemy is in range
-                                disciplinePen -= 0.0005;
-                            }
-                            // Pure damage+kill trigger discipline (ZERO synthetic leadLockBonus so fire never drifts to 40%!)
                             const leadLockBonus = 0;
                             const firingAny = prevFirePri >= 0.5 || prevFireSec >= 0.5;
                             // New 3-state orbital sentry perimeter: ANY non-PD discharge inside 220u triggers
@@ -1766,7 +1787,8 @@ async function runPpoRollout(
                             // Sharper damage-taken penalty on warships tracking incoming projectiles (obs[projCntOff] > 0)
                             // drives true missile/bolt dodging through the boosted p1/p2 projectile encoder!
                             const dodgeHpMult = (flat[prevBase + 16]! >= 0.25 && flat[prevBase + projCntOff]! > 0.5) ? 0.42 : 0.22;
-                            flat[prevBase + flRewOff]! += dWl * 2.4
+                            const dWlMult = rb.tier <= 1 ? 2.75 : 2.40;
+                            flat[prevBase + flRewOff]! += dWl * dWlMult
                                 + hullStepBonus
                                 + dTier * 0.40
                                 + killBonus
