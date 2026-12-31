@@ -31,6 +31,7 @@
         "dev": "bun run build && bun dist/server.js",
         "dev:watch": "bun scripts/build.mjs --watch",
         "lint": "oxlint --config .oxlintrc.json",
+        "live:status": "bash scripts/check_live_linode.sh",
         "prepare": "bun scripts/install-git-hooks.mjs",
         "start": "bun dist/server.js",
         "test": "bun scripts/test.mjs",
@@ -48,7 +49,7 @@
         "uuid": "^14.0.3"
     },
     "overrides": {
-        "glob": "^14.0.6",
+        "glob": "^15.0.14",
         "minimatch": "^11.0.25"
     }
 }
