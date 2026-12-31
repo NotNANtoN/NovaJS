@@ -1620,7 +1620,7 @@ def run_phase1_ppo(
             return vf, vs
         return raw[:, 0], (raw[:, 1] if model.dtvb_smdp else raw[:, 0])
 
-    phase_to_id = {"early": 0, "midgame": 1, "endgame": 2, "skirmish": 3}
+    phase_to_id = {"early": 0, "midgame": 1, "endgame": 2, "skirmish": 3, "underdog": 3}
     ppg_buf: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
     sh_critic_buf: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]] = []
     space_critic_buf: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]] = []
@@ -1677,11 +1677,12 @@ def run_phase1_ppo(
                     opp_m = "league"
                 else:
                     opp_m = "champion_mix"
-            is_skirm = args.skirmish_workers > 0 and w_i >= (args.matches_per_update - args.skirmish_workers)
-            is_endg = (not is_skirm) and args.endgame_workers > 0 and w_i >= (args.matches_per_update - args.skirmish_workers - args.endgame_workers)
-            is_mid = (not is_skirm) and (not is_endg) and args.midgame_workers > 0 and w_i >= (args.matches_per_update - args.skirmish_workers - args.endgame_workers - args.midgame_workers)
-            phase = "skirmish" if is_skirm else ("endgame" if is_endg else ("midgame" if is_mid else "early"))
-            dur = args.skirmish_sec if is_skirm else (args.endgame_sec if is_endg else (args.midgame_sec if is_mid else args.rollout_sec))
+            is_undg = args.underdog_workers > 0 and w_i >= (args.matches_per_update - args.underdog_workers)
+            is_skirm = (not is_undg) and args.skirmish_workers > 0 and w_i >= (args.matches_per_update - args.underdog_workers - args.skirmish_workers)
+            is_endg = (not is_undg) and (not is_skirm) and args.endgame_workers > 0 and w_i >= (args.matches_per_update - args.underdog_workers - args.skirmish_workers - args.endgame_workers)
+            is_mid = (not is_undg) and (not is_skirm) and (not is_endg) and args.midgame_workers > 0 and w_i >= (args.matches_per_update - args.underdog_workers - args.skirmish_workers - args.endgame_workers - args.midgame_workers)
+            phase = "underdog" if is_undg else ("skirmish" if is_skirm else ("endgame" if is_endg else ("midgame" if is_mid else "early")))
+            dur = args.underdog_sec if is_undg else (args.skirmish_sec if is_skirm else (args.endgame_sec if is_endg else (args.midgame_sec if is_mid else args.rollout_sec)))
             world_seed = 50000 + upd * 97 + w_i * 13
             act_seed = world_seed
             req_phases.append(phase_to_id[phase])
@@ -2750,6 +2751,18 @@ def run_phase1_ppo(
                     start_phase="endgame",
                     rotate_half_offset=rot_off,
                 )
+            ev_undg = None
+            if args.eval_underdog_matches > 0:
+                ev_undg = evaluate_unified_tournament(
+                    pool,
+                    live_weights_path,
+                    n_matches=args.eval_underdog_matches,
+                    duration_sec=args.eval_underdog_sec,
+                    seed_base=37000,
+                    opp_mode=args.eval_opp_mode,
+                    start_phase="underdog",
+                    rotate_half_offset=rot_off,
+                )
             u_sc = ev["unified"]["avgScore"]
             u_w = ev["unified"]["avgWorth"]
             metric = (
@@ -2805,6 +2818,8 @@ def run_phase1_ppo(
                 print(f"  [MIDG upd {upd:03d}] {format_eval_summary(ev_mid)}", flush=True)
             if ev_endg is not None:
                 print(f"  [ENDG upd {upd:03d}] {format_eval_summary(ev_endg)}", flush=True)
+            if ev_undg is not None:
+                print(f"  [UNDG upd {upd:03d}] {format_eval_summary(ev_undg)}", flush=True)
 
 
 def main():
@@ -2847,10 +2862,14 @@ def main():
     ap.add_argument("--endgame-sec", type=int, default=480)
     ap.add_argument("--skirmish-workers", type=int, default=0)
     ap.add_argument("--skirmish-sec", type=int, default=210)
+    ap.add_argument("--underdog-workers", type=int, default=0)
+    ap.add_argument("--underdog-sec", type=int, default=360)
     ap.add_argument("--eval-midgame-matches", type=int, default=0)
     ap.add_argument("--eval-midgame-sec", type=int, default=180)
     ap.add_argument("--eval-endgame-matches", type=int, default=0)
     ap.add_argument("--eval-endgame-sec", type=int, default=240)
+    ap.add_argument("--eval-underdog-matches", type=int, default=0)
+    ap.add_argument("--eval-underdog-sec", type=int, default=300)
     ap.add_argument("--tau-flight", type=float, default=25.0)
     ap.add_argument("--tau-shop", type=float, default=35.0)
     ap.add_argument("--workers", type=int, default=6)
