@@ -1185,12 +1185,16 @@ const START_MENU_CSS = `
   .nova-menu-root {
     padding: 8px;
   }
+  .nova-menu-scene:not(.is-retail) {
+    padding: 0;
+  }
   .nova-menu-scene.is-retail {
     aspect-ratio: auto;
     width: 100%;
     max-width: 100%;
     max-height: none;
-    background: none;
+    background-color: transparent;
+    background-image: none !important;
     box-shadow: none;
   }
   .nova-btn {

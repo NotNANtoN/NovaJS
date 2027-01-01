@@ -1291,11 +1291,15 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
             expect(cqiBlocks).toContain('clamp(0.46875rem, 0.94cqi, 1.125rem)');
             expect(cqiBlocks).not.toContain('.nova-mode-fallback');
 
-            // Compact @media (max-width: 640px) resets .nova-menu-scene.is-retail to prevent zoom/portrait overflow
+            // Compact @media (max-width: 640px) resets .nova-menu-scene.is-retail (beating inline backgroundImage)
+            // and removes stacked fallback padding so compact viewports keep only the 8px root gutter
             const compactBlock = css.slice(css.indexOf('@media (max-width: 640px)'));
-            expect(compactBlock).toContain('.nova-menu-scene.is-retail');
-            expect(compactBlock).toContain('aspect-ratio: auto;');
-            expect(compactBlock).toContain('max-height: none;');
+            const compactRetail = compactBlock.match(/\.nova-menu-scene\.is-retail\s*\{([^}]*)\}/)?.[1] ?? '';
+            expect(compactRetail).toContain('aspect-ratio: auto;');
+            expect(compactRetail).toContain('max-height: none;');
+            expect(compactRetail).toContain('background-image: none !important;');
+            const compactFallback = compactBlock.match(/\.nova-menu-scene:not\(\.is-retail\)\s*\{([^}]*)\}/)?.[1] ?? '';
+            expect(compactFallback).toContain('padding: 0;');
         } finally {
             hideEnteringOverlay();
             dom.cleanup();
