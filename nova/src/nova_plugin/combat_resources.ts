@@ -14,7 +14,16 @@ import {
     getPersistentPlayerToken,
     normalizePlayerIdentityRealm,
 } from '../communication/player_identity';
-import { buyFuel, clampFuel, isInhabitedStellar, isVellosHullId, refuelsOnLanding } from './fuel';
+import {
+    buyFuel,
+    clampFuel,
+    computeOutfitFuelCapacity,
+    effectiveFuelCapacity,
+    type FuelCapacityHull,
+    isInhabitedStellar,
+    isVellosHullId,
+    refuelsOnLanding,
+} from './fuel';
 import {
     getVellosOutfitPurchaseRejection,
     hasCreateDartCapability,
@@ -1129,6 +1138,7 @@ export class CombatAuthority {
     replaceHull(
         hull: { id: string; fuelCapacity: number; outfits: Record<string, number> },
         nextState: Pick<PlayerState, 'cargoCapacity' | 'holds' | 'fuel' | 'activeMissions'>,
+        effectiveFuelCap?: number,
     ): void {
         if (this.retired) return;
         const preservedVellos = isArenaMode(this.state)
@@ -1137,7 +1147,8 @@ export class CombatAuthority {
             )
             : [];
         this.balance.shipId = hull.id;
-        this.balance.fuel = Math.max(0, nextState.fuel ?? hull.fuelCapacity);
+        const resolvedFuelCap = effectiveFuelCap ?? effectiveFuelCapacity(hull, undefined, hull.id);
+        this.balance.fuel = Math.max(0, nextState.fuel ?? resolvedFuelCap);
         resetAmmoToHullDefaults(this.balance, hull);
         this.resetInstalledOutfits(hull.outfits);
         for (const [id, count] of preservedVellos) {
@@ -1306,9 +1317,10 @@ export function grantedShipChange(expressions: readonly (string | undefined)[], 
 /** Apply a validated hull change to a combat balance. */
 function applyShipChange(balance: CombatResources,
     ship: { id: string; fuelCapacity: number; outfits: Record<string, number> },
-    change: Pick<ShipChange, 'includeDefaults' | 'resetNonPersistent'>): void {
+    change: Pick<ShipChange, 'includeDefaults' | 'resetNonPersistent'>,
+    fuelCapacity = effectiveFuelCapacity(ship, undefined, ship.id)): void {
     balance.shipId = ship.id;
-    balance.fuel = clampFuel(balance.fuel, ship.fuelCapacity);
+    balance.fuel = clampFuel(balance.fuel, fuelCapacity);
     if (!change.includeDefaults) return;
     // E adds the hull's default outfits to the current ones; H first clears
     // the non-persistent outfits, so ammunition becomes exactly the defaults.
@@ -1402,6 +1414,42 @@ export class CombatLedger {
         escorts?: readonly EscortContract[],
     ): Promise<number> {
         return loadFleetCargoCapacity(hull, outfits, escorts, this.gameData);
+    }
+    computeEffectiveFuelCapacitySync(
+        hull: FuelCapacityHull,
+        outfits: Iterable<readonly [string, number]>,
+        resolvedOutfits?: ReadonlyMap<string, OutfitData>,
+        enforceMassAndMax = false,
+    ): number {
+        const loaded: Array<readonly [OutfitData | undefined, number]> = [];
+        for (const [id, count] of outfits) {
+            if (!Number.isFinite(count) || count <= 0) continue;
+            const data = resolvedOutfits?.get(id) ?? this.gameData.data.Outfit.getCached?.(id);
+            loaded.push([data, count]);
+        }
+        return computeOutfitFuelCapacity(hull, loaded, {
+            fallbackShipId: hull.id,
+            enforceMassAndMax,
+        });
+    }
+    async loadEffectiveFuelCapacity(
+        hull: FuelCapacityHull,
+        outfits: Iterable<readonly [string, number]>,
+        enforceMassAndMax = false,
+    ): Promise<number> {
+        const entries = [...outfits].filter(([, count]) => Number.isFinite(count) && count > 0);
+        const loaded = await Promise.all(entries.map(async ([id, count]) => {
+            try {
+                const data = await this.gameData.data.Outfit.get(id);
+                return [data, count] as const;
+            } catch {
+                return [undefined, count] as const;
+            }
+        }));
+        return computeOutfitFuelCapacity(hull, loaded, {
+            fallbackShipId: hull.id,
+            enforceMassAndMax,
+        });
     }
     async loadHealthCaps(
         hull: {
@@ -1549,9 +1597,25 @@ export class CombatLedger {
         } else if (isArenaMode(state) || (state.escorts && state.escorts.length > 0)) {
             state.cargoCapacity = await this.loadCargoCapacity(hull, Object.entries(hull.outfits), state.escorts);
         }
-        const balance: CombatResources = saved && CombatResourcesCodec.is(saved)
-            ? copyCombatResources(saved)
-            : { shipId: state.shipId, fuel: clampFuel(state.fuel ?? hull.fuelCapacity, hull.fuelCapacity), ammo: {}, revision: 0 };
+        let balance: CombatResources;
+        if (saved && CombatResourcesCodec.is(saved)) {
+            balance = copyCombatResources(saved);
+        } else {
+            const initFuelOutfits: Array<[string, number]> = matchingStoredOutfits !== undefined
+                ? [...matchingStoredOutfits]
+                : Object.entries(hull.outfits);
+            const initFuelCap = await this.loadEffectiveFuelCapacity(
+                hull,
+                initFuelOutfits,
+                !isArenaMode(state),
+            );
+            balance = {
+                shipId: state.shipId,
+                fuel: clampFuel(state.fuel ?? initFuelCap, initFuelCap),
+                ammo: {},
+                revision: 0,
+            };
+        }
         for (const id of ammoIds) {
             if (balance.ammo[id] === undefined) balance.ammo[id] = saved ? 0 : Math.max(0, Math.floor(stock.get(id)?.count ?? 0));
         }
@@ -1804,9 +1868,12 @@ export class CombatLedger {
             preloadedOutfits.set(data.id, data);
         }
         const outfitIdsToPreload = new Set<string>();
-        if (conquest || request.action === 'hire_escort' || request.action.startsWith('fleet_') || sanitizedOutfits === undefined) {
-            for (const id of authority.installedOutfits.keys()) {
-                if (!preloadedOutfits.has(id)) outfitIdsToPreload.add(id);
+        for (const id of authority.installedOutfits.keys()) {
+            if (!preloadedOutfits.has(id)) outfitIdsToPreload.add(id);
+        }
+        for (const [ammoId, ammoCount] of Object.entries(authority.balance.ammo)) {
+            if (ammoCount > 0 && !preloadedOutfits.has(ammoId)) {
+                outfitIdsToPreload.add(ammoId);
             }
         }
         if (!conquest && sanitizedOutfits !== undefined) {
@@ -1817,6 +1884,11 @@ export class CombatLedger {
         if (shipItem) {
             for (const id of Object.keys(shipItem.outfits)) {
                 if (!preloadedOutfits.has(id)) outfitIdsToPreload.add(id);
+            }
+            if (shipItem.id === 'nova:175') {
+                for (const id of ['nova:224', 'nova:336', 'nova:226']) {
+                    if (!preloadedOutfits.has(id)) outfitIdsToPreload.add(id);
+                }
             }
         }
         const preloadedEscortShips = new Map<string, ShipData>();
@@ -2057,7 +2129,6 @@ export class CombatLedger {
             case 'grant':
                 assert(shipItem && grant, 'Invalid ship grant');
                 // No credits change: a control-bit hull change is not a sale.
-                applyShipChange(authority.balance, shipItem, grant);
                 if (grant.resetNonPersistent) {
                     authority.resetInstalledOutfits(grant.includeDefaults ? shipItem.outfits : {});
                 } else if (grant.includeDefaults) {
@@ -2071,6 +2142,16 @@ export class CombatLedger {
                         }
                     }
                 }
+                applyShipChange(
+                    authority.balance,
+                    shipItem,
+                    grant,
+                    this.computeEffectiveFuelCapacitySync(
+                        shipItem,
+                        authority.authoritativeOutfitEntries(),
+                        preloadedOutfits,
+                    ),
+                );
                 authority.bayResetEpoch++;
                 delete authority.shield;
                 delete authority.armor;
@@ -2383,13 +2464,33 @@ export class CombatLedger {
                     authority.maxArmor = outfitHealthCaps.armor;
                     authority.maxIonization = outfitHealthCaps.ionization;
                 }
+                if (conquest || sanitizedOutfits !== undefined) {
+                    const closeFuelCap = this.computeEffectiveFuelCapacitySync(
+                        hull,
+                        conquest ? authority.authoritativeOutfitEntries() : inventory.entries(),
+                        preloadedOutfits,
+                        !conquest && sanitizedOutfits !== undefined,
+                    );
+                    authority.balance.fuel = clampFuel(authority.balance.fuel, closeFuelCap);
+                }
                 authority.clearLandingState();
                 break;
             }
             case 'refuel': {
                 requireLanded();
                 assert(refuelsOnLanding(planet), 'No refuelling here');
-                const refueled = buyFuel(authority.balance.fuel, hull.fuelCapacity, credits);
+                const refuelOutfits: Iterable<readonly [string, number]> = conquest
+                    ? authority.authoritativeOutfitEntries()
+                    : (sanitizedOutfits !== undefined
+                        ? inventory.entries()
+                        : authority.authoritativeOutfitEntries());
+                const fuelCapacity = this.computeEffectiveFuelCapacitySync(
+                    hull,
+                    refuelOutfits,
+                    preloadedOutfits,
+                    !conquest && sanitizedOutfits !== undefined,
+                );
+                const refueled = buyFuel(authority.balance.fuel, fuelCapacity, credits);
                 authority.balance.fuel = refueled.fuel;
                 credits = refueled.credits;
                 break;
@@ -2435,10 +2536,6 @@ export class CombatLedger {
                     authority.installedOutfits.set(id, count);
                 }
                 authority.bayResetEpoch++;
-                const isVellosOrConquest = conquest
-                    || isVellosHullId(shipItem.id);
-                authority.balance.fuel = isVellosOrConquest
-                    ? Math.max(0, shipItem.fuelCapacity) : clampFuel(authority.balance.fuel, shipItem.fuelCapacity);
                 resetAmmoToHullDefaults(authority.balance, shipItem);
                 if (shipItem.id === 'nova:175') {
                     authority.balance.ammo['nova:226'] = Math.max(authority.balance.ammo['nova:226'] ?? 0, 3);
@@ -2448,6 +2545,15 @@ export class CombatLedger {
                         authority.installedOutfits.set('nova:226', Math.max(authority.installedOutfits.get('nova:226') ?? 0, 3));
                     }
                 }
+                const nextFuelCapacity = this.computeEffectiveFuelCapacitySync(
+                    shipItem,
+                    authority.authoritativeOutfitEntries(),
+                    preloadedOutfits,
+                );
+                const isVellosOrConquest = conquest
+                    || isVellosHullId(shipItem.id);
+                authority.balance.fuel = isVellosOrConquest
+                    ? Math.max(0, nextFuelCapacity) : clampFuel(authority.balance.fuel, nextFuelCapacity);
                 // Brand-new hull starts at 100% health rather than inheriting old hull damage.
                 delete authority.shield;
                 delete authority.armor;
@@ -2619,6 +2725,12 @@ export class CombatLedger {
                             authority.installedOutfits.delete(VELLOS_DART_AMMO_OUTFIT_ID);
                             authority.bayResetEpoch++;
                         }
+                        const postSellFuelCap = this.computeEffectiveFuelCapacitySync(
+                            hull,
+                            authority.authoritativeOutfitEntries(),
+                            preloadedOutfits,
+                        );
+                        authority.balance.fuel = clampFuel(authority.balance.fuel, postSellFuelCap);
                     }
                     credits += totalRefund;
                 }
@@ -2823,7 +2935,12 @@ export class CombatLedger {
                 for (const id of ammoIds) {
                     authority.balance.ammo[id] = Math.max(0, Math.floor(targetOutfitsRec[id] ?? 0));
                 }
-                authority.balance.fuel = clampFuel(authority.balance.fuel, targetShip.fuelCapacity);
+                const targetFuelCap = this.computeEffectiveFuelCapacitySync(
+                    targetShip,
+                    authority.authoritativeOutfitEntries(),
+                    preloadedOutfits,
+                );
+                authority.balance.fuel = clampFuel(authority.balance.fuel, targetFuelCap);
                 authority.bayResetEpoch++;
                 const newMaxShield = Math.max(0, targetPhys.shield);
                 const newMaxArmor = Math.max(0, targetPhys.armor);

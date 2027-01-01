@@ -19,10 +19,11 @@ import { Query } from 'nova_ecs/query';
 import { ControlStateEvent } from './control_state_event';
 import { DisabledComponent } from './death_plugin';
 import { DestructionStartedComponent } from './destruction_state';
+import { effectiveFuelCapacity } from './fuel';
 import { ArmorComponent } from './health_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { PlayerStateComponent } from './player_state';
-import { ShipDataComponent } from './ship_plugin';
+import { ShipDataComponent, ShipPhysicsComponent } from './ship_plugin';
 import { consumeRequest } from 'nova_ecs/transient_request';
 import { TargetComponent } from './target_component';
 import { BoardingNoticeComponent } from './boarding_plugin';
@@ -166,7 +167,11 @@ export const ServerEnergyTransferSystem = new System({
 
         if (targetPlayer) {
             const currentTargetFuel = targetPlayer.fuel ?? 0;
-            const maxCap = targetShipData?.fuelCapacity || 500;
+            const maxCap = effectiveFuelCapacity(
+                targetShipData,
+                targetEntity?.components.get(ShipPhysicsComponent),
+                targetPlayer.shipId,
+            ) || 500;
             targetPlayer.fuel = Math.min(maxCap, currentTargetFuel + transferAmount);
 
             // Notify recipient

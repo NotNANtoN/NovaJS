@@ -12,8 +12,8 @@ import { getDefaultSystemData } from 'novadatainterface/SystemData';
 import { getDefaultProjectileWeaponData } from 'novadatainterface/WeaponData';
 import { OutfitsStateComponent, OutfitPlugin } from './outfit_plugin';
 import { GameDataResource } from './game_data_resource';
-import { PersistentPlayerStateCodec, PlayerStateComponent, PlayerStateCodec, PlayerStatePlugin, PlayerStorePort, createInitialPlayerState } from './player_state';
-import { CombatAuthority, CombatAuthorityComponent, CombatLedger, MAX_SHOP_BATCH_QUANTITY, applyCombatReceipt, bindCombatOwner, canPay, consumeShot,
+import { PersistentPlayerStateCodec, PlayerState, PlayerStateComponent, PlayerStateCodec, PlayerStatePlugin, PlayerStorePort, createInitialPlayerState } from './player_state';
+import { CombatAuthority, CombatAuthorityComponent, CombatLedger, CombatResources, MAX_SHOP_BATCH_QUANTITY, applyCombatReceipt, bindCombatOwner, canPay, consumeShot,
     copyCombatResources, mergeCombatPlayerState, mergeCombatOutfits, withCost, fetchCombatShop, combatShopTransaction,
     grantedShipChange, noteServerMissionBits, noteServerStellarChanges, requestShipGrant } from './combat_resources';
 import { getDefaultMissionData } from 'novadatainterface/MissionData';
@@ -2804,5 +2804,317 @@ describe('authoritative combat resources', () => {
             revision: storyState.combatResources!.revision,
         });
         expect(storyOne.balance.ammo[storySelfAmmo.id]).toBe(1);
+    });
+
+    it('refuels Vell-os Javelin to 100% of outfit-boosted effective capacity, clamps on sell, and preserves fuel across reload', async () => {
+        const gameData = new MockGameData();
+        const shuttle = {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            name: 'Shuttle',
+            cost: 10_000,
+            fuelCapacity: 300,
+            cargoCapacity: 10,
+            outfits: {},
+            physics: { ...getDefaultShipData().physics, energy: 300, freeMass: 10, freeCargo: 10 },
+        };
+        const javelin = {
+            ...getDefaultShipData(),
+            id: 'nova:175',
+            name: 'Vell-os Javelin',
+            cost: 0,
+            fuelCapacity: 600,
+            cargoCapacity: 5,
+            outfits: { 'nova:223': 1 },
+            physics: { ...getDefaultShipData().physics, energy: 600, freeMass: 50, freeCargo: 5 },
+        };
+        const t1Strength = {
+            ...getDefaultOutfitData(),
+            id: 'nova:336',
+            name: 'Vell-os T1 Strength',
+            price: 0,
+            max: 1,
+            flags: 0x0008,
+            physics: { freeMass: 0, energy: 150 },
+        };
+        const clarity = {
+            ...getDefaultOutfitData(),
+            id: 'conquest:vellos_shield_clarity',
+            name: 'Conclave Clarity Focus',
+            price: 95_000,
+            max: 4,
+            flags: 0,
+            techLevel: 0,
+            displayWeight: 1,
+            physics: { freeMass: 5, shield: 120, energy: 100 },
+        };
+        const javelinLicense = {
+            ...getDefaultOutfitData(),
+            id: 'conquest:vellos_javelin_license',
+            name: 'Vell-os T1 Attunement (Javelin)',
+            price: 0,
+            max: 1,
+            flags: 0,
+            physics: { freeMass: 0 },
+        };
+        const autumnPetal = {
+            ...getDefaultOutfitData(),
+            id: 'nova:223',
+            name: 'Autumn Petal',
+            price: 0,
+            max: 1,
+            flags: 0x0008,
+            physics: { freeMass: 0 },
+        };
+        const winterTempest = {
+            ...getDefaultOutfitData(),
+            id: 'nova:224',
+            name: 'Winter Tempest',
+            price: 0,
+            max: 1,
+            flags: 0x0008,
+            physics: { freeMass: 0 },
+        };
+        const dartAmmo = {
+            ...getDefaultOutfitData(),
+            id: 'nova:226',
+            name: 'Dart',
+            price: 0,
+            max: 6,
+            flags: 0,
+            physics: { freeMass: 0 },
+        };
+        const earth = {
+            ...getDefaultPlanetData(),
+            id: 'nova:128',
+            name: 'Earth',
+            canLand: true,
+            inhabited: true,
+            hasShipyard: true,
+            hasOutfitter: true,
+            techLevel: 10,
+            flags: 0x0000_0001 | 0x0000_0002 | 0x0000_0010,
+        };
+        const sol = {
+            ...getDefaultSystemData(),
+            id: 'nova:130',
+            name: 'Sol',
+            planets: ['nova:128'],
+        };
+        gameData.data.Ship.map.set(shuttle.id, shuttle);
+        gameData.data.Ship.map.set(javelin.id, javelin);
+        for (const o of [t1Strength, clarity, javelinLicense, autumnPetal, winterTempest, dartAmmo]) {
+            gameData.data.Outfit.map.set(o.id, o);
+        }
+        gameData.data.Planet.map.set(earth.id, earth);
+        gameData.data.System.map.set(sol.id, sol);
+        const baseIds = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(gameData), 'ids')!.get!;
+        Object.defineProperty(gameData, 'ids', {
+            get: async () => ({
+                ...await baseIds.call(gameData),
+                Planet: [earth.id],
+                Ship: [shuttle.id, javelin.id],
+                Outfit: [t1Strength.id, clarity.id, javelinLicense.id, autumnPetal.id, winterTempest.id, dartAmmo.id],
+                System: [sol.id],
+            }),
+        });
+
+        let savedRecord: PlayerState = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa_mega',
+            currentSystem: sol.id,
+            shipId: shuttle.id,
+            credits: 1_000_000,
+            fuel: 300,
+            installedOutfits: { 'conquest:vellos_javelin_license': 1 },
+        };
+        const store = {
+            get: async () => structuredClone(savedRecord),
+            saveCombatResources: (
+                _token: string,
+                balance: CombatResources,
+                credits: number,
+                _holds?: unknown,
+                _hangar?: unknown,
+                _mode?: unknown,
+                _escorts?: unknown,
+                _cargoCap?: unknown,
+                _gameDate?: unknown,
+                installedOutfits?: Record<string, number>,
+            ) => {
+                savedRecord = {
+                    ...savedRecord,
+                    shipId: balance.shipId,
+                    fuel: balance.fuel,
+                    credits,
+                    combatResources: copyCombatResources(balance),
+                    ...(installedOutfits ? { installedOutfits: { ...installedOutfits } } : {}),
+                };
+                return balance.revision;
+            },
+        } as unknown as PlayerStorePort;
+
+        const ledger = new CombatLedger(store, gameData);
+        const authority = await ledger.get('javelin-pilot', 'ffa_mega');
+        authority.position = undefined;
+        authority.system = sol.id;
+        const state: PlayerState = {
+            ...structuredClone(savedRecord),
+            combatResources: copyCombatResources(authority.balance),
+        };
+
+        // 1) Open spaceport and manifest Javelin: built-in nova:336 (+150) brings stock capacity to 750 (non-multiple of 100)
+        const open1 = await ledger.transact('javelin-pilot', {
+            action: 'open',
+            planet: earth.id,
+            state,
+            revision: state.combatResources!.revision,
+        });
+        applyCombatReceipt(state, open1);
+
+        const boughtShip = await ledger.transact('javelin-pilot', {
+            action: 'ship',
+            planet: earth.id,
+            item: javelin.id,
+            state,
+            revision: state.combatResources!.revision,
+        });
+        applyCombatReceipt(state, boughtShip);
+        expect(boughtShip.balance.shipId).toBe('nova:175');
+        expect(boughtShip.balance.fuel).toBe(750);
+
+        // 2) Buy 2x Clarity Focus (+200 energy) -> effective capacity becomes 950
+        const boughtClarity = await ledger.transact('javelin-pilot', {
+            action: 'buy',
+            planet: earth.id,
+            item: clarity.id,
+            quantity: 2,
+            state,
+            revision: state.combatResources!.revision,
+        });
+        applyCombatReceipt(state, boughtClarity);
+
+        // Drain fuel to 600 (exact base fuelCapacity, ~2/3 of 950) and refuel:
+        // server MUST refuel all the way to 950 (4 jumps = 400 cr), NOT stop at base 600!
+        authority.balance.fuel = 600;
+        authority.commit();
+        state.combatResources = copyCombatResources(authority.balance);
+        state.fuel = 600;
+        const creditsBeforeRefuel = authority.state.credits;
+        const refueled = await ledger.transact('javelin-pilot', {
+            action: 'refuel',
+            planet: earth.id,
+            // Even if client sends forged extra Clarity outfits, Arena ignores client outfits!
+            outfits: [[clarity.id, 4], [t1Strength.id, 1]],
+            state,
+            revision: state.combatResources.revision,
+        });
+        applyCombatReceipt(state, refueled);
+        expect(refueled.balance.fuel).toBe(950);
+        expect(refueled.credits).toBe(creditsBeforeRefuel - 400);
+
+        // 3) Selling 1x Clarity Focus drops effective capacity from 950 to 850 and clamps fuel cleanly to 850
+        const soldClarity = await ledger.transact('javelin-pilot', {
+            action: 'sell',
+            planet: earth.id,
+            item: clarity.id,
+            state,
+            revision: state.combatResources!.revision,
+        });
+        applyCombatReceipt(state, soldClarity);
+        expect(soldClarity.balance.fuel).toBe(850);
+
+        // 3b) Departing and re-landing with fuel (850) > base fuelCapacity (600) MUST NOT clamp fuel down to 600!
+        const closed = await ledger.transact('javelin-pilot', {
+            action: 'close',
+            planet: earth.id,
+            state,
+            revision: state.combatResources!.revision,
+        });
+        applyCombatReceipt(state, closed);
+        expect(closed.balance.fuel).toBe(850);
+
+        const reopened = await ledger.transact('javelin-pilot', {
+            action: 'open',
+            planet: earth.id,
+            state,
+            revision: state.combatResources!.revision,
+        });
+        applyCombatReceipt(state, reopened);
+        expect(reopened.balance.fuel).toBe(850);
+
+        // 4) Reloading persisted PlayerState (even without saved combatResources) MUST NOT truncate 850 down to base 600!
+        const legacyReloadStore = {
+            get: async () => ({
+                ...structuredClone(savedRecord),
+                combatResources: undefined,
+                fuel: 850,
+            }),
+            saveCombatResources: () => 1,
+        } as unknown as PlayerStorePort;
+        const reloadedLedger = new CombatLedger(legacyReloadStore, gameData);
+        const reloadedAuth = await reloadedLedger.get('javelin-pilot', 'ffa_mega');
+        expect(reloadedAuth.balance.fuel).toBe(850);
+
+        // 5) Story Co-op refuel: legitimate Fuel Tank boosts capacity, while forged 99x Fuel Tank is bounded by freeMass
+        const fuelTank = {
+            ...getDefaultOutfitData(),
+            id: 'nova:187',
+            name: 'Fuel Tank',
+            price: 5_000,
+            max: 10,
+            flags: 0,
+            physics: { freeMass: 5, energy: 100 },
+        };
+        gameData.data.Outfit.map.set(fuelTank.id, fuelTank);
+        const storyInit: PlayerState = {
+            ...createInitialPlayerState(),
+            gameMode: 'story',
+            currentSystem: sol.id,
+            shipId: shuttle.id,
+            credits: 10_000,
+            fuel: 300,
+        };
+        const storyStore = {
+            get: async () => structuredClone(storyInit),
+            saveCombatResources: () => 1,
+        } as unknown as PlayerStorePort;
+        const storyLedger = new CombatLedger(storyStore, gameData);
+        const storyAuth = await storyLedger.get('story-fuel-pilot', 'story');
+        storyAuth.position = undefined;
+        storyAuth.system = sol.id;
+        const storyState: PlayerState = {
+            ...structuredClone(storyInit),
+            combatResources: copyCombatResources(storyAuth.balance),
+        };
+        const storyOpen = await storyLedger.transact('story-fuel-pilot', {
+            action: 'open',
+            planet: earth.id,
+            state: storyState,
+            revision: storyState.combatResources!.revision,
+        });
+        applyCombatReceipt(storyState, storyOpen);
+        // Shuttle has 10t freeMass -> at most 2x 5t Fuel Tanks (+200) => cap 500 even if client claims 99
+        const storyRefuel = await storyLedger.transact('story-fuel-pilot', {
+            action: 'refuel',
+            planet: earth.id,
+            outfits: [[fuelTank.id, 99]],
+            state: storyState,
+            revision: storyState.combatResources!.revision,
+        });
+        applyCombatReceipt(storyState, storyRefuel);
+        expect(storyRefuel.balance.fuel).toBe(500);
+        expect(storyRefuel.credits).toBe(9_800);
+
+        // Departing (action: 'close') in Story Co-op after selling Fuel Tanks MUST clamp balance.fuel back to base 300!
+        const storyCloseAfterSell = await storyLedger.transact('story-fuel-pilot', {
+            action: 'close',
+            planet: earth.id,
+            outfits: [],
+            state: storyState,
+            revision: storyState.combatResources!.revision,
+        });
+        applyCombatReceipt(storyState, storyCloseAfterSell);
+        expect(storyCloseAfterSell.balance.fuel).toBe(300);
     });
 });

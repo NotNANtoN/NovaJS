@@ -2,6 +2,8 @@ import 'jasmine';
 import {
     canJump,
     clampFuel,
+    computeOutfitFuelCapacity,
+    effectiveFuelCapacity,
     refuelCost,
     refuelsOnLanding,
     buyFuel,
@@ -102,5 +104,56 @@ describe('buying fuel at 100 credits a jump', () => {
 
     it('never overfills a partly used tank', () => {
         expect(buyFuel(250, 300, 10_000).fuel).toBe(300);
+    });
+
+    it('fills non-multiple-of-100 outfit-boosted capacities to 100% and ignores floating-point dust', () => {
+        expect(refuelCost(500, 750)).toBe(300);
+        const partial = buyFuel(500, 750, 1_000);
+        expect(partial).toEqual({ fuel: 750, credits: 700, purchased: 3 });
+
+        expect(refuelCost(749.9999999, 750)).toBe(0);
+        expect(buyFuel(749.9999999, 750, 1_000).purchased).toBe(0);
+    });
+});
+
+describe('computeOutfitFuelCapacity', () => {
+    it('adds outfit energy bonuses on top of base hull fuelCapacity and respects conquest max', () => {
+        const javelin = {
+            id: 'nova:175',
+            fuelCapacity: 600,
+            physics: { energy: 600, freeMass: 50 },
+        };
+        const clarity = {
+            id: 'conquest:vellos_shield_clarity',
+            max: 4,
+            physics: { energy: 100, freeMass: 5 },
+        };
+        expect(computeOutfitFuelCapacity(javelin, [[clarity, 3]])).toBe(900);
+        // Capped at conquest outfit max (4)
+        expect(computeOutfitFuelCapacity(javelin, [[clarity, 10]])).toBe(1000);
+        // Vell-os fallback (500) + 250 energy outfit -> 750
+        expect(computeOutfitFuelCapacity(
+            { id: 'nova:175', fuelCapacity: 0 },
+            [[{ id: 'nova:336', max: 1, physics: { energy: 250, freeMass: 0 } }, 1]],
+        )).toBe(750);
+    });
+
+    it('enforces max and freeMass bounds when enforceMassAndMax is enabled for Story Co-op inputs', () => {
+        const shuttle = {
+            id: 'nova:128',
+            fuelCapacity: 300,
+            cargoCapacity: 10,
+            outfits: {},
+            physics: { energy: 300, freeMass: 10, freeCargo: 10 },
+        };
+        const fuelTank = {
+            id: 'nova:187',
+            max: 10,
+            physics: { energy: 100, freeMass: 5 },
+        };
+        // 10t freeMass only fits 2x 5t Fuel Tanks even if client claims 99
+        expect(computeOutfitFuelCapacity(shuttle, [[fuelTank, 99]], { enforceMassAndMax: true }))
+            .toBe(500);
+        expect(effectiveFuelCapacity(shuttle, { energy: 500 })).toBe(500);
     });
 });
