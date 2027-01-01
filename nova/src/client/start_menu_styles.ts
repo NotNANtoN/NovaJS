@@ -25,12 +25,50 @@ const START_MENU_CSS = `
 .nova-menu-root {
   position: fixed; inset: 0; z-index: 1000; overflow: auto;
   display: flex; align-items: center; justify-content: center;
-  padding: 12px; box-sizing: border-box;
+  padding: 0; box-sizing: border-box;
   color: #e2e4ea; font-family: Charcoal, Geneva, Arial, sans-serif;
-  background: radial-gradient(circle at 50% 40%, #121317 0%, #050507 64%, #000000 100%);
+  background-color: #020305;
+  background-image:
+    radial-gradient(1.5px 1.5px at 19px 27px, rgba(240, 246, 255, .92) 0 45%, rgba(240, 246, 255, 0) 100%),
+    radial-gradient(1.2px 1.2px at 74px 58px, rgba(192, 214, 255, .78) 0 45%, rgba(192, 214, 255, 0) 100%),
+    radial-gradient(1.3px 1.3px at 108px 18px, rgba(255, 240, 212, .72) 0 45%, rgba(255, 240, 212, 0) 100%),
+    radial-gradient(1.1px 1.1px at 44px 102px, rgba(212, 224, 244, .64) 0 45%, rgba(212, 224, 244, 0) 100%),
+    radial-gradient(1.4px 1.4px at 96px 94px, rgba(232, 240, 255, .82) 0 45%, rgba(232, 240, 255, 0) 100%),
+    radial-gradient(1.6px 1.6px at 31px 141px, rgba(244, 248, 255, .90) 0 45%, rgba(244, 248, 255, 0) 100%),
+    radial-gradient(1.2px 1.2px at 136px 49px, rgba(182, 206, 248, .74) 0 45%, rgba(182, 206, 248, 0) 100%),
+    radial-gradient(1.1px 1.1px at 84px 156px, rgba(200, 212, 232, .62) 0 45%, rgba(200, 212, 232, 0) 100%),
+    radial-gradient(1.4px 1.4px at 158px 119px, rgba(255, 234, 200, .70) 0 45%, rgba(255, 234, 200, 0) 100%),
+    radial-gradient(1.2px 1.2px at 12px 86px, rgba(224, 234, 250, .68) 0 45%, rgba(224, 234, 250, 0) 100%),
+    radial-gradient(1.7px 1.7px at 63px 201px, rgba(236, 244, 255, .88) 0 45%, rgba(236, 244, 255, 0) 100%),
+    radial-gradient(1.2px 1.2px at 198px 72px, rgba(188, 210, 252, .72) 0 45%, rgba(188, 210, 252, 0) 100%),
+    radial-gradient(1.3px 1.3px at 149px 184px, rgba(230, 238, 252, .76) 0 45%, rgba(230, 238, 252, 0) 100%),
+    radial-gradient(1.1px 1.1px at 214px 212px, rgba(210, 220, 238, .58) 0 45%, rgba(210, 220, 238, 0) 100%),
+    radial-gradient(circle at 50% 45%, #07080d 0%, #020306 64%, #000000 100%);
+  background-size:
+    127px 127px,
+    127px 127px,
+    127px 127px,
+    127px 127px,
+    127px 127px,
+    173px 173px,
+    173px 173px,
+    173px 173px,
+    173px 173px,
+    173px 173px,
+    229px 229px,
+    229px 229px,
+    229px 229px,
+    229px 229px,
+    100% 100%;
+  background-repeat:
+    repeat, repeat, repeat, repeat, repeat,
+    repeat, repeat, repeat, repeat, repeat,
+    repeat, repeat, repeat, repeat,
+    no-repeat;
 }
 .nova-menu-root.nova-escape-root {
   display: none; align-items: center; justify-content: center;
+  padding: 12px;
   background: rgba(0, 0, 0, .82);
 }
 .nova-menu-scene {
@@ -41,9 +79,17 @@ const START_MENU_CSS = `
 }
 .nova-menu-scene.is-retail {
   aspect-ratio: 4 / 3;
-  width: min(96vw, 1024px, calc(96vh * 4 / 3));
+  width: min(100vw, calc(100vh * 4 / 3));
+  width: min(100dvw, calc(100dvh * 4 / 3));
+  max-width: none;
+  max-height: 100vh;
+  max-height: 100dvh;
+  container-type: inline-size;
   background: #000000 center / 100% 100% no-repeat;
-  box-shadow: 0 10px 40px rgba(0, 0, 0, .92);
+  box-shadow:
+    -14px 0 24px -6px rgba(0, 0, 0, .92),
+    14px 0 24px -6px rgba(0, 0, 0, .92),
+    0 10px 40px rgba(0, 0, 0, .94);
 }
 .nova-menu-content {
   position: relative; width: 100%;
@@ -52,6 +98,15 @@ const START_MENU_CSS = `
 }
 .nova-menu-scene.is-retail > .nova-menu-content.is-retail-home {
   position: absolute; inset: 0; display: block;
+}
+.nova-menu-scene.is-retail > .nova-menu-content.is-retail-home::after {
+  content: '';
+  position: absolute; inset: 0;
+  pointer-events: none;
+  z-index: 4;
+  box-shadow:
+    inset 24px 0 28px -12px rgba(0, 0, 0, .92),
+    inset -24px 0 28px -12px rgba(0, 0, 0, .92);
 }
 .nova-menu-content.nova-menu-fallback-content {
   display: flex; align-items: center; justify-content: center;
@@ -170,21 +225,30 @@ const START_MENU_CSS = `
   position: absolute;
   left: 32.8125%; top: 79.1667%; width: 38.2813%;
   display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
-  justify-content: space-between; gap: 0 12px; color: ${PILOT_STATS_RED};
-  text-align: left; font: clamp(9px, 1.05vw, 11px)/1.25 Geneva, Arial, sans-serif;
+  justify-content: space-between; gap: 0 1.2vw; color: ${PILOT_STATS_RED};
+  text-align: left; font: clamp(0.625rem, 1.08vw, 1.25rem)/1.25 Geneva, Arial, sans-serif;
   text-shadow: 0 0 1px #280000;
 }
 .nova-pilot-stats dl { margin: 0; padding: 0; }
-.nova-pilot-stats dl > div { margin: 0 0 5px; }
+.nova-pilot-stats dl > div { margin: 0 0 0.5vw; }
 .nova-pilot-stats dt, .nova-pilot-stats dd { margin: 0; font-weight: 400; }
 .nova-pilot-death {
   grid-column: 1 / -1; margin: 1px 0 0; color: ${PILOT_STATS_RED};
-  font: clamp(9px, 1vw, 11px)/1.25 Geneva, Arial, sans-serif;
+  font: clamp(0.625rem, 1.02vw, 1.1875rem)/1.25 Geneva, Arial, sans-serif;
 }
 .nova-pilot-quarantine {
   position: absolute;
   left: 29.2969%; top: 78.6458%; width: 41.4063%; margin: 0;
-  color: ${PILOT_STATS_RED}; font: clamp(10px, 1.1vw, 12px)/1.3 Geneva, Arial, sans-serif;
+  color: ${PILOT_STATS_RED}; font: clamp(0.6875rem, 1.12vw, 1.3125rem)/1.3 Geneva, Arial, sans-serif;
+}
+@supports (font-size: 1cqi) {
+  .nova-pilot-stats {
+    gap: 0 1.2cqi;
+    font-size: clamp(0.625rem, 1.08cqi, 1.25rem);
+  }
+  .nova-pilot-stats dl > div { margin: 0 0 0.5cqi; }
+  .nova-pilot-death { font-size: clamp(0.625rem, 1.02cqi, 1.1875rem); }
+  .nova-pilot-quarantine { font-size: clamp(0.6875rem, 1.12cqi, 1.3125rem); }
 }
 .nova-pilot-target-pict {
   position: absolute;
@@ -262,6 +326,9 @@ const START_MENU_CSS = `
   background-repeat: no-repeat;
   user-select: none;
 }
+.nova-mode-retail .nova-realm-console {
+  max-width: none;
+}
 .nova-realm-header {
   position: absolute;
   left: 6.905%;
@@ -273,14 +340,14 @@ const START_MENU_CSS = `
   justify-content: center;
   pointer-events: none;
   color: #e8df7a;
-  font: 700 clamp(7px, 0.8vw, 9.5px)/1 Charcoal, Geneva, Arial, sans-serif;
+  font: 700 clamp(0.5rem, 0.86vw, 1.0625rem)/1 Charcoal, Geneva, Arial, sans-serif;
   letter-spacing: .16em;
   text-transform: uppercase;
   overflow: hidden;
   white-space: nowrap;
 }
 .nova-mode-fallback .nova-realm-header {
-  font-size: clamp(8px, 2vw, 10px);
+  font-size: clamp(0.5rem, 2vw, 0.625rem);
 }
 .nova-realm-bay {
   position: absolute;
@@ -299,13 +366,21 @@ const START_MENU_CSS = `
   justify-content: center;
   text-align: center;
   overflow: hidden;
-  font: 400 clamp(7.5px, 0.88vw, 10px)/1.1 Geneva, Arial, sans-serif;
+  font: 400 clamp(0.5625rem, 0.94vw, 1.125rem)/1.1 Geneva, Arial, sans-serif;
   letter-spacing: .04em;
   text-transform: uppercase;
   transition: background 90ms ease, color 90ms ease;
 }
 .nova-mode-fallback .nova-realm-bay {
-  font-size: clamp(8.5px, 2.2vw, 11px);
+  font-size: clamp(0.5625rem, 2.2vw, 0.6875rem);
+}
+@supports (font-size: 1cqi) {
+  .nova-mode-retail .nova-realm-header {
+    font-size: clamp(0.5rem, 0.86cqi, 1.0625rem);
+  }
+  .nova-mode-retail .nova-realm-bay {
+    font-size: clamp(0.5625rem, 0.94cqi, 1.125rem);
+  }
 }
 .nova-realm-bay-0 { left: 6.905%; width: 20.238%; }
 .nova-realm-bay-1 { left: 29.048%; width: 20.000%; }
@@ -349,14 +424,18 @@ const START_MENU_CSS = `
     inset 0 -1px 0 rgba(0, 0, 0, .85),
     0 2px 6px rgba(0, 0, 0, .85);
 }
+.nova-mode-retail .nova-faction-bar {
+  width: 100%;
+  max-width: none;
+}
 .nova-faction-label {
   color: #e8df7a;
-  font: 700 clamp(7.5px, 0.8vw, 9.5px)/1 Charcoal, Geneva, Arial, sans-serif;
+  font: 700 clamp(0.5rem, 0.84vw, 1rem)/1 Charcoal, Geneva, Arial, sans-serif;
   letter-spacing: .12em;
   text-transform: uppercase;
 }
 .nova-mode-fallback .nova-faction-label {
-  font-size: 10px;
+  font-size: 0.625rem;
 }
 .nova-faction-btn {
   box-sizing: border-box;
@@ -366,14 +445,22 @@ const START_MENU_CSS = `
   background: #000000;
   color: #a8acb4;
   cursor: pointer;
-  font: 400 clamp(8px, 0.86vw, 10px)/1.2 Geneva, Arial, sans-serif;
+  font: 400 clamp(0.5rem, 0.88vw, 1.0625rem)/1.2 Geneva, Arial, sans-serif;
   letter-spacing: .05em;
   text-transform: uppercase;
   transition: background 90ms ease, border-color 90ms ease, color 90ms ease;
 }
 .nova-mode-fallback .nova-faction-btn {
   padding: 3px 12px;
-  font-size: 11px;
+  font-size: 0.6875rem;
+}
+@supports (font-size: 1cqi) {
+  .nova-mode-retail .nova-faction-label {
+    font-size: clamp(0.5rem, 0.84cqi, 1rem);
+  }
+  .nova-mode-retail .nova-faction-btn {
+    font-size: clamp(0.5rem, 0.88cqi, 1.0625rem);
+  }
 }
 .nova-faction-btn:hover {
   color: #ffffff;

@@ -1231,4 +1231,28 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
             dom.cleanup();
         }
     });
+
+    it('installs full-height 4:3 retail scaling with container-relative typography and uncapped retail realm console', async () => {
+        const { installFakeDom } = await import('../ui/dom_test_harness');
+        const { StartMenu } = await import('./start_menu');
+        const { hideEnteringOverlay } = await import('../display/flight_load_overlay');
+        const dom = installFakeDom({ innerWidth: 1600, innerHeight: 1000 });
+        try {
+            const menu = new StartMenu(undefined);
+            void menu.show(undefined);
+            const styleEl = dom.head.children.find(el => el.id === 'nova-start-menu-styles');
+            expect(styleEl).toBeTruthy();
+            const css = styleEl?.textContent ?? '';
+            expect(css).toContain('width: min(100dvw, calc(100dvh * 4 / 3))');
+            expect(css).toContain('max-width: none;');
+            expect(css).toContain('max-height: 100dvh;');
+            expect(css).toContain('container-type: inline-size;');
+            expect(css).toContain('@supports (font-size: 1cqi)');
+            expect(css).toContain('.nova-mode-retail .nova-realm-console');
+            expect(css).not.toContain('width: min(96vw, 1024px, calc(96vh * 4 / 3))');
+        } finally {
+            hideEnteringOverlay();
+            dom.cleanup();
+        }
+    });
 });
