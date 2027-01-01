@@ -32,6 +32,7 @@ import {
 } from '../../nova/src/nova_plugin/conquest_sim_harness';
 import { AppliedDamageEvent, DeathEvent, LastAttackerComponent } from '../../nova/src/nova_plugin/death_plugin';
 import { ArmorComponent, ShieldComponent } from '../../nova/src/nova_plugin/health_plugin';
+import { MegaBotDoctrine, resolveMegaBotDoctrine } from '../../nova/src/nova_plugin/mega_system_hubs';
 import { MEGA_SAFE_RADIUS, MEGA_STAR_CORONA_RADIUS } from '../../nova/src/nova_plugin/mega_system_layout';
 import { classifyWeaponOrdnanceTier } from '../../nova/src/nova_plugin/npc_fighter_ai';
 import { HarvestBeamStateComponent } from '../../nova/src/nova_plugin/planetary_harvest_plugin';
@@ -1052,6 +1053,189 @@ const UNDERDOG_SHUTTLE_PRESETS: readonly MidgameWarshipPreset[] = [
     { shipId: 'nova:128', tier: 0, credits: 12_000 },
 ];
 
+type DoctrinePresetBand = 'low' | 'mid' | 'high' | 'saving' | 'cap' | 'apex';
+
+const DOCTRINE_BAND_PRESETS: Readonly<Record<MegaBotDoctrine, Readonly<Record<DoctrinePresetBand, readonly MidgameWarshipPreset[]>>>> = {
+    federation: {
+        low: [
+            { shipId: 'nova:129', tier: 1, credits: 55_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:144', tier: 2, credits: 110_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:379', tier: 2, credits: 125_000, outfits: { 'nova:188': 1 } },
+        ],
+        mid: [
+            { shipId: 'nova:135', tier: 3, credits: 200_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:137', tier: 4, credits: 280_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:142', tier: 4, credits: 310_000, outfits: { 'nova:188': 1 } },
+        ],
+        high: [
+            { shipId: 'nova:140', tier: 5, credits: 500_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:141', tier: 6, credits: 750_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:143', tier: 7, credits: 1_200_000, outfits: { 'nova:188': 1 } },
+        ],
+        saving: [
+            { shipId: 'nova:141', tier: 6, credits: 10_800_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:140', tier: 5, credits: 2_600_000, outfits: { 'nova:188': 1 } },
+        ],
+        cap: [
+            { shipId: 'nova:143', tier: 7, credits: 5_000_000, outfits: { 'nova:188': 1 } },
+        ],
+        apex: [
+            { shipId: 'nova:143', tier: 7, credits: 2_500_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:141', tier: 6, credits: 2_200_000, outfits: { 'nova:188': 1 } },
+        ],
+    },
+    auroran: {
+        low: [
+            { shipId: 'nova:129', tier: 1, credits: 55_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:155', tier: 1, credits: 130_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:156', tier: 2, credits: 135_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:136', tier: 1, credits: 125_000, outfits: { 'nova:188': 1 } },
+        ],
+        mid: [
+            { shipId: 'nova:138', tier: 2, credits: 200_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:157', tier: 1, credits: 210_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:152', tier: 4, credits: 280_000, outfits: { 'nova:188': 1 } },
+        ],
+        high: [
+            { shipId: 'nova:154', tier: 5, credits: 750_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:153', tier: 7, credits: 1_200_000, outfits: { 'nova:188': 1 } },
+        ],
+        saving: [
+            { shipId: 'nova:154', tier: 5, credits: 12_800_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:152', tier: 4, credits: 2_400_000, outfits: { 'nova:188': 1 } },
+        ],
+        cap: [
+            { shipId: 'nova:380', tier: 8, credits: 5_500_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:153', tier: 7, credits: 5_000_000, outfits: { 'nova:188': 1 } },
+        ],
+        apex: [
+            { shipId: 'nova:380', tier: 8, credits: 3_000_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:154', tier: 5, credits: 2_400_000, outfits: { 'nova:188': 1 } },
+        ],
+    },
+    rebel: {
+        low: [
+            { shipId: 'nova:129', tier: 1, credits: 55_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:177', tier: 2, credits: 120_000, outfits: { 'nova:188': 1 } },
+        ],
+        mid: [
+            { shipId: 'nova:274', tier: 3, credits: 210_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:178', tier: 4, credits: 340_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:179', tier: 5, credits: 300_000, outfits: { 'nova:188': 1 } },
+        ],
+        high: [
+            { shipId: 'nova:179', tier: 5, credits: 500_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:181', tier: 6, credits: 750_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:180', tier: 7, credits: 1_100_000, outfits: { 'nova:188': 1 } },
+        ],
+        saving: [
+            { shipId: 'nova:181', tier: 6, credits: 2_800_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:178', tier: 4, credits: 2_200_000, outfits: { 'nova:188': 1 } },
+        ],
+        cap: [
+            { shipId: 'nova:180', tier: 7, credits: 4_500_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:412', tier: 5, credits: 4_500_000, outfits: { 'nova:188': 1 } },
+        ],
+        apex: [
+            { shipId: 'nova:180', tier: 7, credits: 2_500_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:181', tier: 6, credits: 2_200_000, outfits: { 'nova:188': 1 } },
+        ],
+    },
+    pirate: {
+        low: [
+            { shipId: 'nova:129', tier: 1, credits: 55_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:166', tier: 2, credits: 115_000, outfits: { 'nova:188': 1 } },
+        ],
+        mid: [
+            { shipId: 'nova:150', tier: 3, credits: 220_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:151', tier: 4, credits: 300_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:148', tier: 4, credits: 340_000, outfits: { 'nova:188': 1 } },
+        ],
+        high: [
+            { shipId: 'nova:149', tier: 5, credits: 500_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:146', tier: 6, credits: 950_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:147', tier: 7, credits: 1_200_000, outfits: { 'nova:188': 1 } },
+        ],
+        saving: [
+            { shipId: 'nova:149', tier: 5, credits: 12_200_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:146', tier: 6, credits: 6_200_000, outfits: { 'nova:188': 1 } },
+        ],
+        cap: [
+            { shipId: 'nova:147', tier: 7, credits: 6_000_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:146', tier: 6, credits: 5_500_000, outfits: { 'nova:188': 1 } },
+        ],
+        apex: [
+            { shipId: 'nova:147', tier: 7, credits: 2_500_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:146', tier: 6, credits: 2_500_000, outfits: { 'nova:188': 1 } },
+        ],
+    },
+    polaris: {
+        low: [
+            { shipId: 'nova:129', tier: 1, credits: 55_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:161', tier: 3, credits: 160_000, outfits: { 'nova:188': 1 } },
+        ],
+        mid: [
+            { shipId: 'nova:161', tier: 3, credits: 200_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:256', tier: 4, credits: 450_000, outfits: { 'nova:188': 1, 'nova:269': 1 } },
+        ],
+        high: [
+            { shipId: 'nova:163', tier: 5, credits: 550_000, outfits: { 'nova:188': 1, 'nova:269': 1 } },
+            { shipId: 'nova:159', tier: 6, credits: 650_000, outfits: { 'nova:188': 1, 'nova:269': 1 } },
+            { shipId: 'nova:162', tier: 7, credits: 1_100_000, outfits: { 'nova:188': 1, 'nova:269': 1 } },
+        ],
+        saving: [
+            { shipId: 'nova:159', tier: 6, credits: 9_400_000, outfits: { 'nova:188': 1, 'nova:269': 1 } },
+            { shipId: 'nova:162', tier: 7, credits: 5_200_000, outfits: { 'nova:188': 1, 'nova:269': 1 } },
+        ],
+        cap: [
+            { shipId: 'nova:164', tier: 8, credits: 4_500_000, outfits: { 'nova:188': 1, 'nova:269': 1 } },
+            { shipId: 'nova:162', tier: 7, credits: 4_500_000, outfits: { 'nova:188': 1, 'nova:269': 1 } },
+        ],
+        apex: [
+            { shipId: 'nova:164', tier: 8, credits: 3_000_000, outfits: { 'nova:188': 1, 'nova:269': 1 } },
+            { shipId: 'nova:162', tier: 7, credits: 2_500_000, outfits: { 'nova:188': 1, 'nova:269': 1 } },
+        ],
+    },
+    vellos: {
+        low: [
+            { shipId: 'nova:129', tier: 1, credits: 55_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:167', tier: 2, credits: 95_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:379', tier: 2, credits: 125_000, outfits: { 'nova:188': 1 } },
+        ],
+        mid: [
+            { shipId: 'nova:165', tier: 3, credits: 450_000, outfits: { 'nova:188': 1 } },
+            { shipId: 'nova:173', tier: 4, credits: 250_000, outfits: { 'conquest:vellos_dart_license': 1 } },
+        ],
+        high: [
+            { shipId: 'nova:174', tier: 6, credits: 550_000, outfits: { 'conquest:vellos_arrow_license': 1 } },
+            { shipId: 'nova:175', tier: 7, credits: 1_200_000, outfits: { 'conquest:vellos_javelin_license': 1, 'nova:224': 1, 'nova:336': 1, 'nova:226': 3 } },
+        ],
+        saving: [
+            { shipId: 'nova:174', tier: 6, credits: 8_200_000, outfits: { 'conquest:vellos_arrow_license': 1 } },
+            { shipId: 'nova:173', tier: 4, credits: 4_100_000, outfits: { 'conquest:vellos_dart_license': 1 } },
+        ],
+        cap: [
+            { shipId: 'nova:175', tier: 7, credits: 4_000_000, outfits: { 'conquest:vellos_javelin_license': 1, 'nova:224': 1, 'nova:336': 1, 'nova:226': 3 } },
+        ],
+        apex: [
+            { shipId: 'nova:175', tier: 7, credits: 2_000_000, outfits: { 'conquest:vellos_javelin_license': 1, 'nova:224': 1, 'nova:336': 1, 'nova:226': 3 } },
+        ],
+    },
+};
+
+function pickDoctrinePreset(
+    botId: string,
+    band: DoctrinePresetBand,
+    fallback: MidgameWarshipPreset,
+    rng: () => number,
+): MidgameWarshipPreset {
+    const doc = resolveMegaBotDoctrine(botId);
+    if (!doc) return fallback;
+    const pool = DOCTRINE_BAND_PRESETS[doc]?.[band];
+    if (!pool || pool.length === 0) return fallback;
+    return pool[Math.floor(rng() * pool.length)]!;
+}
+
 async function runPpoRollout(
     req: {
         weightsPath: string;
@@ -1170,6 +1354,7 @@ async function runPpoRollout(
             }
         }
         let groupPresets: MidgameWarshipPreset[];
+        let groupBands: (DoctrinePresetBand | undefined)[];
         if (req.startPhase === 'underdog') {
             // Exact live-server asymmetric lobby: 2 Apex T5..T8 Predators + 2 T1/T2 Climbers + 12 Underdog T0 Shuttles
             // (in 8v8/pure_rl_league: 1 Apex + 1 Mid + 6 Shuttles per 8-bot side; in four_way: 1 Apex + 3 Shuttles per 4-bot group).
@@ -1181,6 +1366,9 @@ async function runPpoRollout(
             groupPresets = is4Way
                 ? [pickApex(), pickShuttle(), pickShuttle(), pickShuttle()]
                 : [pickApex(), pickMid(), pickShuttle(), pickShuttle(), pickShuttle(), pickShuttle(), pickShuttle(), pickShuttle()];
+            groupBands = is4Way
+                ? ['apex', undefined, undefined, undefined]
+                : ['apex', 'low', undefined, undefined, undefined, undefined, undefined, undefined];
         } else if (req.startPhase === 'endgame') {
             // Interleaved [saving, cap, saving, cap] so both interleaved (k/4) and contiguous (k%4) modes get exact 50/50 split!
             const savingBand = ENDGAME_CAPITAL_PRESETS.slice(0, 9);
@@ -1191,6 +1379,7 @@ async function runPpoRollout(
                 savingBand[Math.floor(rng() * savingBand.length)]!,
                 capBand[Math.floor(rng() * capBand.length)]!,
             ];
+            groupBands = ['saving', 'cap', 'saving', 'cap'];
         } else if (req.startPhase === 'skirmish') {
             // Pure Tier 3-7 real-retail warship arena (including Vell-os Dart/Arrow/Javelin + cloaked ships!)
             groupPresets = [
@@ -1199,6 +1388,7 @@ async function runPpoRollout(
                 SKIRMISH_WARSHIP_PRESETS[Math.floor(rng() * SKIRMISH_WARSHIP_PRESETS.length)]!,
                 SKIRMISH_WARSHIP_PRESETS[Math.floor(rng() * SKIRMISH_WARSHIP_PRESETS.length)]!,
             ];
+            groupBands = ['mid', 'high', 'mid', 'high'];
         } else {
             // Interleaved [low, high, mid, mid] so both interleaved (k/4) and contiguous (k%4) modes get balanced Tier 1-7 warships!
             const tiersLow = MIDGAME_WARSHIP_PRESETS.slice(0, 9);
@@ -1210,6 +1400,7 @@ async function runPpoRollout(
                 tiersMid[Math.floor(rng() * tiersMid.length)]!,
                 tiersMid[Math.floor(rng() * tiersMid.length)]!,
             ];
+            groupBands = ['low', 'high', 'mid', 'mid'];
         }
         const isInterleavedOpp = oppMode === 'four_way' || oppMode === 'vs_v3' || oppMode === 'v3_v6_gauntlet'
             || oppMode === 'v7_gauntlet' || oppMode === 'v8_gauntlet' || oppMode === 'pure_rl_eval' || oppMode === 'h2h_8v8';
@@ -1219,7 +1410,9 @@ async function runPpoRollout(
                 ? (Math.floor(k / (oppMode === 'h2h_8v8' ? 2 : 4)) % groupPresets.length)
                 : (k % groupPresets.length);
             presetIdxByBot.set(rb.botId, presetIdx);
-            const preset = groupPresets[presetIdx]!;
+            const basePreset = groupPresets[presetIdx]!;
+            const band = groupBands[presetIdx];
+            const preset = band ? pickDoctrinePreset(rb.botId, band, basePreset, rng) : basePreset;
             rb.shipId = preset.shipId;
             rb.tier = preset.tier;
             rb.gatheredCredits = preset.credits;
@@ -1534,7 +1727,10 @@ async function runPpoRollout(
     let dockUndocks = 0;
     let shopBuys = { save: 0, hull: 0, outfit: 0, sell: 0 };
 
-    const calcOutfitValuation = (owned: Readonly<Record<string, number>> | undefined): { cnt: number; val: number } => {
+    const calcOutfitValuation = (
+        owned: Readonly<Record<string, number>> | undefined,
+        tier: number,
+    ): { cnt: number; val: number } => {
         let cnt = 0;
         let val = 0;
         if (owned) {
@@ -1545,7 +1741,15 @@ async function runPpoRollout(
                 cnt += c;
                 const op = outfitGet ? outfitGet.call(sim.gameData.data.Outfit, oid)?.price : undefined;
                 const unitVal = op && op > 0 ? op : 28_000;
-                const keepFrac = (oid === 'nova:188' || oid.startsWith('conquest:vellos_')) ? 1.0 : 0.60;
+                const isPermanent = oid === 'nova:188' || oid.startsWith('conquest:vellos_');
+                const isMiningOrSpeed = oid === 'nova:270'
+                    || oid === 'conquest:mining_capacitor'
+                    || oid === 'conquest:hyperthrusters';
+                const keepFrac = isPermanent
+                    ? 1.0
+                    : isMiningOrSpeed
+                        ? 0.75
+                        : (tier <= 1 ? 0.25 : 0.60);
                 val += c * unitVal * keepFrac;
             }
         }
@@ -1693,7 +1897,7 @@ async function runPpoRollout(
                     if (tr.pendingNewEp) {
                         const rb0 = sim.matchController.getRosterBot(botId);
                         if (rb0) {
-                            const { cnt: outfitCnt0, val: outfitVal0 } = calcOutfitValuation(rb0.ownedOutfits);
+                            const { cnt: outfitCnt0, val: outfitVal0 } = calcOutfitValuation(rb0.ownedOutfits, rb0.tier);
                             const shipCost0 = rb0.shipId ? (sim.gameData.data.Ship.getCached?.(rb0.shipId)?.cost ?? 0) : 0;
                             const hullVal0 = shipCost0 > 0 ? shipCost0 : Math.max(10_000, hullCumulativeCost(rb0.tier));
                             const worth0 = rb0.gatheredCredits
@@ -1717,7 +1921,7 @@ async function runPpoRollout(
                         const flat = tr.flatFlight;
                         const rb = sim.matchController.getRosterBot(botId);
                         if (rb) {
-                            const { cnt: outfitCnt, val: outfitVal } = calcOutfitValuation(rb.ownedOutfits);
+                            const { cnt: outfitCnt, val: outfitVal } = calcOutfitValuation(rb.ownedOutfits, rb.tier);
                             const shipCost = rb.shipId ? (sim.gameData.data.Ship.getCached?.(rb.shipId)?.cost ?? 0) : 0;
                             const hullVal = shipCost > 0 ? shipCost : Math.max(10_000, hullCumulativeCost(rb.tier));
                             const worthNow = rb.gatheredCredits
@@ -1962,17 +2166,19 @@ async function runPpoRollout(
                     let shopImmRew = 0;
                     if (act === 0 || chosen[0]! > 0.5) {
                         const saveProg = chosen[3] ?? 0;
-                        if (saveProg > 0.15 && saveProg < 0.99) {
-                            shopImmRew = 0.08;
+                        const curTierEst = (chosen[12] ?? 0) * 7;
+                        if (saveProg > 0.10 && saveProg < 0.99) {
+                            shopImmRew = curTierEst < 2.5 ? 0.16 : 0.08;
                         }
                     } else if (act > 0 && chosen[1]! > 0.5) {
                         const curTierEst = (chosen[12] ?? 0) * 7;
                         const newTierEst = shopDim >= UNIFIED_V12_SHOP_FEAT_DIM ? (chosen[21] ?? 0) * 8 : curTierEst + 1;
                         const tierJump = newTierEst - curTierEst;
+                        const cargoGain = Math.max(0, chosen[6] ?? 0);
                         const statGain = Math.max(0, chosen[4] ?? 0)
                             + Math.max(0, chosen[5] ?? 0)
                             + Math.max(0, chosen[11] ?? 0)
-                            + Math.max(0, chosen[6] ?? 0) * 0.5;
+                            + cargoGain * (curTierEst < 3.5 ? 0.75 : 0.5);
                         if (tierJump > 0.25) {
                             const capitalBoost = newTierEst >= 7 ? 1.45 : newTierEst >= 5 ? 0.85 : newTierEst >= 4 ? 0.45 : 0;
                             shopImmRew = 0.85 + 0.65 * tierJump + 0.55 * statGain + capitalBoost;
@@ -1988,15 +2194,20 @@ async function runPpoRollout(
                         const curTierEst = (chosen[12] ?? 0) * 7;
                         if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[18] ?? 0) > 0.5 && curTierEst >= 0.85) {
                             // Escape Pod: on Tier 4+ warships & Capitals, re-insuring a 2M-15M hull beats buying a 4th gun!
-                            shopImmRew = curTierEst >= 4.0 ? 0.65 : 0.30;
+                            shopImmRew = curTierEst >= 4.0 ? 0.65 : 0.28;
                         } else if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[19] ?? 0) > 0.5) {
                             shopImmRew = 0.40; // Cloaking Device / Cloak Organ (Buy+Sell = 0.40 - 0.55 = -0.15 < 0)
                         } else if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[19] ?? 0) < -0.5) {
                             shopImmRew = 0.75; // Vell-os Attunement License (non-sellable)
-                        } else if (curTierEst < 2.5) {
-                            // Tier 0-2 starter hulls: discourage junk-outfit spam, neutral on mining gear
+                        } else if (curTierEst < 1.5) {
+                            // Tier 0-1 Shuttles: encourage mining/speed upgrades, strongly discourage junk-outfit spam
+                            // that traps Heavy Shuttles at T1 instead of saving 80k-250k for T2/T3 faction warships or miners!
                             const isMiningGear = (chosen[9] ?? 0) > 0.5 || (chosen[10] ?? 0) > 0.5;
-                            shopImmRew = isMiningGear ? 0.0 : (-0.08 - 0.30 * clamp(chosen[2] ?? 0, 0, 1));
+                            shopImmRew = isMiningGear ? 0.15 : (-0.28 - 0.40 * clamp(chosen[2] ?? 0, 0, 1));
+                        } else if (curTierEst < 2.5) {
+                            // Tier 2 hulls: mild mining/speed boost, discourage disposable junk spam
+                            const isMiningGear = (chosen[9] ?? 0) > 0.5 || (chosen[10] ?? 0) > 0.5;
+                            shopImmRew = isMiningGear ? 0.08 : (-0.10 - 0.30 * clamp(chosen[2] ?? 0, 0, 1));
                         } else {
                             // Tier 3-8 warships & capitals: bounded positive credit (<= 0.28) so Buy+Sell <= -0.27 < 0,
                             // letting DTVB-SMDP drive genuine full-arsenal outfitting & capital saving!

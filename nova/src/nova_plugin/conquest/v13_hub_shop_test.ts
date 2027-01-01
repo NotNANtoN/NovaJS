@@ -26,7 +26,8 @@ import { ArmorComponent, ShieldComponent } from '../health_plugin';
 import { OutfitsState, OutfitsStateComponent } from '../outfit_plugin';
 import { Stat } from '../stat';
 import { WeaponsState, WeaponsStateComponent } from '../weapons_state';
-import { applyConquestBotHullAndOutfitsSync } from './bot_spawning';
+import { applyConquestBotHullAndOutfitsSync, selectBotLaunchPlanet } from './bot_spawning';
+import { resolveMegaBotDoctrine } from '../mega_system_hubs';
 import {
     buyBotUpgradesAtMegaHubHeuristic,
     buyBotUpgradesWithUnifiedShopper,
@@ -961,5 +962,148 @@ describe('v13 Hub-Aware Routing, Live Ammo Persistence, Cambrian Fix & Bot Outfi
         const marsOff = earthOff + UNIFIED_V13_PLANET_DIM;
         expect(packed.obs[marsOff + 7]).toBeGreaterThanOrEqual(0.85);
         expect(packed.obs[marsOff + 11]).toBe(-0.5);
+    });
+
+    it('enforces 6-faction bot doctrines across all 5 Sol hubs while keeping universal starter/mining hulls open', () => {
+        const gd = new MockGameData();
+        const blaster = {
+            ...getDefaultProjectileWeaponData(),
+            id: 'nova:128',
+            damage: { ...getDefaultProjectileWeaponData().damage, shield: 30, armor: 30 },
+            reload: 250,
+        };
+        gd.data.Weapon.map.set('nova:128', blaster);
+        gd.data.Outfit.map.set('nova:128', {
+            ...getDefaultOutfitData(),
+            id: 'nova:128',
+            name: 'Light Blaster',
+            price: 10_000,
+            max: 4,
+            weapons: { 'nova:128': 1 },
+        });
+        gd.data.Outfit.map.set('conquest:vellos_javelin_license', {
+            ...getDefaultOutfitData(),
+            id: 'conquest:vellos_javelin_license',
+            name: 'Vell-os Javelin License',
+            price: 7_500_000,
+            max: 1,
+        });
+
+        const addShip = (id: string, name: string, cost: number) => {
+            gd.data.Ship.map.set(id, {
+                ...getDefaultShipData(),
+                id,
+                name,
+                cost,
+                outfits: { 'nova:128': 2 },
+                physics: { ...getDefaultShipData().physics, freeMass: 80 },
+            });
+        };
+        addShip('nova:128', 'Shuttle', 10_000);
+        addShip('nova:129', 'Heavy Shuttle', 18_000);
+        addShip('nova:379', 'Asteroid Miner', 150_000);
+        addShip('nova:143', 'Fed Carrier', 12_000_000);
+        addShip('nova:175', 'Vell-os Javelin', 0);
+        addShip('nova:380', 'Aurora Thunderforge', 14_000_000);
+        addShip('nova:164', 'Polaris Raven', 10_000_000);
+        addShip('nova:147', 'Pirate Carrier', 15_000_000);
+        addShip('nova:180', 'Rebel Dragon', 3_000_000);
+
+        // 1. All 16 ffa bots cover all 6 doctrines and spawn across all 5 Sol hubs!
+        const planets: ConquestSystemPlanet[] = [
+            { id: 'nova:128', name: 'Earth', position: new Position(500, 0), radius: 50, inhabited: true, canLand: true, isStation: false },
+            { id: 'nova:158', name: 'Mars', position: new Position(800, 0), radius: 50, inhabited: true, canLand: true, isStation: false },
+            { id: 'nova:160', name: 'Europa', position: new Position(1100, 0), radius: 50, inhabited: true, canLand: true, isStation: true },
+            { id: 'conquest:dwarf_ceres', name: 'Ceres', position: new Position(1400, 0), radius: 50, inhabited: true, canLand: true, isStation: false },
+            { id: 'conquest:moon_titan', name: 'Titan', position: new Position(1700, 0), radius: 50, inhabited: true, canLand: true, isStation: false },
+        ];
+        const doctrines = new Set<string>();
+        const launchHubs = new Set<string>();
+        for (let i = 0; i < 16; i++) {
+            const id = `ffa-${i}`;
+            const d = resolveMegaBotDoctrine(id);
+            expect(d).toBeDefined();
+            doctrines.add(d!);
+            const p = selectBotLaunchPlanet(planets, { isFfa: true, isMega: true, indexSeed: i, factionGovt: FEDERATION_GOVT, botId: id });
+            launchHubs.add(p.id);
+        }
+        expect(doctrines.size).toBe(6);
+        expect(launchHubs.size).toBe(5);
+        expect(resolveMegaBotDoctrine('ffa-1')).toBe('auroran');
+        expect(selectBotLaunchPlanet(planets, { isFfa: true, isMega: true, indexSeed: 1, factionGovt: FEDERATION_GOVT, botId: 'ffa-1' }).id).toBe('nova:158');
+        expect(selectBotLaunchPlanet(planets, { isFfa: true, isMega: true, indexSeed: 2, factionGovt: FEDERATION_GOVT, botId: 'ffa-2' }).id).toBe('conquest:moon_titan');
+        expect(selectBotLaunchPlanet(planets, { isFfa: true, isMega: true, indexSeed: 3, factionGovt: FEDERATION_GOVT, botId: 'ffa-3' }).id).toBe('conquest:dwarf_ceres');
+        expect(selectBotLaunchPlanet(planets, { isFfa: true, isMega: true, indexSeed: 4, factionGovt: FEDERATION_GOVT, botId: 'ffa-4' }).id).toBe('nova:160');
+
+        // 2. Auroran bot (ffa-1) docked at Earth CANNOT buy Fed Carrier or Vell-os Javelin, ONLY universal Asteroid Miner!
+        const aurBot = makeBotState({
+            botId: 'ffa-1',
+            tier: 0,
+            shipId: 'nova:128',
+            gatheredCredits: 20_000_000,
+        });
+        buyBotUpgradesAtMegaHubHeuristic({
+            botState: aurBot,
+            gameData: gd,
+            systemId: 'nova:130',
+            botId: 'ffa-1',
+            planet: planets[0]!, // Earth
+            isMega: true,
+        });
+        expect(aurBot.shipId).toBe('nova:379'); // Universal Asteroid Miner only!
+        expect(aurBot.ownedOutfits?.['conquest:vellos_javelin_license']).toBeUndefined();
+
+        // When ffa-1 docks at Mars, it buys Aurora Thunderforge!
+        buyBotUpgradesAtMegaHubHeuristic({
+            botState: aurBot,
+            gameData: gd,
+            systemId: 'nova:130',
+            botId: 'ffa-1',
+            planet: planets[1]!, // Mars
+            isMega: true,
+        });
+        expect(aurBot.shipId).toBe('nova:380');
+
+        // 3. Rebel bot (ffa-2) observation shines pl[15]=1.0 & pl[13]>0 on Titan, while Mars/Europa/Ceres stay pl[13]=0!
+        const shuttle = gd.data.Ship.getCached('nova:128')!;
+        const prof = evaluateShipCombatProfile({ shipId: 'nova:128', botTier: 0, shipData: shuttle, gameData: gd });
+        const rebBot = makeBotState({ botId: 'ffa-2', tier: 0, shipId: 'nova:128', gatheredCredits: 5_000_000 });
+        const botEnt = new Entity('bot-rebel');
+        const packed = packUnifiedFfaObservation({
+            botEntity: botEnt,
+            botUuid: 'bot-rebel',
+            botState: rebBot,
+            brain: makeBrain(),
+            movement: { position: new Position(0, 0), velocity: new Vector(0, 0), rotation: new Angle(0), accelerating: 0, turning: 0, turnBack: false },
+            physics: makeShipPhysics(shuttle),
+            weapons: new Map(),
+            outfits: new Map(),
+            selfProfile: prof,
+            selfShieldRatio: 1,
+            selfArmorRatio: 1,
+            cargoCap: 10,
+            carriedTons: 0,
+            estimatedCargoCredits: 0,
+            nextHullCost: 3_000_000,
+            minOutfitCost: 10_000,
+            nowMs: 1_000,
+            ffaRankNorm: 0.5,
+            hostileShips: [],
+            projectiles: [],
+            asteroids: [],
+            ores: [],
+            systemPlanets: planets,
+            obsDim: UNIFIED_V13_OBS_DIM,
+            selfShipData: shuttle,
+            entities: new Map([['bot-rebel', botEnt]]),
+            gameData: gd,
+            out: new Float32Array(UNIFIED_V13_OBS_DIM),
+        });
+        const plBase = UNIFIED_V13_PLANET_CNT_OFF + 1;
+        // Titan is slot 4 (dist 1700) -> pl[15] MUST be 1.0 (own doctrine home hub) and pl[13] > 0!
+        expect(packed.obs[plBase + 4 * UNIFIED_V13_PLANET_DIM + 15]).toBe(1.0);
+        expect(packed.obs[plBase + 4 * UNIFIED_V13_PLANET_DIM + 13]).toBeGreaterThan(0);
+        // Earth (slot 0) is NOT Rebel's home hub -> pl[15] = 0.6!
+        expect(packed.obs[plBase + 15]).toBeCloseTo(0.6, 5);
     });
 });

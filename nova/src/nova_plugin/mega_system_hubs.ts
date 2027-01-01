@@ -10,6 +10,116 @@ export type MegaHubFaction =
     | 'rebel'
     | 'frontier_outpost';
 
+/**
+ * Per-bot faction purchasing & home-hub doctrine in `ffa_mega`.
+ * Spreads the 16 persistent Sol bots across all 6 EV Nova factions
+ * (Federation, Auroran, Rebel, Pirate, Polaris, Vell-os) while keeping
+ * universal starter & mining hulls accessible to every bot.
+ */
+export type MegaBotDoctrine =
+    | 'federation'
+    | 'auroran'
+    | 'rebel'
+    | 'pirate'
+    | 'polaris'
+    | 'vellos';
+
+/** Universal starter, hauler & mining hulls allowed for every bot doctrine. */
+export const MEGA_UNIVERSAL_STARTER_SHIP_NUMS: ReadonlySet<number> = new Set<number>([
+    128, // Shuttle
+    129, // Heavy Shuttle
+    136, // Terrapin (125t hauler)
+    379, // Asteroid Miner (100t + 4 mining lasers)
+]);
+
+/** Vell-os psychic ships (exclusively manifested by `vellos` doctrine bots). */
+export const MEGA_VELLOS_SHIP_NUMS: ReadonlySet<number> = new Set<number>([
+    173, // Vell-os Dart
+    174, // Vell-os Arrow
+    175, // Vell-os Javelin
+]);
+
+/**
+ * Sigma/civilian stepping-stone hulls on Earth available to `vellos` bots while
+ * accumulating credits for Dart (950k) / Arrow (3.6M) / Javelin (7.5M) licenses.
+ */
+const MEGA_VELLOS_CIVILIAN_STEP_SHIP_NUMS: ReadonlySet<number> = new Set<number>([
+    132, // Pegasus
+    133, // Starbridge
+    134, // Star Liner
+    135, // Lightning
+    137, // Valkyrie
+    165, // Mod Starbridge
+    167, // Viper
+]);
+
+// Deterministic balanced 16-bot Sol mix:
+// 3 Federation (0,6,12), 3 Auroran (1,7,13), 3 Rebel (2,8,14),
+// 3 Pirate (3,9,15), 2 Polaris (4,10), 2 Vell-os (5,11).
+const MEGA_BOT_DOCTRINE_RING: readonly MegaBotDoctrine[] = [
+    'federation', 'auroran', 'rebel', 'pirate', 'polaris', 'vellos',
+    'federation', 'auroran', 'rebel', 'pirate', 'polaris', 'vellos',
+    'federation', 'auroran', 'rebel', 'pirate',
+] as const;
+
+const FFA_BOT_ID_RE = /^ffa-(\d+)$/i;
+
+/**
+ * Maps a Sol `ffa_mega` bot ID (`ffa-0`..`ffa-15`, etc.) to its faction
+ * doctrine. Returns `undefined` for non-`ffa-<n>` IDs so unit tests and
+ * custom bots retain unrestricted shopping.
+ */
+export function resolveMegaBotDoctrine(botId: string | undefined): MegaBotDoctrine | undefined {
+    if (!botId) return undefined;
+    const m = FFA_BOT_ID_RE.exec(botId.trim());
+    if (!m) return undefined;
+    const idx = Number(m[1]);
+    if (!Number.isFinite(idx) || idx < 0) return undefined;
+    return MEGA_BOT_DOCTRINE_RING[idx % MEGA_BOT_DOCTRINE_RING.length];
+}
+
+export function doctrineHomePlanetId(doctrine: MegaBotDoctrine): string {
+    switch (doctrine) {
+        case 'federation':
+        case 'vellos':
+            return 'nova:128'; // Earth
+        case 'auroran':
+            return 'nova:158'; // Mars
+        case 'polaris':
+            return 'nova:160'; // Europa
+        case 'pirate':
+            return 'conquest:dwarf_ceres'; // Ceres
+        case 'rebel':
+            return 'conquest:moon_titan'; // Titan
+    }
+}
+
+export function isDoctrineHomeHub(
+    hub: MegaHubSpec | undefined,
+    doctrine: MegaBotDoctrine | undefined,
+): boolean {
+    if (!hub || !doctrine) return false;
+    return doctrine === 'vellos' ? hub.allowsVellos : hub.faction === doctrine;
+}
+
+export function isVellosAllowedForDoctrine(doctrine: MegaBotDoctrine | undefined): boolean {
+    return doctrine === undefined || doctrine === 'vellos';
+}
+
+export function isMegaShipAllowedForDoctrine(
+    hub: MegaHubSpec,
+    shipNum: number,
+    doctrine: MegaBotDoctrine | undefined,
+): boolean {
+    if (!doctrine) return true;
+    if (MEGA_UNIVERSAL_STARTER_SHIP_NUMS.has(shipNum)) return true;
+    if (MEGA_VELLOS_SHIP_NUMS.has(shipNum)) return doctrine === 'vellos';
+    if (doctrine === 'vellos') {
+        return hub.faction === 'federation' && MEGA_VELLOS_CIVILIAN_STEP_SHIP_NUMS.has(shipNum);
+    }
+    return hub.faction === doctrine;
+}
+
 export interface MegaHubSpec {
     readonly planetId: string;
     /** Optional fallback planet IDs (e.g. `conquest:sol_mars` when retail `nova:158` is absent). */

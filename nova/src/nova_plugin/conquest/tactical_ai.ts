@@ -1747,7 +1747,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
         const cargoFillRatio = cargoCap > 0 ? carriedTons / cargoCap : 0;
         const hasMegaHubCatalog = isMega && systemPlanets.some(p => p.inhabited && getMegaHubSpec(p.id) !== undefined);
         const nextHullUpgradeCost = hasMegaHubCatalog
-            ? estimateNextMegaHubShipNetCost(gameData, selfShipData, botState.ownedOutfits)
+            ? estimateNextMegaHubShipNetCost(gameData, selfShipData, botState.ownedOutfits, botState.botId)
             : (botState.tier + 1 < tiers.length ? upgradeCostForTier(botState.tier) : Infinity);
         const minUpgradeCost = nextPurchaseCost(
             botState,
@@ -1955,7 +1955,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 botState.shipId,
             );
             const postDockHullCost = hasMegaHubCatalog
-                ? estimateNextMegaHubShipNetCost(gameData, postDockShip, botState.ownedOutfits)
+                ? estimateNextMegaHubShipNetCost(gameData, postDockShip, botState.ownedOutfits, botState.botId)
                 : (botState.tier + 1 < tiers.length ? upgradeCostForTier(botState.tier) : Infinity);
             const postDockMinCost = nextPurchaseCost(
                 botState,
@@ -2347,7 +2347,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
             const curEstCargoCredits = estimateCarriedCargoValue(botState);
 
             const nextHullCost = isMega
-                ? estimateNextMegaHubShipNetCost(gameData, selfShipData, botState.ownedOutfits)
+                ? estimateNextMegaHubShipNetCost(gameData, selfShipData, botState.ownedOutfits, botState.botId)
                 : (botState.tier + 1 < tiers.length ? upgradeCostForTier(botState.tier) : Infinity);
             const uRes = stepUnifiedBrainControl({
                 botEntity,
@@ -2499,7 +2499,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
         if (teacherRec) {
             ensureShipSummaries();
             const nextHullCost = isMega
-                ? estimateNextMegaHubShipNetCost(gameData, selfShipData, botState.ownedOutfits)
+                ? estimateNextMegaHubShipNetCost(gameData, selfShipData, botState.ownedOutfits, botState.botId)
                 : (botState.tier + 1 < tiers.length ? upgradeCostForTier(botState.tier) : Infinity);
             const shR = selfShield && selfShield.max > 0 ? selfShield.current / selfShield.max : 1;
             const arR = selfArmor && selfArmor.max > 0 ? selfArmor.current / selfArmor.max : 1;
