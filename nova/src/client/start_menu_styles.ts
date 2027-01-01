@@ -77,6 +77,10 @@ const START_MENU_CSS = `
   max-width: 1024px;
   display: flex; align-items: center; justify-content: center;
 }
+.nova-menu-scene:not(.is-retail) {
+  padding: 12px;
+  box-sizing: border-box;
+}
 .nova-menu-scene.is-retail {
   aspect-ratio: 4 / 3;
   width: min(100vw, calc(100vh * 4 / 3));
@@ -225,21 +229,21 @@ const START_MENU_CSS = `
   position: absolute;
   left: 32.8125%; top: 79.1667%; width: 38.2813%;
   display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
-  justify-content: space-between; gap: 0 1.2vw; color: ${PILOT_STATS_RED};
-  text-align: left; font: clamp(0.625rem, 1.08vw, 1.25rem)/1.25 Geneva, Arial, sans-serif;
+  justify-content: space-between; gap: 0 min(1.2vw, 1.6vh); color: ${PILOT_STATS_RED};
+  text-align: left; font: clamp(0.625rem, min(1.08vw, 1.44vh), 1.25rem)/1.25 Geneva, Arial, sans-serif;
   text-shadow: 0 0 1px #280000;
 }
 .nova-pilot-stats dl { margin: 0; padding: 0; }
-.nova-pilot-stats dl > div { margin: 0 0 0.5vw; }
+.nova-pilot-stats dl > div { margin: 0 0 min(0.5vw, 0.6667vh); }
 .nova-pilot-stats dt, .nova-pilot-stats dd { margin: 0; font-weight: 400; }
 .nova-pilot-death {
   grid-column: 1 / -1; margin: 1px 0 0; color: ${PILOT_STATS_RED};
-  font: clamp(0.625rem, 1.02vw, 1.1875rem)/1.25 Geneva, Arial, sans-serif;
+  font: clamp(0.625rem, min(1.02vw, 1.36vh), 1.1875rem)/1.25 Geneva, Arial, sans-serif;
 }
 .nova-pilot-quarantine {
   position: absolute;
   left: 29.2969%; top: 78.6458%; width: 41.4063%; margin: 0;
-  color: ${PILOT_STATS_RED}; font: clamp(0.6875rem, 1.12vw, 1.3125rem)/1.3 Geneva, Arial, sans-serif;
+  color: ${PILOT_STATS_RED}; font: clamp(0.6875rem, min(1.12vw, 1.4933vh), 1.3125rem)/1.3 Geneva, Arial, sans-serif;
 }
 @supports (font-size: 1cqi) {
   .nova-pilot-stats {
@@ -340,7 +344,7 @@ const START_MENU_CSS = `
   justify-content: center;
   pointer-events: none;
   color: #e8df7a;
-  font: 700 clamp(0.5rem, 0.86vw, 1.0625rem)/1 Charcoal, Geneva, Arial, sans-serif;
+  font: 700 clamp(0.5rem, min(0.86vw, 1.1467vh), 1.0625rem)/1 Charcoal, Geneva, Arial, sans-serif;
   letter-spacing: .16em;
   text-transform: uppercase;
   overflow: hidden;
@@ -366,7 +370,7 @@ const START_MENU_CSS = `
   justify-content: center;
   text-align: center;
   overflow: hidden;
-  font: 400 clamp(0.5625rem, 0.94vw, 1.125rem)/1.1 Geneva, Arial, sans-serif;
+  font: 400 clamp(0.46875rem, min(0.94vw, 1.2533vh), 1.125rem)/1.1 Geneva, Arial, sans-serif;
   letter-spacing: .04em;
   text-transform: uppercase;
   transition: background 90ms ease, color 90ms ease;
@@ -379,7 +383,7 @@ const START_MENU_CSS = `
     font-size: clamp(0.5rem, 0.86cqi, 1.0625rem);
   }
   .nova-mode-retail .nova-realm-bay {
-    font-size: clamp(0.5625rem, 0.94cqi, 1.125rem);
+    font-size: clamp(0.46875rem, 0.94cqi, 1.125rem);
   }
 }
 .nova-realm-bay-0 { left: 6.905%; width: 20.238%; }
@@ -430,7 +434,7 @@ const START_MENU_CSS = `
 }
 .nova-faction-label {
   color: #e8df7a;
-  font: 700 clamp(0.5rem, 0.84vw, 1rem)/1 Charcoal, Geneva, Arial, sans-serif;
+  font: 700 clamp(0.5rem, min(0.84vw, 1.12vh), 1rem)/1 Charcoal, Geneva, Arial, sans-serif;
   letter-spacing: .12em;
   text-transform: uppercase;
 }
@@ -445,7 +449,7 @@ const START_MENU_CSS = `
   background: #000000;
   color: #a8acb4;
   cursor: pointer;
-  font: 400 clamp(0.5rem, 0.88vw, 1.0625rem)/1.2 Geneva, Arial, sans-serif;
+  font: 400 clamp(0.5rem, min(0.88vw, 1.1733vh), 1.0625rem)/1.2 Geneva, Arial, sans-serif;
   letter-spacing: .05em;
   text-transform: uppercase;
   transition: background 90ms ease, border-color 90ms ease, color 90ms ease;
@@ -1180,6 +1184,14 @@ const START_MENU_CSS = `
 @media (max-width: 640px) {
   .nova-menu-root {
     padding: 8px;
+  }
+  .nova-menu-scene.is-retail {
+    aspect-ratio: auto;
+    width: 100%;
+    max-width: 100%;
+    max-height: none;
+    background: none;
+    box-shadow: none;
   }
   .nova-btn {
     min-height: 36px;

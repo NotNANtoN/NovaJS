@@ -1232,24 +1232,70 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
         }
     });
 
-    it('installs full-height 4:3 retail scaling with container-relative typography and uncapped retail realm console', async () => {
+    it('installs full-height 4:3 retail scaling with container-relative typography, safe compact reset, and isolated EscapeMenu', async () => {
         const { installFakeDom } = await import('../ui/dom_test_harness');
         const { StartMenu } = await import('./start_menu');
         const { hideEnteringOverlay } = await import('../display/flight_load_overlay');
         const dom = installFakeDom({ innerWidth: 1600, innerHeight: 1000 });
+        const extractRuleBlock = (css: string, selector: string): string => {
+            const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const match = css.match(new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`));
+            return match?.[1] ?? '';
+        };
         try {
             const menu = new StartMenu(undefined);
             void menu.show(undefined);
             const styleEl = dom.head.children.find(el => el.id === 'nova-start-menu-styles');
             expect(styleEl).toBeTruthy();
             const css = styleEl?.textContent ?? '';
-            expect(css).toContain('width: min(100dvw, calc(100dvh * 4 / 3))');
-            expect(css).toContain('max-width: none;');
-            expect(css).toContain('max-height: 100dvh;');
-            expect(css).toContain('container-type: inline-size;');
-            expect(css).toContain('@supports (font-size: 1cqi)');
-            expect(css).toContain('.nova-mode-retail .nova-realm-console');
-            expect(css).not.toContain('width: min(96vw, 1024px, calc(96vh * 4 / 3))');
+
+            // Retail scene rule: vw/vh fallbacks precede dvw/dvh overrides, uncapped width, inline-size container
+            const retailScene = extractRuleBlock(css, '.nova-menu-scene.is-retail');
+            expect(retailScene).toContain('aspect-ratio: 4 / 3;');
+            expect(retailScene).toContain('max-width: none;');
+            expect(retailScene).toContain('container-type: inline-size;');
+            const vwWidthIdx = retailScene.indexOf('width: min(100vw, calc(100vh * 4 / 3));');
+            const dvwWidthIdx = retailScene.indexOf('width: min(100dvw, calc(100dvh * 4 / 3));');
+            expect(vwWidthIdx).toBeGreaterThanOrEqual(0);
+            expect(dvwWidthIdx).toBeGreaterThan(vwWidthIdx);
+            const vhMaxIdx = retailScene.indexOf('max-height: 100vh;');
+            const dvhMaxIdx = retailScene.indexOf('max-height: 100dvh;');
+            expect(vhMaxIdx).toBeGreaterThanOrEqual(0);
+            expect(dvhMaxIdx).toBeGreaterThan(vhMaxIdx);
+            expect(retailScene).not.toContain('1024px');
+
+            // Edge vignette pseudo-element must never intercept pointer clicks
+            const edgeVignette = extractRuleBlock(
+                css,
+                '.nova-menu-scene.is-retail > .nova-menu-content.is-retail-home::after',
+            );
+            expect(edgeVignette).toContain('pointer-events: none;');
+
+            // Escape menu keeps its 12px padding and translucent backdrop (no starfield leak)
+            const escapeRoot = extractRuleBlock(css, '.nova-menu-root.nova-escape-root');
+            expect(escapeRoot).toContain('padding: 12px;');
+            expect(escapeRoot).toContain('background: rgba(0, 0, 0, .82);');
+
+            // Fallback scene keeps a 12px viewport gutter on short wide screens
+            const fallbackScene = extractRuleBlock(css, '.nova-menu-scene:not(.is-retail)');
+            expect(fallbackScene).toContain('padding: 12px;');
+
+            // Retail realm console uncaps max-width and scopes cqi scaling to .nova-mode-retail
+            const retailRealm = extractRuleBlock(css, '.nova-mode-retail .nova-realm-console');
+            expect(retailRealm).toContain('max-width: none;');
+            const cqiBlocks = [...css.matchAll(/@supports\s*\(font-size:\s*1cqi\)\s*\{([\s\S]*?)\n\}/g)]
+                .map(m => m[1] ?? '')
+                .join('\n');
+            expect(cqiBlocks).toContain('.nova-mode-retail .nova-realm-header');
+            expect(cqiBlocks).toContain('.nova-mode-retail .nova-realm-bay');
+            expect(cqiBlocks).toContain('clamp(0.46875rem, 0.94cqi, 1.125rem)');
+            expect(cqiBlocks).not.toContain('.nova-mode-fallback');
+
+            // Compact @media (max-width: 640px) resets .nova-menu-scene.is-retail to prevent zoom/portrait overflow
+            const compactBlock = css.slice(css.indexOf('@media (max-width: 640px)'));
+            expect(compactBlock).toContain('.nova-menu-scene.is-retail');
+            expect(compactBlock).toContain('aspect-ratio: auto;');
+            expect(compactBlock).toContain('max-height: none;');
         } finally {
             hideEnteringOverlay();
             dom.cleanup();
