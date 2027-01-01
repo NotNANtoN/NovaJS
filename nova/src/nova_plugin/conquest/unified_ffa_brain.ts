@@ -51,7 +51,14 @@ import {
 } from '../conquest_config';
 import { WeaponsComponent } from '../fire_weapon_plugin';
 import { ArmorComponent } from '../health_plugin';
-import { getMegaHubSpec, MEGA_OUTPOST_UTILITY_OUTFITS } from '../mega_system_hubs';
+import {
+    getMegaHubSpec,
+    isDoctrineHomeHub,
+    isMegaShipAllowedForDoctrine,
+    isVellosAllowedForDoctrine,
+    MEGA_OUTPOST_UTILITY_OUTFITS,
+    resolveMegaBotDoctrine,
+} from '../mega_system_hubs';
 import {
     MEGA_SAFE_RADIUS,
     MEGA_STAR_CORONA_RADIUS,
@@ -3328,10 +3335,13 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
     let bestRefillUy = 0;
     let anyHubAffordableUpgrade = 0;
     const selfShipBareId = p.selfShipData ? bareResourceId(p.selfShipData.id) : '';
+    const botDoctrine = resolveMegaBotDoctrine(p.botState.botId);
+    const botAllowVellos = isVellosAllowedForDoctrine(botDoctrine);
     const isSelfVellos = selfShipBareId === '173' || selfShipBareId === '174' || selfShipBareId === '175';
     const selfTradeIn = Math.floor(selfShipCost * 0.8);
     const vellosNeedsHigherLicense = Boolean(
-        isSelfVellos
+        botAllowVellos
+        && isSelfVellos
         && selfShipBareId !== '175'
         && (p.botState.ownedOutfits?.['conquest:vellos_javelin_license'] ?? 0) === 0
         && (
@@ -3399,7 +3409,7 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
                         bestRefillUx = egoDx * invD;
                         bestRefillUy = egoDy * invD;
                     }
-                    // pl[13]: true affordable ARMED ship upgrade at THIS hub (includes Earth Vell-os license unlocks!)
+                    // pl[13]: true affordable ARMED ship upgrade at THIS hub (honors bot's 6-faction doctrine!)
                     let bestTierJump = 0;
                     if (hub && hub.hasShipyard) {
                         const owned = p.botState.ownedOutfits;
@@ -3408,9 +3418,10 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
                         for (let si = 0; si < ships.length; si++) {
                             const s = ships[si]!;
                             if (selfShipBareId && s.bareId === selfShipBareId) continue;
+                            if (!isMegaShipAllowedForDoctrine(hub, s.num, botDoctrine)) continue;
                             let netC: number;
                             if (s.vReqs) {
-                                if (s.tier <= selfCurTier) continue;
+                                if (!botAllowVellos || s.tier <= selfCurTier) continue;
                                 let hasVellosLic = false;
                                 if (owned) {
                                     for (let li = 0; li < s.vReqs.length; li++) {
@@ -3448,7 +3459,11 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
                     if (canBuyArmedShip > 0 || (hasUsefulOut && v13IsUnarmed)) {
                         anyHubAffordableUpgrade = 1;
                     }
-                    out[b + 15] = !hub ? 0.5 : (hub.allowsVellos ? 1.0 : (hub.isMajorHub ? 0.6 : 0.1));
+                    out[b + 15] = !hub
+                        ? 0.5
+                        : botDoctrine
+                            ? (isDoctrineHomeHub(hub, botDoctrine) ? 1.0 : (hub.isMajorHub ? 0.6 : 0.1))
+                            : (hub.allowsVellos ? 1.0 : (hub.isMajorHub ? 0.6 : 0.1));
                 } else {
                     const canAffordSomething = p.botState.gatheredCredits >= Math.max(15_000, selfShipCost * 0.45);
                     out[b + 11] = (d <= ARENA_PORT_DEFENSE_RANGE && anyShipWithin950)

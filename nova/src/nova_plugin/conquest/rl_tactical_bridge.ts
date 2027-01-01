@@ -35,8 +35,11 @@ import { WeaponsComponent } from '../fire_weapon_plugin';
 import { ArmorComponent } from '../health_plugin';
 import {
     getMegaHubSpec,
+    isMegaShipAllowedForDoctrine,
+    isVellosAllowedForDoctrine,
     MEGA_HUB_SPECS,
     MEGA_OUTPOST_UTILITY_OUTFITS,
+    resolveMegaBotDoctrine,
 } from '../mega_system_hubs';
 import { MEGA_SAFE_RADIUS, megaSystemBeltRingForRadius } from '../mega_system_layout';
 import { OutfitsState } from '../outfit_plugin';
@@ -477,11 +480,13 @@ function discoverMegaHubShipCandidates(
     curShip: ShipData | undefined,
     ownedOutfits: Readonly<Record<string, number>> | undefined,
     credits: number,
+    botId?: string,
 ): UnifiedShopShipCandidate[] | undefined {
     const hub = getMegaHubSpec(planetId);
     if (!hub) return undefined;
     if (!hub.hasShipyard) return [];
 
+    const doctrine = resolveMegaBotDoctrine(botId);
     const curCost = curShip?.cost ?? 10_000;
     const tradeIn = Math.floor(curCost * 0.8);
     const curTier = curShip ? estimateHullCombatTier(curShip.id, 0) : 0;
@@ -496,11 +501,12 @@ function discoverMegaHubShipCandidates(
 
     const eligible: Array<UnifiedShopShipCandidate & { combatScore: number; cargoCap: number }> = [];
     for (const num of hub.shipNums) {
+        if (!isMegaShipAllowedForDoctrine(hub, num, doctrine)) continue;
         const id = `nova:${num}`;
         if (curShip && sameResourceId(id, curShip.id)) continue;
         const vellosReqs = VELLOS_BOT_ATTUNEMENT[num];
         if (vellosReqs) {
-            if (!hub.allowsVellos || !vellosReqs.some(lic => (owned[lic] ?? 0) > 0)) continue;
+            if (!hub.allowsVellos || !isVellosAllowedForDoctrine(doctrine) || !vellosReqs.some(lic => (owned[lic] ?? 0) > 0)) continue;
         }
         const ship = gameData.data.Ship.getCached?.(id);
         if (!ship || !sameResourceId(ship.id, id)) continue;
@@ -546,6 +552,7 @@ function discoverMegaHubOutfits(
     credits: number,
     soldStockOutfits?: Readonly<Record<string, number>>,
     soldThisDock?: ReadonlySet<string>,
+    botId?: string,
 ): {
     outfits: Array<{ outfit: OutfitData; ownedCount: number; needsOffHubAmmo: boolean }>;
     freeMass: number;
@@ -555,6 +562,8 @@ function discoverMegaHubOutfits(
     const hub = getMegaHubSpec(planetId);
     if (!hub) return undefined;
     if (!hub.hasOutfitter) return { outfits: [], freeMass: 0, freeGuns: 0, freeTurrets: 0 };
+
+    const doctrine = resolveMegaBotDoctrine(botId);
 
     const owned = ownedOutfits ?? {};
     const cap = computeShipCapacityState(curShip, owned, gameData, soldStockOutfits);
@@ -633,13 +642,15 @@ function discoverMegaHubOutfits(
     for (const id of CONQUEST_BOT_OUTFIT_IDS) consider(id, 60);
     consider('conquest:deep_space_scanner', 45);
     if (hub.allowsVellos) {
-        const curTier = curShip ? estimateHullCombatTier(curShip.id, 0) : 0;
-        const hasJavLic = (owned['conquest:vellos_javelin_license'] ?? 0) > 0;
-        const hasArrLic = hasJavLic || (owned['conquest:vellos_arrow_license'] ?? 0) > 0;
-        // Only offer Vell-os licenses that unlock a strictly higher-tier hull than currently owned
-        if (!hasJavLic && curTier < 7) consider('conquest:vellos_javelin_license', 75);
-        if (!hasArrLic && curTier < 6) consider('conquest:vellos_arrow_license', 65);
-        if (!hasArrLic && curTier < 4) consider('conquest:vellos_dart_license', 60);
+        if (isVellosAllowedForDoctrine(doctrine)) {
+            const curTier = curShip ? estimateHullCombatTier(curShip.id, 0) : 0;
+            const hasJavLic = (owned['conquest:vellos_javelin_license'] ?? 0) > 0;
+            const hasArrLic = hasJavLic || (owned['conquest:vellos_arrow_license'] ?? 0) > 0;
+            // Only offer Vell-os licenses that unlock a strictly higher-tier hull than currently owned
+            if (!hasJavLic && curTier < 7) consider('conquest:vellos_javelin_license', 75);
+            if (!hasArrLic && curTier < 6) consider('conquest:vellos_arrow_license', 65);
+            if (!hasArrLic && curTier < 4) consider('conquest:vellos_dart_license', 60);
+        }
         if (isVellosHull) {
             for (const disciplineId of VELLOS_PSYCHIC_DISCIPLINE_IDS) {
                 consider(disciplineId, 60);
@@ -728,12 +739,17 @@ export function estimateNextMegaHubShipNetCost(
     gameData: GameDataInterface,
     curShip: ShipData | undefined,
     ownedOutfits: Readonly<Record<string, number>> | undefined,
+    botId?: string,
 ): number {
+    const doctrine = resolveMegaBotDoctrine(botId);
+    const allowVellos = isVellosAllowedForDoctrine(doctrine);
     const owned = ownedOutfits ?? {};
-    const vellosMask = ((owned['conquest:vellos_dart_license'] ?? 0) > 0 ? 1 : 0)
-        | ((owned['conquest:vellos_arrow_license'] ?? 0) > 0 ? 2 : 0)
-        | ((owned['conquest:vellos_javelin_license'] ?? 0) > 0 ? 4 : 0);
-    const cacheKey = `${curShip?.id ?? ''}:${vellosMask}`;
+    const vellosMask = allowVellos
+        ? (((owned['conquest:vellos_dart_license'] ?? 0) > 0 ? 1 : 0)
+            | ((owned['conquest:vellos_arrow_license'] ?? 0) > 0 ? 2 : 0)
+            | ((owned['conquest:vellos_javelin_license'] ?? 0) > 0 ? 4 : 0))
+        : 0;
+    const cacheKey = `${curShip?.id ?? ''}:${vellosMask}:${doctrine ?? '*'}`;
     let perGd = nextMegaHubShipCostCache.get(gameData);
     if (!perGd) {
         perGd = new Map<string, number>();
@@ -750,11 +766,12 @@ export function estimateNextMegaHubShipNetCost(
         const hub = MEGA_HUB_SPECS[i]!;
         if (!hub.hasShipyard) continue;
         for (const num of hub.shipNums) {
+            if (!isMegaShipAllowedForDoctrine(hub, num, doctrine)) continue;
             const id = `nova:${num}`;
             if (curShip && sameResourceId(id, curShip.id)) continue;
             const vellosReqs = VELLOS_BOT_ATTUNEMENT[num];
             if (vellosReqs) {
-                if (!hub.allowsVellos || !vellosReqs.some(lic => (owned[lic] ?? 0) > 0)) continue;
+                if (!allowVellos || !hub.allowsVellos || !vellosReqs.some(lic => (owned[lic] ?? 0) > 0)) continue;
                 const vTier = estimateHullCombatTier(id, 0);
                 if (vTier <= curTier) continue;
                 perGd.set(cacheKey, 1_000);
@@ -949,13 +966,14 @@ export function buyBotUpgradesWithUnifiedShopper(params: {
                     curShip,
                     botState.ownedOutfits,
                     botState.gatheredCredits,
+                    botId,
                 ) ?? []);
             canUpgradeHull = candidateShips.length > 0;
             if (candidateShips.length > 0) {
                 nextShip = candidateShips[0]!.ship;
                 nextHullCost = candidateShips[0]!.netCost;
             } else {
-                nextHullCost = estimateNextMegaHubShipNetCost(gameData, curShip, botState.ownedOutfits);
+                nextHullCost = estimateNextMegaHubShipNetCost(gameData, curShip, botState.ownedOutfits, botId);
             }
             const hubOut = discoverMegaHubOutfits(
                 gameData,
@@ -965,6 +983,7 @@ export function buyBotUpgradesWithUnifiedShopper(params: {
                 botState.gatheredCredits,
                 botState.soldStockOutfits,
                 soldThisDock,
+                botId,
             );
             availableOutfits = hubOut ? hubOut.outfits : discoverShopOutfits(gameData, botState.ownedOutfits);
             if (hubOut) {
@@ -1200,6 +1219,7 @@ export function buyBotUpgradesAtMegaHubHeuristic(params: {
                 curShip,
                 botState.ownedOutfits,
                 botState.gatheredCredits,
+                botId,
             ) ?? []);
 
         const hubOut = discoverMegaHubOutfits(
@@ -1209,6 +1229,8 @@ export function buyBotUpgradesAtMegaHubHeuristic(params: {
             botState.ownedOutfits,
             botState.gatheredCredits,
             botState.soldStockOutfits,
+            undefined,
+            botId,
         );
 
         // 1. On Tier 1+ non-Vell-os hulls, always insure with an Escape Pod first if available!
@@ -1271,7 +1293,7 @@ export function buyBotUpgradesAtMegaHubHeuristic(params: {
 
         // 4. Smart real-retail outfit selection: prioritize Vell-os licenses, Cloaks, Conquest gear,
         //    and hub weapons/defenses while saving toward higher-tier warships.
-        const nextHullCost = estimateNextMegaHubShipNetCost(gameData, curShip, botState.ownedOutfits);
+        const nextHullCost = estimateNextMegaHubShipNetCost(gameData, curShip, botState.ownedOutfits, botId);
         const saveFrac = botState.personality === 'upgrader' ? 0.52 : 0.68;
         const savingForHull = Number.isFinite(nextHullCost)
             && botState.gatheredCredits >= nextHullCost * saveFrac;

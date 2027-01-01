@@ -86,6 +86,11 @@ import {
     isFfaRuleset,
     resolveConquestMatchController,
 } from '../conquest_match';
+import {
+    doctrineHomePlanetId,
+    getMegaHubSpec,
+    resolveMegaBotDoctrine,
+} from '../mega_system_hubs';
 import { megaSystemPlanetOrbitPosition } from '../mega_system_layout';
 import { AlienGuardianComponent } from '../mega_system_plugin';
 import { evalDockUndockPolicy, SCRATCH_DOCK_OBS } from './macro_policy_mlp';
@@ -121,19 +126,33 @@ export function selectBotLaunchPlanet(
         readonly isMega: boolean;
         readonly indexSeed: number;
         readonly factionGovt?: number;
+        readonly botId?: string;
     },
 ): ConquestSystemPlanet {
     const ffaLaunchPlanets = systemPlanets.filter(p => p.canLand);
     const launchPool = ffaLaunchPlanets.length > 0 ? ffaLaunchPlanets : systemPlanets;
-    if (options.isMega && options.factionGovt !== undefined && launchPool.length > 0) {
-        const preferred = options.factionGovt === AURORAN_GOVT
-            ? launchPool.find(p =>
-                sameResourceId(p.id, 'nova:158') || sameResourceId(p.id, 'conquest:sol_mars'))
-            : options.factionGovt === FEDERATION_GOVT
-                ? launchPool.find(p => sameResourceId(p.id, 'nova:128'))
-                : undefined;
-        if (preferred) {
-            return preferred;
+    if (options.isMega && launchPool.length > 0) {
+        const doctrine = resolveMegaBotDoctrine(options.botId);
+        if (doctrine) {
+            const homeId = doctrineHomePlanetId(doctrine);
+            const doctrineHome = launchPool.find(p => {
+                const hub = getMegaHubSpec(p.id);
+                return hub ? hub.planetId === homeId : sameResourceId(p.id, homeId);
+            });
+            if (doctrineHome) {
+                return doctrineHome;
+            }
+        }
+        if (options.factionGovt !== undefined) {
+            const preferred = options.factionGovt === AURORAN_GOVT
+                ? launchPool.find(p =>
+                    sameResourceId(p.id, 'nova:158') || sameResourceId(p.id, 'conquest:sol_mars'))
+                : options.factionGovt === FEDERATION_GOVT
+                    ? launchPool.find(p => sameResourceId(p.id, 'nova:128'))
+                    : undefined;
+            if (preferred) {
+                return preferred;
+            }
         }
     }
     return options.isFfa && launchPool.length > 1
@@ -1026,8 +1045,12 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
     // system and freshly respawning dead bots in their home system.
     matchController.stepRosterRespawns(systemId, dtSeconds);
 
-    const launchPlanetMetaFor = (indexSeed: number, factionGovt?: number): ConquestSystemPlanet =>
-        selectBotLaunchPlanet(systemPlanets, { isFfa, isMega, indexSeed, factionGovt });
+    const launchPlanetMetaFor = (
+        indexSeed: number,
+        factionGovt?: number,
+        botId?: string,
+    ): ConquestSystemPlanet =>
+        selectBotLaunchPlanet(systemPlanets, { isFfa, isMega, indexSeed, factionGovt, botId });
 
     const computePlanetLaunchPose = (planetMeta: ConquestSystemPlanet, indexSeed: number) => {
         const launchPlanet = planetMeta.position;
@@ -1051,7 +1074,7 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
     // hull, credits, outfits, and carried cargo!
     const resumedBot = matchController.claimDueResumeLaunch(systemId, time.time);
     if (resumedBot) {
-        const launchPlanetMeta = launchPlanetMetaFor(bots.length, resumedBot.factionGovt);
+        const launchPlanetMeta = launchPlanetMetaFor(bots.length, resumedBot.factionGovt, resumedBot.botId);
         const { launchPlanet, pos, launchRotation, launchVelocity } =
             computePlanetLaunchPose(launchPlanetMeta, bots.length);
         try {
@@ -1130,7 +1153,7 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
     if (isLaunchSystem && !resumedBot) {
         const dueBot = matchController.claimDueHomeLaunch(systemId, time.time);
         if (dueBot) {
-            const launchPlanetMeta = launchPlanetMetaFor(bots.length, dueBot.factionGovt);
+            const launchPlanetMeta = launchPlanetMetaFor(bots.length, dueBot.factionGovt, dueBot.botId);
             const { launchPlanet, pos, launchRotation, launchVelocity } =
                 computePlanetLaunchPose(launchPlanetMeta, bots.length);
             try {
