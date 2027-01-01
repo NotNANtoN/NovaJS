@@ -544,6 +544,54 @@ describe('spaceportButtonColumn', () => {
         (spaceport as any).updateRechargeState(ship);
         expect((spaceport as any).serviceButtons.recharge.state).toBe('normal');
 
+        // Concurrent recharge() calls while Outfit.get is pending must serialize via combatBusy (only 1 executes).
+        let resolvePendingOutfit!: (v: ReturnType<typeof getDefaultOutfitData>) => void;
+        let outfitGetCalls = 0;
+        warmedCache.clear();
+        gameData.data.Outfit.get = async (id: string) => {
+            outfitGetCalls++;
+            if (id === clarity.id) {
+                return await new Promise<ReturnType<typeof getDefaultOutfitData>>(resolve => {
+                    resolvePendingOutfit = resolve;
+                });
+            }
+            return await origGet(id);
+        };
+        let updateCalls = 0;
+        spaceport.onUpdateShip = () => { updateCalls++; };
+        state.fuel = 600;
+        state.credits = 5_000;
+        const firstRecharge = (spaceport as any).recharge(ship);
+        const secondRecharge = (spaceport as any).recharge(ship);
+        expect((spaceport as any).combatBusy).toBeTrue();
+        await secondRecharge;
+        expect(updateCalls).toBe(0);
+        resolvePendingOutfit(clarity);
+        await firstRecharge;
+        expect((spaceport as any).combatBusy).toBeFalse();
+        expect(outfitGetCalls).toBe(2);
+        expect(updateCalls).toBe(1);
+        expect(state.fuel).toBe(900);
+        expect(state.credits).toBe(4_700);
+
+        // Destroying Spaceport while Outfit.get is pending must abort cleanly without throwing or mutating state.
+        let resolveAfterDestroy!: (v: ReturnType<typeof getDefaultOutfitData>) => void;
+        warmedCache.clear();
+        gameData.data.Outfit.get = async (id: string) => {
+            if (id === clarity.id) {
+                return await new Promise<ReturnType<typeof getDefaultOutfitData>>(resolve => {
+                    resolveAfterDestroy = resolve;
+                });
+            }
+            return await origGet(id);
+        };
+        state.fuel = 600;
+        state.credits = 5_000;
+        const destroyedRecharge = (spaceport as any).recharge(ship);
         spaceport.destroy();
+        resolveAfterDestroy(clarity);
+        await destroyedRecharge;
+        expect(state.fuel).toBe(600);
+        expect(state.credits).toBe(5_000);
     });
 });

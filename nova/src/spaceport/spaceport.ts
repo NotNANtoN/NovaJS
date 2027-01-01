@@ -895,53 +895,64 @@ export class Spaceport extends Menu<Entity> {
      * and a pilot who cannot afford one is simply left as they were.
      */
     private async recharge(ship: Entity = this.input, buyer = 'Recharged'): Promise<void> {
-        if (this.combatBusy) return;
+        if (this.combatBusy || this.destroyed || this.container.destroyed) return;
         const state = ship.components.get(PlayerStateComponent);
-        const capacity = await this.resolveShipFuelCapacity(ship);
-        if (!state || capacity <= 0 || !this.data
-            || !refuelsOnLanding(this.data)) {
+        if (!state || !this.data || !refuelsOnLanding(this.data)) {
             return;
         }
-        const spent = state.credits;
-        const fuelBefore = state.fuel ?? 0;
-        const result = buyFuel(fuelBefore, capacity, state.credits);
-        if (result.purchased <= 0) {
-            return;
-        }
-        if (state.combatResources) {
-            this.combatBusy = true;
-            try {
-                await combatShopTransaction(
-                    state,
-                    this.id,
-                    'refuel',
-                    undefined,
-                    ship.components.get(OutfitsStateComponent),
-                );
-            } catch (error) {
-                console.warn('Refuel rejected', error);
+        this.combatBusy = true;
+        try {
+            const capacity = ship.components.has(ShipPhysicsComponent)
+                ? this.effectiveShipFuelCapacity(ship)
+                : await this.resolveShipFuelCapacity(ship);
+            if (this.destroyed || this.container.destroyed || capacity <= 0) {
                 return;
-            } finally { this.combatBusy = false; }
-        } else {
-            state.fuel = result.fuel;
-            state.credits = result.credits;
+            }
+            const spent = state.credits;
+            const fuelBefore = state.fuel ?? 0;
+            const result = buyFuel(fuelBefore, capacity, state.credits);
+            if (result.purchased <= 0) {
+                return;
+            }
+            if (state.combatResources) {
+                try {
+                    await combatShopTransaction(
+                        state,
+                        this.id,
+                        'refuel',
+                        undefined,
+                        ship.components.get(OutfitsStateComponent),
+                    );
+                } catch (error) {
+                    console.warn('Refuel rejected', error);
+                    return;
+                }
+            } else {
+                state.fuel = result.fuel;
+                state.credits = result.credits;
+            }
+            if (this.destroyed || this.container.destroyed) {
+                return;
+            }
+            this.onUpdateShip?.(ship);
+            const fuelUnitsAdded = Math.max(0, (state.fuel ?? result.fuel) - fuelBefore);
+            const creditsSpent = Math.max(0, spent - state.credits);
+            if (fuelUnitsAdded > 0 && !this.rechargeNotice.destroyed) {
+                const purchasedJumps = creditsSpent > 0
+                    ? Math.max(1, Math.round(creditsSpent / FUEL_PRICE_PER_JUMP))
+                    : result.purchased;
+                this.rechargeNotice.text = formatSpaceportRechargeReceipt({
+                    buyer,
+                    purchasedJumps,
+                    fuelUnitsAdded,
+                    creditsSpent,
+                    isFfaMega: this.isMegaSystem || isFfaMegaMode(state),
+                });
+            }
+            this.updateRechargeState(ship);
+        } finally {
+            this.combatBusy = false;
         }
-        this.onUpdateShip?.(ship);
-        const fuelUnitsAdded = Math.max(0, (state.fuel ?? result.fuel) - fuelBefore);
-        const creditsSpent = Math.max(0, spent - state.credits);
-        if (fuelUnitsAdded > 0) {
-            const purchasedJumps = creditsSpent > 0
-                ? Math.max(1, Math.round(creditsSpent / FUEL_PRICE_PER_JUMP))
-                : result.purchased;
-            this.rechargeNotice.text = formatSpaceportRechargeReceipt({
-                buyer,
-                purchasedJumps,
-                fuelUnitsAdded,
-                creditsSpent,
-                isFfaMega: this.isMegaSystem || isFfaMegaMode(state),
-            });
-        }
-        this.updateRechargeState(ship);
     }
 
     private async presentServiceMissionOffers(
