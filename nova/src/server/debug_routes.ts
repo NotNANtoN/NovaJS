@@ -645,7 +645,11 @@ export class DebugActions {
             case 'refuel': {
                 const authority = this.authority(playerToken);
                 const hull = await this.gameData.data.Ship.get(authority.balance.shipId);
-                authority.balance.fuel = Math.max(0, hull.fuelCapacity);
+                const fuelCap = await combatLedger(this.store, this.gameData).loadEffectiveFuelCapacity(
+                    hull,
+                    authority.authoritativeOutfitEntries(),
+                );
+                authority.balance.fuel = Math.max(0, fuelCap);
                 authority.commit();
                 return this.receipt(authority);
             }
@@ -714,11 +718,15 @@ export class DebugActions {
             Object.entries(hull.outfits),
             preAuthority.state.escorts,
         );
+        const nextFuelCapacity = await ledger.loadEffectiveFuelCapacity(
+            hull,
+            Object.entries(hull.outfits),
+        );
         // Re-read after the await: the pilot may have landed or left.
         const authority = this.authority(playerToken);
         if (authority.landed) throw new DebugActionError(409, 'Take off before switching ships');
         authority.balance.shipId = hull.id;
-        authority.balance.fuel = clampFuel(authority.balance.fuel, hull.fuelCapacity);
+        authority.balance.fuel = clampFuel(authority.balance.fuel, nextFuelCapacity);
         resetAmmoToHullDefaults(authority.balance, hull);
         authority.resetInstalledOutfits(hull.outfits);
         authority.state.cargoCapacity = nextCargoCapacity;

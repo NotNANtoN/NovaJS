@@ -55,11 +55,12 @@ import {
     NpcPurposeAIPhase,
     ShootAllWeaponsAIPhase,
 } from './npc_components';
+import { effectiveFuelCapacity } from './fuel';
 import { ArmorComponent } from './health_plugin';
 import { JumpStateComponent } from './jump_plugin';
 import { PlayerStateComponent } from './player_state';
 import { PlatformResource } from './platform_plugin';
-import { ShipDataComponent } from './ship_plugin';
+import { ShipDataComponent, ShipPhysicsComponent } from './ship_plugin';
 import { TargetComponent } from './target_component';
 import { WeaponsStateComponent } from './weapons_state';
 
@@ -413,9 +414,14 @@ export const AssistanceApproachSystem = new System({
                 helper, uuid, order, entities, 'failed', 'helper-disabled');
             return;
         }
+        const playerFuelCapacity = effectiveFuelCapacity(
+            playerShip,
+            player.components.get(ShipPhysicsComponent),
+            playerState.shipId,
+        );
         if (!isStranded(
             playerState,
-            playerShip.fuelCapacity,
+            playerFuelCapacity,
             Boolean(playerDisabled),
         )) {
             finishOrder(
@@ -449,7 +455,7 @@ export const AssistanceApproachSystem = new System({
             } else {
                 playerState.fuel = receiveAssistanceFuel(
                     playerState.fuel ?? 0,
-                    playerShip.fuelCapacity,
+                    playerFuelCapacity,
                 );
             }
             finishOrder(helper, uuid, order, entities, 'completed');
@@ -620,7 +626,11 @@ export const AssistanceRequestSystem = new System({
             request.helper,
             {
                 fuel: playerState.fuel ?? 0,
-                fuelCapacity: shipData.fuelCapacity,
+                fuelCapacity: effectiveFuelCapacity(
+                    shipData,
+                    player.components.get(ShipPhysicsComponent),
+                    playerState.shipId,
+                ),
                 disabled: Boolean(disabled),
                 legalRecords: playerState.legalRecords,
             },
@@ -736,7 +746,11 @@ export const AssistanceLifecycleSystem = new System({
         }
         if (!isStranded(
             playerState,
-            shipData.fuelCapacity,
+            effectiveFuelCapacity(
+                shipData,
+                entities.get(uuid)?.components.get(ShipPhysicsComponent),
+                playerState.shipId,
+            ),
             Boolean(disabled),
         )) {
             failFromPlayerState(outcome, uuid, entities, 'not-stranded');

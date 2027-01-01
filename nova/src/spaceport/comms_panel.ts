@@ -28,8 +28,9 @@ import {
 import { executeSetOperations, parseSetExpression } from '../nova_plugin/ncb';
 import { createNcbHandlers } from '../nova_plugin/ncb_handlers';
 import { PersFlags } from '../nova_plugin/pers';
+import { effectiveFuelCapacity } from '../nova_plugin/fuel';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
-import { ShipDataComponent } from '../nova_plugin/ship_plugin';
+import { ShipDataComponent, ShipPhysicsComponent } from '../nova_plugin/ship_plugin';
 import { SurrenderOutcomeComponent, SurrenderRequestComponent } from '../nova_plugin/surrender_plugin';
 import { TargetComponent } from '../nova_plugin/target_component';
 import { Button } from './button';
@@ -752,7 +753,11 @@ export class Comms extends Menu<Entity> {
             hostile: false,
             record: mode.record,
             fuel: state.fuel ?? 0,
-            fuelCapacity: shipData?.fuelCapacity ?? 0,
+            fuelCapacity: effectiveFuelCapacity(
+                shipData,
+                this.input.components.get(ShipPhysicsComponent),
+                state.shipId,
+            ),
             disabled: Boolean(this.input.components.get(DisabledComponent)),
             roadsideAssistance: mode.roadsideAssistance,
             isEscort: false,

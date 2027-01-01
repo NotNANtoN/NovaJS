@@ -32,7 +32,7 @@ import { ConquestMatchControllerResource } from "./conquest_match";
 import { ControlStateEvent } from "./control_state_event";
 import { AppliedDamageEvent, DisabledComponent } from "./damage_events";
 import { DestructionStartedComponent } from "./destruction_state";
-import { canJump, isVellosHullId, spendJumpFuel } from "./fuel";
+import { canJump, effectiveFuelCapacity, isVellosHullId, spendJumpFuel } from "./fuel";
 import { GameDataResource } from "./game_data_resource";
 import { ArmorComponent, ShieldComponent } from "./health_plugin";
 import { LandingStateComponent } from "./landing_state";
@@ -44,7 +44,7 @@ import { computeFleetCargoCapacitySync, trimExcessNonMissionCargo } from "./esco
 import { OutfitsStateComponent } from "./outfit_plugin";
 import { isFfaMegaRealmMode, RealmModeResource } from "./realm";
 import { ControlPlayerShip, ControlStateResource } from "./ship_controller_plugin";
-import { ShipComponent, ShipDataComponent } from "./ship_plugin";
+import { ShipComponent, ShipDataComponent, ShipPhysicsComponent } from "./ship_plugin";
 import { SoundEvent } from "./sound_event";
 import { SystemIdResource } from "./system_id_resource";
 import { areSystemsSameOrVariants, variantIndexForCatalog, type SystemLookup } from "./system_variants";
@@ -593,7 +593,9 @@ function tryInitiatePlayerJump(params: {
     }
     if (!nextSystem) { refuse('destination'); return false; }
     // A hull with no tank at all is not fuel limited.
-    if (playerState && (shipData?.fuelCapacity ?? 0) > 0 && !canJump(playerState.fuel ?? 0)) {
+    if (playerState
+        && effectiveFuelCapacity(shipData, entity.components.get(ShipPhysicsComponent), shipId) > 0
+        && !canJump(playerState.fuel ?? 0)) {
         refuse('fuel'); return false;
     }
     const minJumpDist = conquest ? CONQUEST_JUMP_MIN_DISTANCE : JUMP_MIN_DISTANCE;

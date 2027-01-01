@@ -19,6 +19,7 @@ import {
     getFireSyncLocalState,
 } from '../nova_plugin/fire_sync';
 import { makeShip } from '../nova_plugin/make_ship';
+import { computeOutfitFuelCapacity } from '../nova_plugin/fuel';
 import { OutfitsState, OutfitsStateComponent, outfitsStateFromRecord } from '../nova_plugin/outfit_plugin';
 import { isVellosPersistentLicenseId } from '../nova_plugin/vellos_disciplines';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
@@ -286,7 +287,25 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
                         discount.tonsRequired,
                     );
                 }
-                this.playerState!.fuel = Math.max(this.playerState!.fuel ?? 0, selection.fuelCapacity ?? 0);
+                const stockEntries: Array<[string, number]> = Object.entries(selection.outfits);
+                if (selection.id === 'nova:175') {
+                    const stockMap = new Map<string, number>(stockEntries);
+                    stockMap.set('nova:224', Math.max(stockMap.get('nova:224') ?? 0, 1));
+                    stockMap.set('nova:336', Math.max(stockMap.get('nova:336') ?? 0, 1));
+                    stockMap.set('nova:226', Math.max(stockMap.get('nova:226') ?? 0, 3));
+                    stockEntries.length = 0;
+                    stockEntries.push(...stockMap.entries());
+                }
+                const loadedStockOutfits = await Promise.all(
+                    stockEntries.map(async ([id, count]) => [
+                        await this.gameData.data.Outfit.get(id).catch(() => undefined),
+                        count,
+                    ] as const),
+                );
+                const nextFuelCapacity = computeOutfitFuelCapacity(selection, loadedStockOutfits, {
+                    fallbackShipId: selection.id,
+                });
+                this.playerState!.fuel = Math.max(this.playerState!.fuel ?? 0, nextFuelCapacity);
             }
             const destination = this.planetData ? { initialPlanetId: this.planetData.id } : undefined;
             // shïp OnRetire belongs to the hull being traded in; OnPurchase to the new one.

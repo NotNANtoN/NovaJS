@@ -285,4 +285,165 @@ describe('spaceportButtonColumn', () => {
             .toBe('Recharged 200 fuel units (cloak & thruster reserves) for 200 cr.');
         spaceport.destroy();
     });
+
+    it('enables Recharge and tops up Vell-os Javelin to 100% of outfit-boosted effective capacity (offline, online CombatLedger, Auto-recharger, and Outfitter)', async () => {
+        const PIXI = await import('pixi.js');
+        const { EMPTY } = await import('rxjs');
+        const { MockGameData } = await import('novadatainterface/MockGameData');
+        const { getDefaultOutfitData } = await import('novadatainterface/OutfitData');
+        const { getDefaultPlanetData } = await import('novadatainterface/PlanetData');
+        const { getDefaultShipData, getDefaultShipPhysics } = await import('novadatainterface/ShipData');
+        const { getDefaultSystemData } = await import('novadatainterface/SystemData');
+        const { Entity } = await import('nova_ecs/entity');
+        const { CombatLedger, copyCombatResources } = await import('../nova_plugin/combat_resources');
+        const { OutfitsStateComponent } = await import('../nova_plugin/outfit_plugin');
+        const { createInitialPlayerState, PlayerStateComponent } = await import('../nova_plugin/player_state');
+        const { rebuildShipOutfitComponents, ShipComponent, ShipDataComponent, ShipPhysicsComponent } = await import('../nova_plugin/ship_plugin');
+        const { Spaceport } = await import('./spaceport');
+
+        const gameData = new MockGameData();
+        (gameData as any).spriteFromPict = () => new PIXI.Sprite(PIXI.Texture.EMPTY);
+        (gameData as any).spriteFromPictAsync = async () => new PIXI.Sprite(PIXI.Texture.EMPTY);
+        (gameData as any).textureFromPict = () => PIXI.Texture.EMPTY;
+        (gameData as any).textureFromPictAsync = async () => PIXI.Texture.EMPTY;
+
+        const planet = {
+            ...getDefaultPlanetData(),
+            id: 'nova:128',
+            name: 'Earth',
+            inhabited: true,
+            canLand: true,
+            hasOutfitter: true,
+            techLevel: 10,
+            flags: 0x0000_0001 | 0x0000_0002 | 0x0000_0010,
+        };
+        const javelin = {
+            ...getDefaultShipData(),
+            id: 'nova:175',
+            name: 'Vell-os Javelin',
+            fuelCapacity: 600,
+            physics: { ...getDefaultShipPhysics(), energy: 600, freeMass: 50 },
+        };
+        const clarity = {
+            ...getDefaultOutfitData(),
+            id: 'conquest:vellos_shield_clarity',
+            name: 'Conclave Clarity Focus',
+            max: 4,
+            physics: { freeMass: 5, energy: 100 },
+        };
+        const autoRecharger = {
+            ...getDefaultOutfitData(),
+            id: 'nova:194',
+            name: 'Auto-recharger',
+            isAutoRecharger: true,
+            physics: { freeMass: 0 },
+        };
+        gameData.data.Planet.map.set(planet.id, planet);
+        gameData.data.Ship.map.set(javelin.id, javelin);
+        gameData.data.Outfit.map.set(clarity.id, clarity);
+        gameData.data.Outfit.map.set(autoRecharger.id, autoRecharger);
+        gameData.data.System.map.set('nova:130', {
+            ...getDefaultSystemData(),
+            id: 'nova:130',
+            planets: [planet.id],
+        });
+
+        const spaceport = new Spaceport(gameData as any, planet, EMPTY, true);
+        await spaceport.buildPromise;
+
+        // 1) Offline Javelin with 3x Clarity (600 base -> 900 effective), landed at 600/900 (2/3):
+        //    Recharge MUST be enabled ('normal') and fill all the way to 900/900.
+        const offlineState = createInitialPlayerState();
+        offlineState.gameMode = 'ffa_mega';
+        offlineState.shipId = javelin.id;
+        offlineState.fuel = 600;
+        offlineState.credits = 5_000;
+        const offlineShip = new Entity('javelin-offline')
+            .addComponent(PlayerStateComponent, offlineState)
+            .addComponent(ShipComponent, { id: javelin.id })
+            .addComponent(ShipDataComponent, javelin)
+            .addComponent(OutfitsStateComponent, new Map([[clarity.id, { count: 3 }]]));
+        await rebuildShipOutfitComponents(offlineShip, offlineShip.components.get(OutfitsStateComponent)!, gameData);
+        expect(offlineShip.components.get(ShipPhysicsComponent)?.energy).toBe(900);
+
+        (spaceport as any).setInput(offlineShip);
+        (spaceport as any).updateRechargeState(offlineShip);
+        expect((spaceport as any).serviceButtons.recharge.state).toBe('normal');
+
+        await (spaceport as any).recharge(offlineShip);
+        expect(offlineState.fuel).toBe(900);
+        expect(offlineState.credits).toBe(4_700);
+        expect((spaceport as any).serviceButtons.recharge.state).toBe('grey');
+
+        // 2) Buying a 4th Clarity outfit (900 -> 1000) immediately re-enables Recharge!
+        const fourClarity = new Map([[clarity.id, { count: 4 }]]);
+        offlineShip.components.set(OutfitsStateComponent, fourClarity);
+        await rebuildShipOutfitComponents(offlineShip, fourClarity, gameData);
+        (spaceport as any).updateRechargeState(offlineShip);
+        expect((spaceport as any).serviceButtons.recharge.state).toBe('normal');
+
+        // 3) Auto-recharger on landing fills to 100% of effective capacity (1000/1000), not base 600!
+        offlineState.fuel = 600;
+        fourClarity.set(autoRecharger.id, { count: 1 });
+        await (spaceport as any).autoRecharge(offlineShip);
+        expect(offlineState.fuel).toBe(1_000);
+        expect((spaceport as any).serviceButtons.recharge.state).toBe('grey');
+
+        // 4) Online server-authoritative CombatLedger refuel fills Javelin from 600 -> 900 (NOT 600)
+        const onlineInitial = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa_mega' as const,
+            currentSystem: 'nova:130',
+            shipId: javelin.id,
+            fuel: 600,
+            credits: 5_000,
+            installedOutfits: { [clarity.id]: 3 },
+        };
+        const ledger = new CombatLedger(
+            { get: async () => structuredClone(onlineInitial), saveCombatResources: () => 1 } as any,
+            gameData,
+        );
+        const authority = await ledger.get('javelin-online', 'ffa_mega');
+        authority.position = undefined;
+        authority.system = 'nova:130';
+        const onlineState = {
+            ...structuredClone(onlineInitial),
+            combatResources: copyCombatResources(authority.balance),
+        };
+        const openReceipt = await ledger.transact('javelin-online', {
+            action: 'open',
+            planet: planet.id,
+            state: onlineState,
+            revision: onlineState.combatResources.revision,
+        });
+        onlineState.combatResources = copyCombatResources(openReceipt.balance);
+        onlineState.fuel = openReceipt.balance.fuel;
+
+        const onlineShip = new Entity('javelin-online')
+            .addComponent(PlayerStateComponent, onlineState)
+            .addComponent(ShipComponent, { id: javelin.id })
+            .addComponent(ShipDataComponent, javelin)
+            .addComponent(OutfitsStateComponent, new Map([[clarity.id, { count: 3 }]]));
+        await rebuildShipOutfitComponents(onlineShip, onlineShip.components.get(OutfitsStateComponent)!, gameData);
+
+        const prevFetch = globalThis.fetch;
+        (globalThis as { fetch?: typeof fetch }).fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+            const receipt = await ledger.transact('javelin-online', JSON.parse(String(init?.body)));
+            return new Response(JSON.stringify(receipt), { status: 200 });
+        }) as typeof fetch;
+        try {
+            (spaceport as any).setInput(onlineShip);
+            (spaceport as any).updateRechargeState(onlineShip);
+            expect((spaceport as any).serviceButtons.recharge.state).toBe('normal');
+
+            await (spaceport as any).recharge(onlineShip);
+            expect(onlineState.fuel).toBe(900);
+            expect(authority.balance.fuel).toBe(900);
+            expect(onlineState.credits).toBe(4_700);
+            expect((spaceport as any).serviceButtons.recharge.state).toBe('grey');
+        } finally {
+            globalThis.fetch = prevFetch;
+            spaceport.destroy();
+        }
+    });
 });

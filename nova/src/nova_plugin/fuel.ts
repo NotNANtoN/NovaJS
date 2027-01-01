@@ -9,6 +9,9 @@
 /** Units of fuel one hyperspace jump costs. */
 export const FUEL_PER_JUMP = 100;
 
+/** Floating-point tolerance when checking whether a tank is already full. */
+export const FUEL_FULL_EPSILON = 1e-6;
+
 /** Retail's refusal message, from `STR#` 2002. */
 export const INSUFFICIENT_FUEL_MESSAGE =
     'Insufficient energy for hyperspace jump.';
@@ -117,7 +120,7 @@ export function refuelCost(
     pricePerJump = FUEL_PRICE_PER_JUMP,
 ): number {
     const missing = Math.max(0, Math.max(0, capacity) - Math.max(0, fuel));
-    if (missing === 0) {
+    if (missing <= FUEL_FULL_EPSILON) {
         return 0;
     }
     return Math.ceil(missing / FUEL_PER_JUMP) * pricePerJump;
@@ -140,7 +143,7 @@ export function buyFuel(
     const tank = Math.max(0, capacity);
     const held = clampFuel(fuel, tank);
     const missing = tank - held;
-    if (missing <= 0) {
+    if (missing <= FUEL_FULL_EPSILON) {
         return { fuel: held, credits, purchased: 0 };
     }
     const wanted = Math.ceil(missing / FUEL_PER_JUMP);
@@ -229,6 +232,108 @@ export function effectiveFuelCapacity(
         return capacityFromShip;
     }
     return isVellosHullId(shipData?.id ?? fallbackShipId) ? 500 : 0;
+}
+
+export interface FuelCapacityHull {
+    readonly id?: string;
+    readonly fuelCapacity?: number;
+    readonly cargoCapacity?: number;
+    readonly outfits?: Readonly<Record<string, number>>;
+    readonly physics?: {
+        readonly energy?: number;
+        readonly freeMass?: number;
+        readonly freeCargo?: number;
+    };
+}
+
+export interface FuelCapacityOutfit {
+    readonly id?: string;
+    readonly max?: number;
+    readonly physics?: {
+        readonly energy?: number;
+        readonly freeMass?: number;
+    };
+}
+
+/**
+ * Computes effective fuel/energy capacity from a hull plus its installed
+ * outfits, mirroring `applyOutfitPhysics` + `effectiveFuelCapacity`.
+ *
+ * Uses `hull.fuelCapacity` (with the Vell-os 500 fallback) as the base tank
+ * rather than `hull.physics.energy` so mock/test hulls with default physics
+ * never inflate a smaller declared `fuelCapacity`. Retail hulls always set
+ * `physics.energy === fuelCapacity` in `ShipParse.ts`.
+ */
+export function computeOutfitFuelCapacity(
+    hull: FuelCapacityHull | undefined,
+    outfits: Iterable<readonly [FuelCapacityOutfit | undefined, number]>,
+    options?: {
+        readonly fallbackShipId?: string;
+        /**
+         * Enforce hull `freeMass` and outfit `max` bounds against untrusted
+         * client outfit lists (e.g. Story Co-op requests). Server-authoritative
+         * Arena inventories are already validated on purchase.
+         */
+        readonly enforceMassAndMax?: boolean;
+    },
+): number {
+    const baseCapacity = effectiveFuelCapacity(hull, undefined, options?.fallbackShipId);
+    const entries: Array<readonly [FuelCapacityOutfit, number]> = [];
+    for (const [outfit, rawCount] of outfits) {
+        if (!outfit || !Number.isFinite(rawCount) || rawCount <= 0) {
+            continue;
+        }
+        const floored = Math.floor(rawCount);
+        if (floored > 0) {
+            entries.push([outfit, floored]);
+        }
+    }
+    let energyDelta = 0;
+    if (options?.enforceMassAndMax) {
+        const baseFreeMass = Math.max(0, hull?.physics?.freeMass ?? 0);
+        const maxCargoExpansion = Math.max(0, hull?.cargoCapacity ?? hull?.physics?.freeCargo ?? 0);
+        let expandedMass = 0;
+        for (const [outfit, rawCount] of entries) {
+            const freeMass = outfit.physics?.freeMass ?? 0;
+            if (!(freeMass < 0)) continue;
+            const builtIn = Math.max(0, Math.floor((outfit.id ? hull?.outfits?.[outfit.id] : 0) ?? 0));
+            const maxAllowed = (outfit.max ?? 0) > 0
+                ? Math.max(outfit.max!, builtIn)
+                : Math.max(100, builtIn);
+            expandedMass += Math.abs(freeMass) * Math.min(rawCount, maxAllowed);
+        }
+        let remainingFreeMass = baseFreeMass + Math.min(maxCargoExpansion, expandedMass);
+        for (const [outfit, rawCount] of entries) {
+            const builtIn = Math.max(0, Math.floor((outfit.id ? hull?.outfits?.[outfit.id] : 0) ?? 0));
+            const maxAllowed = (outfit.max ?? 0) > 0
+                ? Math.max(outfit.max!, builtIn)
+                : Math.max(100, builtIn);
+            let effectiveCount = Math.min(rawCount, maxAllowed);
+            const outfitMass = outfit.physics?.freeMass ?? 0;
+            if (outfitMass > 0 && effectiveCount > builtIn) {
+                const extraRequested = effectiveCount - builtIn;
+                const extraAffordable = Math.max(0, Math.floor(remainingFreeMass / outfitMass));
+                const extraGranted = Math.min(extraRequested, extraAffordable);
+                remainingFreeMass -= extraGranted * outfitMass;
+                effectiveCount = builtIn + extraGranted;
+            }
+            const energyBonus = outfit.physics?.energy;
+            if (typeof energyBonus === 'number' && Number.isFinite(energyBonus)) {
+                energyDelta += energyBonus * effectiveCount;
+            }
+        }
+    } else {
+        for (const [outfit, rawCount] of entries) {
+            const count = (outfit.id?.startsWith('conquest:') && (outfit.max ?? 0) > 0)
+                ? Math.min(rawCount, outfit.max!)
+                : rawCount;
+            const energyBonus = outfit.physics?.energy;
+            if (typeof energyBonus === 'number' && Number.isFinite(energyBonus)) {
+                energyDelta += energyBonus * count;
+            }
+        }
+    }
+    return Math.max(baseCapacity, baseCapacity + energyDelta);
 }
 
 /**
