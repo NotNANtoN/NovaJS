@@ -1352,4 +1352,163 @@ describe('player death', () => {
         expect(CONQUEST_ESCAPE_POD_INSURED_MESSAGE).not.toContain('Sol Port Authority');
         expect(CONQUEST_ESCAPE_POD_UNINSURED_MESSAGE).not.toContain('Sol Port Authority');
     });
+
+    it('restores escape-pod recovery fuel to effective capacity including stock energy outfits and 0-capacity Vell-os fallback', async () => {
+        const gameData = new MockGameData();
+        const t1Strength = {
+            ...getDefaultOutfitData(),
+            id: 'nova:336',
+            name: 'Vell-os T1 Strength',
+            physics: { freeMass: 0, energy: 250 },
+        };
+        const shuttleWithTank = {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            name: 'Shuttle',
+            fuelCapacity: 300,
+            outfits: { 'nova:336': 1 },
+            physics: { ...getDefaultShipData().physics, energy: 300, freeMass: 20, shield: 100, armor: 100 },
+        };
+        const deadHull = {
+            ...getDefaultShipData(),
+            id: 'nova:175',
+            name: 'Vell-os Javelin',
+            fuelCapacity: 600,
+            outfits: {},
+            physics: { ...getDefaultShipData().physics, energy: 600, shield: 200, armor: 1 },
+        };
+        const zeroCapVellosArrow = {
+            ...getDefaultShipData(),
+            id: 'nova:174',
+            name: 'Vell-os Arrow',
+            fuelCapacity: 0,
+            outfits: {},
+            physics: { ...getDefaultShipData().physics, energy: 0, shield: 200, armor: 1 },
+        };
+        const escapePod = {
+            ...getDefaultOutfitData(),
+            id: 'nova:188',
+            name: 'Escape Pod',
+            isEscapePod: true,
+            physics: { freeMass: 1 },
+        };
+        gameData.data.Outfit.map.set(t1Strength.id, t1Strength);
+        gameData.data.Outfit.map.set(escapePod.id, escapePod);
+        gameData.data.Ship.map.set(shuttleWithTank.id, shuttleWithTank);
+        gameData.data.Ship.map.set(deadHull.id, deadHull);
+        gameData.data.Ship.map.set(zeroCapVellosArrow.id, zeroCapVellosArrow);
+        // Warm Outfit/Ship caches as server world does
+        await gameData.data.Outfit.get(t1Strength.id);
+        await gameData.data.Outfit.get(escapePod.id);
+        await gameData.data.Ship.get(shuttleWithTank.id);
+        await gameData.data.Ship.get(zeroCapVellosArrow.id);
+
+        // 1) Stock energy outfit on recovery hull (300 base + 250 outfit -> 550 fuel in both PlayerState and CombatAuthority)
+        const initialState = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa_mega' as const,
+            shipId: deadHull.id,
+            fuel: 100,
+        };
+        const ledger = new CombatLedger(
+            { get: async () => structuredClone(initialState), saveCombatResources: () => 1 } as unknown as PlayerStorePort,
+            gameData,
+        );
+        const authority = await ledger.get('pod-stock-energy', 'ffa_mega');
+
+        const world = new World('pod-stock-energy-test');
+        const time = { time: 10_000, delta_ms: 16, delta_s: 0.016, frame: 0 };
+        world.resources.set(TimeResource, time);
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(GameDataResource, gameData);
+        await world.addPlugin(DeltaPlugin);
+        await world.addPlugin(DeathPlugin);
+
+        const player = new Entity('pod-stock-energy')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(MultiplayerData, { owner: 'pod-stock-energy' })
+            .addComponent(PlayerStateComponent, initialState)
+            .addComponent(CombatAuthorityComponent, authority)
+            .addComponent(ShipComponent, { id: deadHull.id })
+            .addComponent(ShipDataComponent, deadHull)
+            .addComponent(OutfitsStateComponent, new Map())
+            .addComponent(MovementStateComponent, {
+                accelerating: 0,
+                position: new Position(0, 0),
+                rotation: new Angle(0),
+                turnBack: false,
+                turning: 0,
+                turnTo: new Angle(0),
+                velocity: new Vector(0, 0),
+            })
+            .addComponent(ShieldComponent, new Stat({ current: 0, recharge: 0, max: 200 }))
+            .addComponent(ArmorComponent, new Stat({ current: 0, recharge: 0, max: 1 }))
+            .addComponent(DisabledComponent, true)
+            .addComponent(DestructionStartedComponent, true);
+        world.entities.set('pod-stock-energy', player);
+
+        world.emitNow(DeathEvent, time, ['pod-stock-energy']);
+        world.step();
+        const death = player.components.get(PlayerDeathComponent)!;
+        time.time = death.respawnAt!;
+        world.step();
+
+        expect(initialState.shipId).toBe(shuttleWithTank.id);
+        expect(initialState.fuel).toBe(550);
+        expect(authority.balance.fuel).toBe(550);
+
+        // 2) Insured Arena tier-drop from Javelin (nova:175) -> 0-capacity Vell-os Arrow (nova:174) falls back to 500 fuel
+        const arrowState = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa_mega' as const,
+            shipId: deadHull.id,
+            fuel: 50,
+            installedOutfits: { 'nova:188': 1 },
+        };
+        const arrowLedger = new CombatLedger(
+            { get: async () => structuredClone(arrowState), saveCombatResources: () => 1 } as unknown as PlayerStorePort,
+            gameData,
+        );
+        const arrowAuth = await arrowLedger.get('pod-vellos-fallback', 'ffa_mega');
+        const arrowWorld = new World('pod-vellos-fallback-test');
+        const arrowTime = { time: 20_000, delta_ms: 16, delta_s: 0.016, frame: 0 };
+        arrowWorld.resources.set(TimeResource, arrowTime);
+        arrowWorld.resources.set(PlatformResource, 'node');
+        arrowWorld.resources.set(GameDataResource, gameData);
+        await arrowWorld.addPlugin(DeltaPlugin);
+        await arrowWorld.addPlugin(DeathPlugin);
+
+        const arrowPlayer = new Entity('pod-vellos-fallback')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(MultiplayerData, { owner: 'pod-vellos-fallback' })
+            .addComponent(PlayerStateComponent, arrowState)
+            .addComponent(CombatAuthorityComponent, arrowAuth)
+            .addComponent(ShipComponent, { id: deadHull.id })
+            .addComponent(ShipDataComponent, deadHull)
+            .addComponent(OutfitsStateComponent, new Map([['nova:188', { count: 1 }]]))
+            .addComponent(MovementStateComponent, {
+                accelerating: 0,
+                position: new Position(0, 0),
+                rotation: new Angle(0),
+                turnBack: false,
+                turning: 0,
+                turnTo: new Angle(0),
+                velocity: new Vector(0, 0),
+            })
+            .addComponent(ShieldComponent, new Stat({ current: 0, recharge: 0, max: 200 }))
+            .addComponent(ArmorComponent, new Stat({ current: 0, recharge: 0, max: 1 }))
+            .addComponent(DisabledComponent, true)
+            .addComponent(DestructionStartedComponent, true);
+        arrowWorld.entities.set('pod-vellos-fallback', arrowPlayer);
+
+        arrowWorld.emitNow(DeathEvent, arrowTime, ['pod-vellos-fallback']);
+        arrowWorld.step();
+        const arrowDeath = arrowPlayer.components.get(PlayerDeathComponent)!;
+        arrowTime.time = arrowDeath.respawnAt!;
+        arrowWorld.step();
+
+        expect(arrowState.shipId).toBe(zeroCapVellosArrow.id);
+        expect(arrowState.fuel).toBe(500);
+        expect(arrowAuth.balance.fuel).toBe(500);
+    });
 });

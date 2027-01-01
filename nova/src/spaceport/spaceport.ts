@@ -40,6 +40,7 @@ import {
     effectiveFuelCapacity,
     FUEL_FULL_EPSILON,
     FUEL_PRICE_PER_JUMP,
+    type FuelCapacityOutfit,
     isInhabitedStellar,
     refuelsOnLanding,
 } from '../nova_plugin/fuel';
@@ -809,12 +810,34 @@ export class Spaceport extends Menu<Entity> {
         }
         const outfits = ship.components.get(OutfitsStateComponent);
         if (shipData && outfits?.size) {
-            const cachedOutfits: Array<readonly [import('novadatainterface/OutfitData').OutfitData | undefined, number]> = [];
+            const cachedOutfits: Array<readonly [FuelCapacityOutfit | undefined, number]> = [];
             for (const [id, entry] of outfits) {
                 if (entry.count <= 0) continue;
                 cachedOutfits.push([this.gameData.data.Outfit.getCached?.(id), entry.count]);
             }
             return computeOutfitFuelCapacity(shipData, cachedOutfits, { fallbackShipId: shipId });
+        }
+        return effectiveFuelCapacity(shipData, undefined, shipId);
+    }
+
+    private async resolveShipFuelCapacity(ship: Entity): Promise<number> {
+        const state = ship.components.get(PlayerStateComponent);
+        const shipData = ship.components.get(ShipDataComponent);
+        const shipPhysics = ship.components.get(ShipPhysicsComponent);
+        const shipId = ship.components.get(ShipComponent)?.id ?? state?.shipId;
+        if (shipPhysics) {
+            return effectiveFuelCapacity(shipData, shipPhysics, shipId);
+        }
+        const outfits = ship.components.get(OutfitsStateComponent);
+        if (shipData && outfits?.size) {
+            const entries = [...outfits.entries()].filter(([, entry]) => entry.count > 0);
+            const loadedOutfits: Array<readonly [FuelCapacityOutfit | undefined, number]> =
+                await Promise.all(entries.map(async ([id, entry]) => {
+                    const cached = this.gameData.data.Outfit.getCached?.(id);
+                    const outfit = cached ?? await this.gameData.data.Outfit.get(id).catch(() => undefined);
+                    return [outfit, entry.count] as const;
+                }));
+            return computeOutfitFuelCapacity(shipData, loadedOutfits, { fallbackShipId: shipId });
         }
         return effectiveFuelCapacity(shipData, undefined, shipId);
     }
@@ -874,7 +897,7 @@ export class Spaceport extends Menu<Entity> {
     private async recharge(ship: Entity = this.input, buyer = 'Recharged'): Promise<void> {
         if (this.combatBusy) return;
         const state = ship.components.get(PlayerStateComponent);
-        const capacity = this.effectiveShipFuelCapacity(ship);
+        const capacity = await this.resolveShipFuelCapacity(ship);
         if (!state || capacity <= 0 || !this.data
             || !refuelsOnLanding(this.data)) {
             return;
@@ -1488,6 +1511,9 @@ export class Spaceport extends Menu<Entity> {
             // Retail's Auto-recharger buys the recharge on landing, so this
             // belongs to a landing and not to building the screen: build() runs
             // when the planet loads, when there is no ship to refuel.
+            if (!input.components.has(ShipPhysicsComponent)) {
+                await this.resolveShipFuelCapacity(input);
+            }
             await this.autoRecharge(input);
             this.updateRechargeState(input);
             this.onUpdateShip?.(input);

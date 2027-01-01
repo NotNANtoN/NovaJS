@@ -446,4 +446,104 @@ describe('spaceportButtonColumn', () => {
             spaceport.destroy();
         }
     });
+
+    it('resolves uncached energy outfits asynchronously during Spaceport landing/autoRecharge when ShipPhysicsComponent is absent', async () => {
+        const PIXI = await import('pixi.js');
+        const { EMPTY } = await import('rxjs');
+        const { MockGameData } = await import('novadatainterface/MockGameData');
+        const { getDefaultOutfitData } = await import('novadatainterface/OutfitData');
+        const { getDefaultPlanetData } = await import('novadatainterface/PlanetData');
+        const { getDefaultShipData, getDefaultShipPhysics } = await import('novadatainterface/ShipData');
+        const { Entity } = await import('nova_ecs/entity');
+        const { OutfitsStateComponent } = await import('../nova_plugin/outfit_plugin');
+        const { createInitialPlayerState, PlayerStateComponent } = await import('../nova_plugin/player_state');
+        const { ShipComponent, ShipDataComponent } = await import('../nova_plugin/ship_plugin');
+        const { Spaceport } = await import('./spaceport');
+
+        const gameData = new MockGameData();
+        (gameData as any).spriteFromPict = () => new PIXI.Sprite(PIXI.Texture.EMPTY);
+        (gameData as any).spriteFromPictAsync = async () => new PIXI.Sprite(PIXI.Texture.EMPTY);
+        (gameData as any).textureFromPict = () => PIXI.Texture.EMPTY;
+        (gameData as any).textureFromPictAsync = async () => PIXI.Texture.EMPTY;
+
+        const planet = {
+            ...getDefaultPlanetData(),
+            id: 'nova:128',
+            name: 'Earth',
+            inhabited: true,
+            canLand: true,
+            techLevel: 10,
+        };
+        const javelin = {
+            ...getDefaultShipData(),
+            id: 'nova:175',
+            name: 'Vell-os Javelin',
+            fuelCapacity: 600,
+            physics: { ...getDefaultShipPhysics(), energy: 600, freeMass: 50 },
+        };
+        const autoRecharger = {
+            ...getDefaultOutfitData(),
+            id: 'nova:194',
+            name: 'Auto-recharger',
+            isAutoRecharger: true,
+            physics: { freeMass: 0 },
+        };
+        const clarity = {
+            ...getDefaultOutfitData(),
+            id: 'conquest:vellos_shield_clarity',
+            name: 'Conclave Clarity Focus',
+            max: 4,
+            physics: { freeMass: 5, energy: 100 },
+        };
+        gameData.data.Planet.map.set(planet.id, planet);
+        gameData.data.Ship.map.set(javelin.id, javelin);
+        gameData.data.Outfit.map.set(autoRecharger.id, autoRecharger);
+        gameData.data.Outfit.map.set(clarity.id, clarity);
+
+        // Simulate a cold browser Outfit cache: getCached returns undefined until Outfit.get(id) resolves.
+        const warmedCache = new Map<string, ReturnType<typeof getDefaultOutfitData>>();
+        const origGet = gameData.data.Outfit.get.bind(gameData.data.Outfit);
+        gameData.data.Outfit.getCached = (id: string) => warmedCache.get(id);
+        gameData.data.Outfit.get = async (id: string) => {
+            const loaded = await origGet(id);
+            warmedCache.set(id, loaded);
+            return loaded;
+        };
+
+        const spaceport = new Spaceport(gameData as any, planet, EMPTY, false);
+        await spaceport.buildPromise;
+        (spaceport as any).presentServiceMissionOffers = async () => {};
+
+        const state = createInitialPlayerState();
+        state.gameMode = 'story';
+        state.shipId = javelin.id;
+        state.fuel = 600;
+        state.credits = 5_000;
+
+        // Intentionally NO ShipPhysicsComponent, and Auto-recharger appears BEFORE the uncached energy outfit!
+        const ship = new Entity('javelin-cold-cache')
+            .addComponent(PlayerStateComponent, state)
+            .addComponent(ShipComponent, { id: javelin.id })
+            .addComponent(ShipDataComponent, javelin)
+            .addComponent(OutfitsStateComponent, new Map([
+                [autoRecharger.id, { count: 1 }],
+                [clarity.id, { count: 3 }],
+            ]));
+
+        // Warm via show() (or direct autoRecharge with cold cache): autoRecharge MUST resolve clarity asynchronously
+        // and fill fuel from 600 -> 900 (NOT stop at raw 600!).
+        (spaceport as any).setInput(ship);
+        await (spaceport as any).autoRecharge(ship);
+        expect(state.fuel).toBe(900);
+        expect(state.credits).toBe(4_700);
+        expect(warmedCache.has(clarity.id)).toBeTrue();
+        expect((spaceport as any).serviceButtons.recharge.state).toBe('grey');
+
+        // Verify sync updateRechargeState uses the warmed cache when fuel drops back to 600 without ShipPhysicsComponent.
+        state.fuel = 600;
+        (spaceport as any).updateRechargeState(ship);
+        expect((spaceport as any).serviceButtons.recharge.state).toBe('normal');
+
+        spaceport.destroy();
+    });
 });

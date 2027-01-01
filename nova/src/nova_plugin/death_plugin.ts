@@ -55,6 +55,10 @@ import { framesToMilliseconds } from 'novaparse/src/parsers/Constants';
 import { DestructionStartedComponent } from './destruction_state';
 import { isVellosPersistentLicenseId, VELLOS_MATTER_SIEVE_ID } from './vellos_disciplines';
 import {
+    computeOutfitFuelCapacity,
+    effectiveFuelCapacity,
+} from './fuel';
+import {
     BASIC_ESCAPE_POD_SHIP_ID,
     ESCAPE_POD_RETAIL_MESSAGE,
     findEscapePodOutfit,
@@ -1197,8 +1201,22 @@ function resolvePlayerRespawn(
                             .filter(([id, val]) => isVellosPersistentLicenseId(id) && val.count > 0)
                         : []))
                 : [];
+            const resolvedDefaultOutfits = defaultOutfits as Array<NonNullable<
+                (typeof defaultOutfits)[number]
+            >>;
+            const physics = applyOutfitPhysics(
+                recoveryHull.physics,
+                resolvedDefaultOutfits,
+            );
+            const recoveryFuelCap = Math.max(
+                effectiveFuelCapacity(recoveryHull, physics, recoveryHull.id),
+                computeOutfitFuelCapacity(recoveryHull, resolvedDefaultOutfits, {
+                    fallbackShipId: recoveryHull.id,
+                }),
+            );
             const recovery = recoverPilotAfterEscapePod(
                 playerState, recoveryHull);
+            recovery.playerState.fuel = recoveryFuelCap;
             const fleetCap = computeFleetCargoCapacitySync(
                 recoveryHull,
                 Object.entries(recoveryHull.outfits),
@@ -1224,7 +1242,7 @@ function resolvePlayerRespawn(
             playerState.activeMissions =
                 recovery.playerState.activeMissions;
             if (authority && !authority.retired) {
-                authority.replaceHull(recoveryHull, recovery.playerState);
+                authority.replaceHull(recoveryHull, recovery.playerState, recoveryFuelCap);
             }
             const owner = entity.components.get(MultiplayerData)?.owner;
             if (owner && owner !== 'server') {
@@ -1236,12 +1254,6 @@ function resolvePlayerRespawn(
                 );
             }
 
-            const physics = applyOutfitPhysics(
-                recoveryHull.physics,
-                defaultOutfits as Array<NonNullable<
-                    (typeof defaultOutfits)[number]
-                >>,
-            );
             markShipOutfitsHull(entity, recovery.playerState.shipId);
             entity.components.set(ShipComponent, {
                 id: recovery.playerState.shipId,

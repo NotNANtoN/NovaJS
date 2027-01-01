@@ -1138,6 +1138,7 @@ export class CombatAuthority {
     replaceHull(
         hull: { id: string; fuelCapacity: number; outfits: Record<string, number> },
         nextState: Pick<PlayerState, 'cargoCapacity' | 'holds' | 'fuel' | 'activeMissions'>,
+        effectiveFuelCap?: number,
     ): void {
         if (this.retired) return;
         const preservedVellos = isArenaMode(this.state)
@@ -1146,7 +1147,8 @@ export class CombatAuthority {
             )
             : [];
         this.balance.shipId = hull.id;
-        this.balance.fuel = Math.max(0, nextState.fuel ?? effectiveFuelCapacity(hull, undefined, hull.id));
+        const resolvedFuelCap = effectiveFuelCap ?? effectiveFuelCapacity(hull, undefined, hull.id);
+        this.balance.fuel = Math.max(0, nextState.fuel ?? resolvedFuelCap);
         resetAmmoToHullDefaults(this.balance, hull);
         this.resetInstalledOutfits(hull.outfits);
         for (const [id, count] of preservedVellos) {
@@ -1595,17 +1597,25 @@ export class CombatLedger {
         } else if (isArenaMode(state) || (state.escorts && state.escorts.length > 0)) {
             state.cargoCapacity = await this.loadCargoCapacity(hull, Object.entries(hull.outfits), state.escorts);
         }
-        const initFuelOutfits: Array<[string, number]> = matchingStoredOutfits !== undefined
-            ? [...matchingStoredOutfits]
-            : Object.entries(hull.outfits);
-        const initFuelCap = await this.loadEffectiveFuelCapacity(
-            hull,
-            initFuelOutfits,
-            !isArenaMode(state),
-        );
-        const balance: CombatResources = saved && CombatResourcesCodec.is(saved)
-            ? copyCombatResources(saved)
-            : { shipId: state.shipId, fuel: clampFuel(state.fuel ?? initFuelCap, initFuelCap), ammo: {}, revision: 0 };
+        let balance: CombatResources;
+        if (saved && CombatResourcesCodec.is(saved)) {
+            balance = copyCombatResources(saved);
+        } else {
+            const initFuelOutfits: Array<[string, number]> = matchingStoredOutfits !== undefined
+                ? [...matchingStoredOutfits]
+                : Object.entries(hull.outfits);
+            const initFuelCap = await this.loadEffectiveFuelCapacity(
+                hull,
+                initFuelOutfits,
+                !isArenaMode(state),
+            );
+            balance = {
+                shipId: state.shipId,
+                fuel: clampFuel(state.fuel ?? initFuelCap, initFuelCap),
+                ammo: {},
+                revision: 0,
+            };
+        }
         for (const id of ammoIds) {
             if (balance.ammo[id] === undefined) balance.ammo[id] = saved ? 0 : Math.max(0, Math.floor(stock.get(id)?.count ?? 0));
         }
@@ -1860,6 +1870,11 @@ export class CombatLedger {
         const outfitIdsToPreload = new Set<string>();
         for (const id of authority.installedOutfits.keys()) {
             if (!preloadedOutfits.has(id)) outfitIdsToPreload.add(id);
+        }
+        for (const [ammoId, ammoCount] of Object.entries(authority.balance.ammo)) {
+            if (ammoCount > 0 && !preloadedOutfits.has(ammoId)) {
+                outfitIdsToPreload.add(ammoId);
+            }
         }
         if (!conquest && sanitizedOutfits !== undefined) {
             for (const id of inventory.keys()) {
@@ -2448,6 +2463,15 @@ export class CombatLedger {
                     authority.maxShield = outfitHealthCaps.shield;
                     authority.maxArmor = outfitHealthCaps.armor;
                     authority.maxIonization = outfitHealthCaps.ionization;
+                }
+                if (conquest || sanitizedOutfits !== undefined) {
+                    const closeFuelCap = this.computeEffectiveFuelCapacitySync(
+                        hull,
+                        conquest ? authority.authoritativeOutfitEntries() : inventory.entries(),
+                        preloadedOutfits,
+                        !conquest && sanitizedOutfits !== undefined,
+                    );
+                    authority.balance.fuel = clampFuel(authority.balance.fuel, closeFuelCap);
                 }
                 authority.clearLandingState();
                 break;

@@ -3102,7 +3102,19 @@ describe('authoritative combat resources', () => {
             state: storyState,
             revision: storyState.combatResources!.revision,
         });
+        applyCombatReceipt(storyState, storyRefuel);
         expect(storyRefuel.balance.fuel).toBe(500);
         expect(storyRefuel.credits).toBe(9_800);
+
+        // Departing (action: 'close') in Story Co-op after selling Fuel Tanks MUST clamp balance.fuel back to base 300!
+        const storyCloseAfterSell = await storyLedger.transact('story-fuel-pilot', {
+            action: 'close',
+            planet: earth.id,
+            outfits: [],
+            state: storyState,
+            revision: storyState.combatResources!.revision,
+        });
+        applyCombatReceipt(storyState, storyCloseAfterSell);
+        expect(storyCloseAfterSell.balance.fuel).toBe(300);
     });
 });
