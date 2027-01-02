@@ -147,14 +147,7 @@ export const ConquestMatchSystem = new System({
             jump,
             cloak,
         ] of ships) {
-            if (
-                disabled
-                || destruction
-                || playerDeath
-                || jump?.phase === 'departing'
-                || jump?.phase === 'arriving'
-                || (cloak?.cloaked && (cloak.alpha ?? 1) < 0.5)
-            ) {
+            if (destruction || playerDeath) {
                 continue;
             }
             let faction: ConquestFaction | undefined;
@@ -170,6 +163,7 @@ export const ConquestMatchSystem = new System({
                         name: playerState.pilotName || 'Captain',
                         faction,
                         tier: estimateHullCombatTier(shipComp?.id),
+                        shipId: shipComp?.id,
                         systemId,
                         isBot: false,
                     });
@@ -183,12 +177,20 @@ export const ConquestMatchSystem = new System({
                         name: conquestBot.callsign,
                         faction,
                         tier: estimateHullCombatTier(shipComp?.id, conquestBot.tier),
+                        shipId: shipComp?.id ?? conquestBot.shipId,
                         systemId,
                         isBot: true,
                     });
                 }
             }
-            if (!faction || isFfa) {
+            if (
+                !faction
+                || isFfa
+                || disabled
+                || jump?.phase === 'departing'
+                || jump?.phase === 'arriving'
+                || (cloak?.cloaked && (cloak.alpha ?? 1) < 0.5)
+            ) {
                 continue;
             }
             const dx = mov.position.x - captureCenter.x;
@@ -311,7 +313,7 @@ export const ConquestMatchSystem = new System({
 
         // 3. Tick global war tickets, Victory trigger & Auto-Reset loop
         const matchTick = controller.tickMatch(time.time);
-        if (isFfa && shouldSyncPilots && controller.refreshTopPilots()) {
+        if (shouldSyncPilots && controller.refreshTopPilots()) {
             forceBroadcast = true;
         }
         if (matchTick.victoryTriggered) {

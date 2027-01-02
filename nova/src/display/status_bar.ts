@@ -2512,11 +2512,15 @@ const UpdateStatusBarAuxAndConsole = new System({
             ?? (resolvedSystemId && CONQUEST_SYSTEM_LABELS[resolvedSystemId])
             ?? resolvedSystemId;
 
+        const totalContenders = Math.max(
+            topPilots.length,
+            worldState?.totalContenders ?? 0,
+        );
         const auxContent = formatAuxTacticalPanel({
             mode,
             matchNumber: worldState?.matchNumber,
             playerRank: selfIdx >= 0 ? selfIdx + 1 : undefined,
-            totalContenders: topPilots.length > 0 ? topPilots.length : undefined,
+            totalContenders: totalContenders > 0 ? totalContenders : undefined,
             leaderName: topPilots[0]?.name,
             kills: playerState?.kills ?? 0,
             combatLadder: statusBar.getCombatLadder(),

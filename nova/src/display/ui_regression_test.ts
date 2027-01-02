@@ -1149,6 +1149,7 @@ describe('Cross-track modal, landing, click-through, and Victory HUD integration
                 federationRoster: [],
                 auroranRoster: [],
                 ffaLeaderboard: [],
+                totalContenders: 0,
             };
 
             hud.update(victorySnapshot, 194, 1_000);

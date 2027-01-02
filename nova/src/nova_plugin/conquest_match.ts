@@ -57,7 +57,7 @@ export const CONQUEST_CAPTURE_WAR_SCORE = 100;
 export const CONQUEST_CAPTURE_TEAM_CREDIT_BONUS = 25_000;
 export const CONQUEST_VICTORY_RESET_DELAY_MS = 18_000;
 export const CONQUEST_STATE_BROADCAST_INTERVAL_MS = 250;
-const MAX_SCOREBOARD_PILOTS = 12;
+const MAX_SCOREBOARD_PILOTS = 32;
 
 export const ConquestSectorStateCodec = t.type({
     systemId: t.string,
@@ -87,6 +87,7 @@ export const ConquestPilotStatCodec = t.intersection([
     }),
     t.partial({
         aiModel: ConquestBotAiModelCodec,
+        shipId: t.string,
     }),
 ]);
 export type ConquestPilotStat = t.TypeOf<typeof ConquestPilotStatCodec>;
@@ -121,6 +122,7 @@ export const ConquestWorldStateCodec = t.intersection([
         lastAlert: t.string,
         lastAlertAt: t.number,
         marketPorts: t.array(MarketPortSnapshotCodec),
+        totalContenders: t.number,
     }),
 ]);
 export type ConquestWorldState = t.TypeOf<typeof ConquestWorldStateCodec>;
@@ -210,6 +212,7 @@ export function createInitialConquestWorldState(
         auroranScore: 0,
         sectors: createInitialConquestSectors(ruleset),
         topPilots: [],
+        totalContenders: 0,
         updatedAt: now,
     };
 }
@@ -411,6 +414,8 @@ export interface ConquestRosterBot {
     carriedCargo?: ConquestBotCargoEntry[];
     docked?: ConquestDockedBotState;
     entityUuid?: string;
+    /** Last live entity UUID before docking (in-memory only, for in-flight missile kill attribution). */
+    lastEntityUuid?: string;
     initialLaunchSlot?: number;
     transferredAt?: number;
     transferElapsedMs?: number;
@@ -725,6 +730,24 @@ export class ConquestMatchController {
     }
 
     /**
+     * Resolves a roster bot by its current `entityUuid` or just-docked
+     * `lastEntityUuid` so in-flight missiles landing right after docking still
+     * attribute kill & bounty credit cleanly.
+     */
+    findRosterBotByEntityUuid(entityUuid: string | undefined): ConquestRosterBot | undefined {
+        if (!entityUuid) return undefined;
+        for (const bot of this.roster.values()) {
+            if (bot.entityUuid === entityUuid) {
+                return bot;
+            }
+            if (bot.docked !== undefined && bot.lastEntityUuid === entityUuid) {
+                return bot;
+            }
+        }
+        return undefined;
+    }
+
+    /**
      * Decrements respawn/resume cooldowns (`respawnRemainingMs`) for dead bots
      * whose `homeSystem === systemId` AND hibernated/restored bots (`pendingResume`)
      * whose `currentSystem === systemId` using local room `dtSeconds`.
@@ -866,11 +889,22 @@ export class ConquestMatchController {
         bot.pendingResume = false;
         bot.currentSystem = systemId;
         bot.entityUuid = entityUuid;
+        bot.lastEntityUuid = entityUuid;
         bot.transferredAt = undefined;
         bot.transferElapsedMs = undefined;
         bot.respawnRemainingMs = undefined;
         bot.docked = undefined;
         if (shipId !== undefined) bot.shipId = shipId;
+        const stat = this.pilotStats.get(botId);
+        if (stat) {
+            stat.tier = bot.tier;
+            stat.systemId = systemId;
+            if (bot.shipId !== undefined) stat.shipId = bot.shipId;
+            if (bot.aiModel !== undefined) stat.aiModel = bot.aiModel;
+            if (this.refreshTopPilots()) {
+                this.version++;
+            }
+        }
     }
 
     dockRosterBot(
@@ -890,6 +924,7 @@ export class ConquestMatchController {
         }
         bot.alive = true;
         bot.spawnedInWorld = false;
+        bot.lastEntityUuid = entityUuid;
         bot.entityUuid = undefined;
         bot.transferredAt = undefined;
         bot.transferElapsedMs = undefined;
@@ -909,6 +944,16 @@ export class ConquestMatchController {
             : undefined;
         bot.carriedCargo = docked.botState.carriedCargo?.map(c => ({ ...c }));
         bot.docked = docked;
+        const stat = this.pilotStats.get(botId);
+        if (stat) {
+            stat.tier = bot.tier;
+            stat.systemId = docked.systemId;
+            if (bot.shipId !== undefined) stat.shipId = bot.shipId;
+            if (this.refreshTopPilots()) {
+                this.state.updatedAt = docked.dockedAt;
+                this.version++;
+            }
+        }
         return true;
     }
 
@@ -1051,6 +1096,7 @@ export class ConquestMatchController {
         bot.spawnedInWorld = false;
         bot.pendingResume = false;
         bot.entityUuid = undefined;
+        bot.lastEntityUuid = undefined;
         bot.transferredAt = undefined;
         bot.transferElapsedMs = undefined;
         bot.docked = undefined;
@@ -1107,6 +1153,17 @@ export class ConquestMatchController {
         if (stat) {
             stat.tier = bot.tier;
             stat.systemId = bot.homeSystem;
+            if (bot.shipId !== undefined) {
+                stat.shipId = bot.shipId;
+            } else if (bot.tier === 0) {
+                stat.shipId = CONQUEST_STARTING_SHIP_ID;
+            } else {
+                delete stat.shipId;
+            }
+            if (this.refreshTopPilots()) {
+                this.state.updatedAt = now;
+                this.version++;
+            }
         }
     }
 
@@ -1134,12 +1191,19 @@ export class ConquestMatchController {
         bot.tier = tier;
         bot.gatheredCredits = gatheredCredits;
         bot.entityUuid = entityUuid;
+        bot.lastEntityUuid = entityUuid;
         if (ownedOutfits) bot.ownedOutfits = { ...ownedOutfits };
         if (shipId !== undefined) bot.shipId = shipId;
         if (carriedCargo !== undefined) {
             bot.carriedCargo = carriedCargo.length > 0
                 ? carriedCargo.map(c => ({ ...c }))
                 : undefined;
+        }
+        const stat = this.pilotStats.get(botId);
+        if (stat) {
+            stat.tier = bot.tier;
+            stat.systemId = systemId;
+            if (bot.shipId !== undefined) stat.shipId = bot.shipId;
         }
     }
 
@@ -1157,6 +1221,7 @@ export class ConquestMatchController {
             bot.alive = false;
             bot.spawnedInWorld = false;
             bot.entityUuid = undefined;
+            bot.lastEntityUuid = undefined;
             bot.transferredAt = undefined;
             bot.transferElapsedMs = undefined;
             bot.docked = undefined;
@@ -1297,6 +1362,20 @@ export class ConquestMatchController {
         for (const stat of snapshot.pilotStats) {
             this.pilotStats.set(stat.id, { ...stat });
         }
+        // Reconcile restored roster bots & leaderboard entries so kills, tier, and shipId never drift.
+        for (const rb of this.roster.values()) {
+            const stat = this.pilotStats.get(rb.botId);
+            if (!stat) continue;
+            const reconciledKills = Math.max(rb.kills, stat.kills);
+            rb.kills = reconciledKills;
+            stat.kills = reconciledKills;
+            if (!rb.alive && !rb.pendingResume) {
+                stat.tier = rb.tier;
+                stat.shipId = rb.shipId ?? CONQUEST_STARTING_SHIP_ID;
+            } else if (!stat.shipId) {
+                stat.shipId = rb.shipId ?? (rb.tier === 0 ? CONQUEST_STARTING_SHIP_ID : undefined);
+            }
+        }
         const defaultSectors = createInitialConquestSectors(this.ruleset);
         const restoredSectors = defaultSectors.map(def => {
             const match = snapshot.sectors.find(s => s.systemId === def.systemId);
@@ -1419,8 +1498,11 @@ export class ConquestMatchController {
         systemId: string;
         isBot: boolean;
         aiModel?: ConquestBotAiModel;
+        shipId?: string;
     }): ConquestPilotStat {
-        const aiModel = pilot.aiModel ?? (pilot.isBot ? this.roster.get(pilot.id)?.aiModel : undefined);
+        const rosterBot = pilot.isBot ? this.roster.get(pilot.id) : undefined;
+        const aiModel = pilot.aiModel ?? rosterBot?.aiModel;
+        const shipId = pilot.shipId ?? rosterBot?.shipId;
         let entry = this.pilotStats.get(pilot.id);
         if (!entry) {
             entry = {
@@ -1434,6 +1516,7 @@ export class ConquestMatchController {
                 systemId: pilot.systemId,
                 isBot: pilot.isBot,
                 ...(aiModel !== undefined ? { aiModel } : {}),
+                ...(shipId !== undefined ? { shipId } : {}),
             };
             this.pilotStats.set(pilot.id, entry);
         } else {
@@ -1445,8 +1528,43 @@ export class ConquestMatchController {
             if (aiModel !== undefined) {
                 entry.aiModel = aiModel;
             }
+            if (shipId !== undefined) {
+                entry.shipId = shipId;
+            }
         }
         return entry;
+    }
+
+    /**
+     * Immediately updates a pilot's hull/tier/system on the leaderboard (e.g.
+     * human shipyard purchase, flagship swap, or death/respawn) and bumps the
+     * match state version when rankings or metadata changed.
+     */
+    syncPilotShip(params: {
+        id: string;
+        name: string;
+        faction: ConquestFaction;
+        tier: number;
+        shipId?: string;
+        systemId: string;
+        isBot: boolean;
+        now: number;
+    }): boolean {
+        this.upsertPilot({
+            id: params.id,
+            name: params.name,
+            faction: params.faction,
+            tier: params.tier,
+            shipId: params.shipId,
+            systemId: params.systemId,
+            isBot: params.isBot,
+        });
+        if (this.refreshTopPilots()) {
+            this.state.updatedAt = params.now;
+            this.version++;
+            return true;
+        }
+        return false;
     }
 
     recordKill(params: {
@@ -1454,22 +1572,27 @@ export class ConquestMatchController {
         killerName: string;
         killerFaction: ConquestFaction;
         killerTier: number;
+        killerShipId?: string;
         systemId: string;
         isBot: boolean;
         victimTier: number;
         bounty: number;
         now: number;
     }): number {
+        const cleanBounty = Number.isFinite(params.bounty)
+            ? Math.max(0, Math.round(params.bounty))
+            : 0;
         const stat = this.upsertPilot({
             id: params.killerId,
             name: params.killerName,
             faction: params.killerFaction,
             tier: params.killerTier,
+            shipId: params.killerShipId,
             systemId: params.systemId,
             isBot: params.isBot,
         });
         stat.kills += 1;
-        stat.bountyEarned += Math.max(0, Math.round(params.bounty));
+        stat.bountyEarned += cleanBounty;
 
         if (params.isBot) {
             const directRoster = this.roster.get(params.killerId);
@@ -1477,7 +1600,11 @@ export class ConquestMatchController {
                 directRoster.kills += 1;
             } else {
                 for (const rb of this.roster.values()) {
-                    if (rb.entityUuid === params.killerId || rb.callsign === params.killerName) {
+                    if (
+                        rb.entityUuid === params.killerId
+                        || rb.lastEntityUuid === params.killerId
+                        || rb.callsign === params.killerName
+                    ) {
                         rb.kills += 1;
                         break;
                     }
@@ -1486,8 +1613,8 @@ export class ConquestMatchController {
         }
 
         if (isFfaRuleset(this.ruleset)) {
-            if (params.victimTier >= 4 || params.bounty >= 50_000) {
-                this.state.lastAlert = `WHALE DOWN! ${params.killerName} destroyed a Tier ${params.victimTier + 1} warship (+${Math.round(params.bounty).toLocaleString()} cr)!`;
+            if (params.victimTier >= 4 || cleanBounty >= 50_000) {
+                this.state.lastAlert = `WHALE DOWN! ${params.killerName} destroyed a Tier ${params.victimTier + 1} warship (+${cleanBounty.toLocaleString()} cr)!`;
                 this.state.lastAlertAt = params.now;
             }
             this.state.updatedAt = params.now;
@@ -1680,12 +1807,18 @@ export class ConquestMatchController {
             return a.name.localeCompare(b.name);
         });
         const nextTop = sorted.slice(0, MAX_SCOREBOARD_PILOTS).map(p => {
-            const rosterModel = p.isBot ? this.roster.get(p.id)?.aiModel : undefined;
-            const aiModel = rosterModel ?? p.aiModel;
-            return aiModel !== undefined ? { ...p, aiModel } : { ...p };
+            const rosterBot = p.isBot ? this.roster.get(p.id) : undefined;
+            const aiModel = rosterBot?.aiModel ?? p.aiModel;
+            const shipId = p.shipId ?? rosterBot?.shipId;
+            return {
+                ...p,
+                ...(aiModel !== undefined ? { aiModel } : {}),
+                ...(shipId !== undefined ? { shipId } : {}),
+            };
         });
+        const totalContenders = this.pilotStats.size;
         const prev = this.state.topPilots;
-        let changed = prev.length !== nextTop.length;
+        let changed = prev.length !== nextTop.length || this.state.totalContenders !== totalContenders;
         if (!changed) {
             for (let i = 0; i < nextTop.length; i++) {
                 const p = prev[i]!;
@@ -1693,7 +1826,10 @@ export class ConquestMatchController {
                 if (
                     p.id !== n.id
                     || p.name !== n.name
+                    || p.faction !== n.faction
+                    || p.isBot !== n.isBot
                     || p.tier !== n.tier
+                    || p.shipId !== n.shipId
                     || p.kills !== n.kills
                     || p.captures !== n.captures
                     || p.bountyEarned !== n.bountyEarned
@@ -1706,6 +1842,7 @@ export class ConquestMatchController {
             }
         }
         this.state.topPilots = nextTop;
+        this.state.totalContenders = totalContenders;
         return changed;
     }
 
@@ -1720,6 +1857,7 @@ export class ConquestMatchController {
                 capturingRate: Math.round(s.capturingRate * 10) / 10,
             })),
             topPilots: this.state.topPilots.map(p => ({ ...p })),
+            totalContenders: this.pilotStats.size,
             ...(marketPorts.length > 0 ? { marketPorts } : {}),
         };
     }

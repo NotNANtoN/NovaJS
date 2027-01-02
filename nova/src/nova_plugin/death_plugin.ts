@@ -44,6 +44,7 @@ import { OutfitsState } from './outfit_plugin';
 import { PlayerState } from './player_state';
 import {
     PlayerStateComponent,
+    PlayerStoreResource,
 } from './player_state';
 import { CombatAuthorityComponent, noteServerHolds } from './combat_resources';
 import { CollisionVulnerabilityComponent } from './collision_interaction';
@@ -102,11 +103,14 @@ import {
 import { BoardingNoticeComponent } from './boarding_notice';
 import {
     ConquestBotComponent,
+    conquestFactionFromGovt,
+    estimateHullCombatTier,
     isArenaMode,
     isConquestMode,
     isFfaMegaMode,
     playerConquestFaction,
 } from './conquest_config';
+import { ConquestMatchControllerResource } from './conquest_match';
 import { MEGA_STAR_KEEPOUT_RADIUS, megaSystemPlanetOrbitPosition } from './mega_system_layout';
 import { RealmModeResource } from './realm';
 import { SystemIdResource } from './system_id_resource';
@@ -387,7 +391,12 @@ const DamageSystem = new System({
         // one that can resolve what happens to it. That is what lets point
         // defence still visibly swat a missile on a client. Replicated
         // entities, meaning ships, are the server's business alone.
-        if (playerDeath || (multiplayer && platform !== 'node')) {
+        if (
+            playerDeath
+            || entity.components.has(ExplodingComponent)
+            || (entity.components.has(DestructionStartedComponent) && !entity.components.has(DisableOnZeroArmorComponent))
+            || (multiplayer && platform !== 'node')
+        ) {
             return;
         }
 
@@ -590,7 +599,13 @@ const DamageSystem = new System({
                     }
                 }
             }
-            if (shooterId && shooterId !== uuid && !(fromExplosion && shooterDead)) {
+            const alreadyLethalWithAttacker = Boolean(
+                armor
+                && armor.current <= 0
+                && !entity.components.has(DisableOnZeroArmorComponent)
+                && entity.components.has(LastAttackerComponent),
+            );
+            if (shooterId && shooterId !== uuid && !(fromExplosion && shooterDead) && !alreadyLethalWithAttacker) {
                 entity.components.set(LastAttackerComponent, shooterId);
             }
         }
@@ -1365,6 +1380,7 @@ function resolvePlayerRespawn(
         entity.components.delete(DisabledComponent);
         entity.components.delete(DestructionStartedComponent);
         entity.components.delete(PlayerDeathComponent);
+        entity.components.delete(LastAttackerComponent);
         if (isArenaMode(playerState)) {
             markArenaShipSpawned(
                 world.resources.get(ArenaProtectionStateResource),
@@ -1380,6 +1396,30 @@ function resolvePlayerRespawn(
                         playerState.legalRecords[key] = 0;
                     }
                 }
+            }
+            const matchController = world.resources.get(ConquestMatchControllerResource);
+            if (matchController && playerState) {
+                const owner = entity.components.get(MultiplayerData)?.owner;
+                const playerStore = world.resources.get(PlayerStoreResource);
+                const token = owner && owner !== 'server'
+                    ? playerStore?.getTokenForPeer(owner)
+                    : undefined;
+                const pilotId = (token && playerStore?.getPublicPilotId?.(token))
+                    || (owner && owner !== 'server' ? owner : uuid);
+                const respawnShipId = entity.components.get(ShipComponent)?.id ?? playerState.shipId;
+                const faction = isConquestMode(playerState)
+                    ? conquestFactionFromGovt(playerConquestFaction(playerState, respawnShipId))
+                    : 'federation';
+                matchController.syncPilotShip({
+                    id: pilotId,
+                    name: playerState.pilotName || 'Captain',
+                    faction,
+                    tier: estimateHullCombatTier(respawnShipId),
+                    shipId: respawnShipId,
+                    systemId: playerState.currentSystem ?? world.resources.get(SystemIdResource) ?? 'nova:130',
+                    isBot: false,
+                    now: time.time,
+                });
             }
         }
         clearEntityHostility(

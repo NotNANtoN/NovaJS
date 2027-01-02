@@ -22,7 +22,6 @@ import { BoardingNoticeComponent } from '../boarding_notice';
 import { AppliedDamageEvent, DeathEvent, LastAttackerComponent } from '../death_plugin';
 import { DestructionStartedComponent } from '../destruction_state';
 import { EntityBudgetResource, reserveEntity } from '../entity_budget';
-import { areSameFleet } from '../fleet_lineage';
 import { GameDataResource } from '../game_data_resource';
 import { ArmorComponent, ShieldComponent } from '../health_plugin';
 import { resolveDamageSource } from '../npc_hostility';
@@ -55,6 +54,8 @@ import {
     playerConquestFaction,
     upsertBotPilotMemory,
 } from '../conquest_config';
+import { areSameFleet, resolveFleetRootUuid } from '../fleet_lineage';
+import { sameResourceId } from '../../common/resource_id';
 import { conquestCargoRarity } from '../conquest_cargo';
 import {
     ConquestMatchControllerResource,
@@ -73,6 +74,87 @@ import {
 
 /** Fraction of carried non-mission cargo spilled as physical floating ore on death. */
 export const CONQUEST_DEATH_CARGO_SPILL_RATIO = 0.6;
+
+/** Minimum direct combat kill bounty (Shuttle floor). */
+const CONQUEST_MIN_KILL_BOUNTY = 4_500;
+/** Fraction of effective hull valuation paid as direct kill bounty. */
+const CONQUEST_KILL_BOUNTY_RATE = 0.35;
+
+/**
+ * Retail ships whose `cost` is `0` or `1` (e.g. Vell-os psychic projections,
+ * Wraiths/Hyperioids) still represent high-tier combat hulls in Arena modes.
+ * Any retail hull priced above this threshold uses its exact `shipData.cost`.
+ */
+const MIN_PRICED_RETAIL_HULL_COST = 1_000;
+
+/**
+ * Tier-indexed fallback hull valuation for unpriced/special hulls (`cost <= 1000`
+ * or missing `ShipData`), calibrated against equivalent retail warship prices.
+ */
+const TIER_FALLBACK_HULL_VALUATION: readonly number[] = [
+    10_000,     // Tier 0: Shuttle
+    25_000,     // Tier 1: Heavy Shuttle / Scout / Terrapin
+    80_000,     // Tier 2: Viper / Argosy / Sprite
+    300_000,    // Tier 3: Lightning / Enterprise / Manta
+    600_000,    // Tier 4: Starbridge / Valkyrie / Patrol Boat / Vell-os Dart
+    1_200_000,  // Tier 5: IDA Frigate / Aurora Cruiser / Striker
+    2_000_000,  // Tier 6: Fed Destroyer / Rebel Destroyer / Vell-os Arrow
+    5_000_000,  // Tier 7: Carriers / Scarab / Vell-os Javelin
+    10_000_000, // Tier 8+: Raven / Thunderforge / Guardians
+];
+
+/**
+ * Computes the effective Arena hull credit valuation for kill bounties and
+ * wreckage salvage drops:
+ * - Uses retail `shipData.cost` whenever it is a real hull price (`> 1,000 cr`).
+ * - Maps 0-cost Vell-os psychic hulls (`nova:173` Dart, `nova:174` Arrow,
+ *   `nova:175`/`nova:383` Javelin) and 1-credit exotic hulls (Wraith/Hyperioid)
+ *   to their calibrated combat-tier hull valuation instead of the Shuttle floor.
+ */
+export function computeArenaHullValuation(
+    shipId: string | undefined,
+    shipData: { readonly cost?: number } | undefined,
+    victimTier?: number,
+): number {
+    const rawCost = shipData?.cost;
+    if (typeof rawCost === 'number' && Number.isFinite(rawCost) && rawCost > MIN_PRICED_RETAIL_HULL_COST) {
+        return rawCost;
+    }
+    if (shipId) {
+        if (sameResourceId(shipId, 'nova:175') || sameResourceId(shipId, 'nova:383')) {
+            return 5_000_000;
+        }
+        if (sameResourceId(shipId, 'nova:174')) {
+            return 2_000_000;
+        }
+        if (sameResourceId(shipId, 'nova:173')) {
+            return 600_000;
+        }
+    }
+    const effectiveTier = Math.max(
+        0,
+        Math.min(
+            TIER_FALLBACK_HULL_VALUATION.length - 1,
+            Math.round(estimateHullCombatTier(shipId, victimTier)),
+        ),
+    );
+    if (effectiveTier === 0 && rawCost === undefined) {
+        return 30_000;
+    }
+    return TIER_FALLBACK_HULL_VALUATION[effectiveTier] ?? 30_000;
+}
+
+/**
+ * Computes the direct credit bounty awarded for destroying a ship in Arena modes.
+ */
+export function computeArenaKillBounty(
+    shipId: string | undefined,
+    shipData: { readonly cost?: number } | undefined,
+    victimTier?: number,
+): number {
+    const valuation = computeArenaHullValuation(shipId, shipData, victimTier);
+    return Math.max(CONQUEST_MIN_KILL_BOUNTY, Math.round(valuation * CONQUEST_KILL_BOUNTY_RATE));
+}
 
 export const ConquestBotRuntimeCleanupSystem = new System({
     name: 'ConquestBotRuntimeCleanup',
@@ -345,6 +427,7 @@ export const ConquestSalvageDropSystem = new System({
         Optional(RealmModeResource),
         Optional(ConquestMatchControllerResource),
         GetEntity,
+        UUID,
         Optional(MultiplayerData),
         Optional(ServerReconciliationResource),
         Optional(PlayerStoreResource),
@@ -365,6 +448,7 @@ export const ConquestSalvageDropSystem = new System({
         systemGameMode,
         matchControllerResource,
         victimEntity,
+        victimUuid,
         victimMp,
         reconciliation,
         playerStore,
@@ -383,9 +467,9 @@ export const ConquestSalvageDropSystem = new System({
         if (!isArenaRealm && !hasArenaPlayer) {
             return;
         }
-        const cost = shipData?.cost ?? 30_000;
-        const bounty = Math.max(4_500, Math.round(cost * 0.35));
         const victimTier = estimateHullCombatTier(shipComp?.id, victimBot?.tier);
+        const cost = computeArenaHullValuation(shipComp?.id, shipData, victimTier);
+        const bounty = computeArenaKillBounty(shipComp?.id, shipData, victimTier);
         const now = time?.time ?? 0;
         const matchController = resolveConquestMatchController(matchControllerResource);
         const isFfa = isFfaRuleset(matchController.getRuleset())
@@ -403,8 +487,11 @@ export const ConquestSalvageDropSystem = new System({
         }
 
         // Award direct Combat Kill Bounty, leaderboard credit & (in Conquest) War Score / Contracts
-        if (lastAttackerUuid) {
-            const killerEnt = entities.get(lastAttackerUuid);
+        const resolvedAttackerUuid = lastAttackerUuid
+            ? resolveFleetRootUuid(lastAttackerUuid, entities)
+            : undefined;
+        if (resolvedAttackerUuid && resolvedAttackerUuid !== victimUuid) {
+            const killerEnt = entities.get(resolvedAttackerUuid);
             const killerPlayer = killerEnt?.components.get(PlayerStateComponent);
             const killerBot = killerEnt?.components.get(ConquestBotComponent);
             const killerShipId = killerEnt?.components.get(ShipComponent)?.id;
@@ -435,7 +522,7 @@ export const ConquestSalvageDropSystem = new System({
 
                     const killerPilotId = resolveStableArenaPilotId(
                         killerEnt.components.get(MultiplayerData)?.owner,
-                        lastAttackerUuid,
+                        resolvedAttackerUuid,
                         playerStore,
                     );
                     const warPoints = matchController.recordKill({
@@ -443,6 +530,7 @@ export const ConquestSalvageDropSystem = new System({
                         killerName: killerPlayer.pilotName || 'Captain',
                         killerFaction,
                         killerTier: estimateHullCombatTier(killerShipId),
+                        killerShipId,
                         systemId,
                         isBot: false,
                         victimTier,
@@ -486,10 +574,40 @@ export const ConquestSalvageDropSystem = new System({
                 if (isFfa || victimWasRogue || victimFaction === undefined || victimFaction !== killerFaction) {
                     killerBot.gatheredCredits += bounty;
                     matchController.recordKill({
-                        killerId: killerBot.botId ?? lastAttackerUuid,
+                        killerId: killerBot.botId ?? resolvedAttackerUuid,
                         killerName: killerBot.callsign,
                         killerFaction,
                         killerTier: estimateHullCombatTier(killerShipId, killerBot.tier),
+                        killerShipId: killerShipId ?? killerBot.shipId,
+                        systemId,
+                        isBot: true,
+                        victimTier,
+                        bounty,
+                        now,
+                    });
+                }
+            } else {
+                // In-flight missile/torpedo landed right after a roster bot docked:
+                // credit the docked roster bot instead of dropping the kill & bounty.
+                const dockedRosterBot = matchController.findRosterBotByEntityUuid(resolvedAttackerUuid);
+                if (
+                    dockedRosterBot
+                    && dockedRosterBot.alive
+                    && (isFfa
+                        || victimWasRogue
+                        || victimFaction === undefined
+                        || victimFaction !== dockedRosterBot.faction)
+                ) {
+                    dockedRosterBot.gatheredCredits += bounty;
+                    if (dockedRosterBot.docked) {
+                        dockedRosterBot.docked.botState.gatheredCredits += bounty;
+                    }
+                    matchController.recordKill({
+                        killerId: dockedRosterBot.botId,
+                        killerName: dockedRosterBot.callsign,
+                        killerFaction: dockedRosterBot.faction,
+                        killerTier: estimateHullCombatTier(dockedRosterBot.shipId, dockedRosterBot.tier),
+                        killerShipId: dockedRosterBot.shipId,
                         systemId,
                         isBot: true,
                         victimTier,

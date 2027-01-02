@@ -82,6 +82,7 @@ import {
 } from './server_reconciliation';
 import {
     conquestFactionFromGovt,
+    estimateHullCombatTier,
     isArenaMode,
     isConquestMode,
     isFfaMegaMode,
@@ -3267,6 +3268,26 @@ export class CombatLedger {
             authority.escortsRevision = authority.balance.revision + 1;
         }
         authority.commit();
+        if (conquest && (request.action === 'ship' || request.action === 'fleet_swap_flagship')) {
+            const publicId = this.store.getPublicPilotId?.(authority.token);
+            if (publicId) {
+                const matchController = this.resolveMatchController(authoritativeGameMode);
+                const nextShipId = authority.balance.shipId;
+                const faction = isConquestMode(sanitizedState)
+                    ? conquestFactionFromGovt(playerConquestFaction(sanitizedState, nextShipId))
+                    : 'federation';
+                matchController.syncPilotShip({
+                    id: publicId,
+                    name: sanitizedState.pilotName || 'Captain',
+                    faction,
+                    tier: estimateHullCombatTier(nextShipId),
+                    shipId: nextShipId,
+                    systemId: sanitizedState.currentSystem || authority.system || 'nova:130',
+                    isBot: false,
+                    now: Date.now(),
+                });
+            }
+        }
         if (authoritativeHoldsChanged || conquest) {
             for (const [owner, candidate] of this.owners) {
                 if (candidate === authority) {

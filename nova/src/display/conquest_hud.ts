@@ -129,6 +129,7 @@ const RETAIL_SHIP_NAME_BY_ID: Readonly<Record<string, string>> = {
     'nova:378': 'Kestrel',
     'nova:379': 'Asteroid Miner',
     'nova:380': 'Auroran Thunderforge',
+    'nova:383': 'Vell-os Javelin',
     'nova:412': 'Rebel IDA Frigate',
 };
 
@@ -138,12 +139,25 @@ export interface PilotShipResolution {
 }
 
 export function resolvePilotShipClassName(
-    entry: Pick<ConquestPilotStat, 'id' | 'name' | 'faction' | 'tier'>,
+    entry: Pick<ConquestPilotStat, 'id' | 'name' | 'faction' | 'tier' | 'shipId'>,
     liveLookup?: ReadonlyMap<string, PilotShipResolution>,
     gameData?: Pick<GameDataInterface, 'data'>,
 ): PilotShipResolution {
     const byId = liveLookup?.get(entry.id);
     if (byId) return byId;
+    if (entry.shipId) {
+        const cached = gameData?.data?.Ship?.getCached?.(entry.shipId);
+        if (cached) {
+            return {
+                shipName: cached.name || RETAIL_SHIP_NAME_BY_ID[entry.shipId] || 'Shuttle',
+                targetPict: cached.targetPict,
+            };
+        }
+        const knownName = RETAIL_SHIP_NAME_BY_ID[entry.shipId];
+        if (knownName) {
+            return { shipName: knownName };
+        }
+    }
     const byName = liveLookup?.get(`name:${entry.name.trim().toLowerCase()}`);
     if (byName) return byName;
 
@@ -256,6 +270,7 @@ export interface ConquestHudSnapshot {
     federationRoster: readonly ConquestHudPilotRow[];
     auroranRoster: readonly ConquestHudPilotRow[];
     ffaLeaderboard: readonly ConquestHudPilotRow[];
+    totalContenders: number;
     leader?: ConquestHudPilotRow;
 }
 
@@ -463,6 +478,10 @@ export function formatConquestHudSnapshot(params: {
         ?? currentSector?.name
         ?? 'Sol';
     const pilotKills = playerState?.kills ?? 0;
+    const totalContenders = Math.max(
+        enrichedPilots.length,
+        worldState?.totalContenders ?? 0,
+    );
 
     return {
         visible,
@@ -492,6 +511,7 @@ export function formatConquestHudSnapshot(params: {
         federationRoster,
         auroranRoster,
         ffaLeaderboard: enrichedPilots,
+        totalContenders,
         leader: enrichedPilots[0],
     };
 }
@@ -955,7 +975,7 @@ export class ConquestHudController {
                 ? `FFA ARENA STANDINGS — ROUND #${snapshot.matchNumber}`
                 : `GALACTIC CONQUEST — MATCH #${snapshot.matchNumber} (TARGET ${snapshot.targetScore})`;
         const countSpan = document.createElement('span');
-        countSpan.textContent = `${snapshot.ffaLeaderboard.length} CONTENDERS`;
+        countSpan.textContent = `${snapshot.totalContenders} CONTENDERS`;
         countSpan.style.cssText = 'font-size: 9px; color: #8c8c94;';
         heading.append(titleSpan, countSpan);
         dlg.upperWell.appendChild(heading);
@@ -1126,7 +1146,7 @@ export class ConquestHudController {
         // 3. Lower-left CRT well (248x82): rebuild only when leader summary actually changes (zero <img> flicker)
         const leader = snapshot.leader;
         const leaderKey = leader
-            ? `${leader.id}|${leader.name}|${leader.shipClassName}|${leader.combatRatingLabel}|${leader.targetPict ?? ''}|${snapshot.ffaLeaderboard.length}`
+            ? `${leader.id}|${leader.name}|${leader.shipClassName}|${leader.combatRatingLabel}|${leader.targetPict ?? ''}|${snapshot.totalContenders}`
             : 'empty';
         if (leaderKey !== this.lastLeaderKey) {
             this.lastLeaderKey = leaderKey;
@@ -1158,7 +1178,7 @@ export class ConquestHudController {
                 ship.style.cssText = 'font-size: 9px; color: #d4d4d8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;';
 
                 const pilots = document.createElement('div');
-                pilots.textContent = `${snapshot.ffaLeaderboard.length} active pilots`;
+                pilots.textContent = `${snapshot.totalContenders} active pilots`;
                 pilots.style.cssText = 'font-size: 9px; color: #8c8c94;';
 
                 info.append(lbl, name, ship, pilots);

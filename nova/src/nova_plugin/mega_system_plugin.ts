@@ -23,6 +23,14 @@ import { rollArenaAsteroidCargo, selectTopHalfCometTypes } from './asteroid_phys
 import { BoardingNoticeComponent } from './boarding_notice';
 import { CombatAuthorityComponent } from './combat_resources';
 import { isWormholeOrHypergateStellar } from './conquest_cargo';
+import {
+    ConquestBotComponent,
+    ConquestFaction,
+    conquestFactionFromGovt,
+    estimateHullCombatTier,
+    isConquestMode,
+    playerConquestFaction,
+} from './conquest_config';
 import { ConquestMatchControllerResource } from './conquest_match';
 import {
     DamagedEvent,
@@ -34,6 +42,7 @@ import {
 import { DestructionStartedComponent } from './destruction_state';
 import { EntityBudgetResource, reserveEntity } from './entity_budget';
 import { authorExternalImpulse } from './external_impulse';
+import { resolveFleetRootUuid } from './fleet_lineage';
 import { GameDataResource } from './game_data_resource';
 import { ArmorComponent, ShieldComponent } from './health_plugin';
 import {
@@ -50,6 +59,7 @@ import {
     MEGA_STAR_CORONA_RADIUS,
     MEGA_STAR_HEAT_DPS,
     MEGA_STAR_RADIUS,
+    MEGA_SYSTEM_ID,
     megaSystemSlingshotSwarmSpawn,
     resolveMegaSystemOrbitPositions,
     resolveMegaSystemStellarRoles,
@@ -64,10 +74,11 @@ import { makeNpc } from './make_npc';
 import { OutfitsStateComponent, outfitsStateFromRecord } from './outfit_plugin';
 import { PlatformResource } from './platform_plugin';
 import { PlanetComponent, PlanetDataComponent } from './planet_plugin';
-import { PlayerStateComponent } from './player_state';
+import { PlayerStateComponent, PlayerStoreResource } from './player_state';
 import { isFfaMegaRealmMode, RealmModeResource } from './realm';
 import { markShipOutfitsHull, ShipComponent, ShipStatFloorComponent } from './ship_plugin';
 import { Stat } from './stat';
+import { SystemIdResource } from './system_id_resource';
 import { TargetComponent } from './target_component';
 
 export { ALIEN_GUARDIAN_GOVT, AlienGuardianCodec, AlienGuardianComponent };
@@ -923,12 +934,27 @@ export const AlienGuardianDeathSystem = new System({
         MovementStateComponent,
         Optional(LastAttackerComponent),
         Entities,
+        UUID,
         PlatformResource,
         TimeResource,
         EntityBudgetResource,
         Optional(ConquestMatchControllerResource),
+        Optional(SystemIdResource),
+        Optional(PlayerStoreResource),
     ] as const,
-    step(guardian, movement, lastAttacker, entities, platform, time, budget, matchController) {
+    step(
+        guardian,
+        movement,
+        lastAttacker,
+        entities,
+        guardianUuid,
+        platform,
+        time,
+        budget,
+        matchController,
+        systemId,
+        playerStore,
+    ) {
         if (platform !== 'node') {
             return;
         }
@@ -951,10 +977,15 @@ export const AlienGuardianDeathSystem = new System({
         }
 
         let killerName = 'An unknown pilot';
-        const attackerUuid = lastAttacker;
-        if (attackerUuid) {
+        const resolvedSystemId = systemId ?? MEGA_SYSTEM_ID;
+        const attackerUuid = lastAttacker
+            ? resolveFleetRootUuid(lastAttacker, entities)
+            : undefined;
+        if (attackerUuid && attackerUuid !== guardianUuid) {
             const killer = entities.get(attackerUuid);
             const killerState = killer?.components.get(PlayerStateComponent);
+            const killerBot = killer?.components.get(ConquestBotComponent);
+            const killerShipId = killer?.components.get(ShipComponent)?.id;
             const killerAuthority = killer?.components.get(CombatAuthorityComponent);
             if (killerState) {
                 killerName = killerState.pilotName || 'Pilot';
@@ -966,9 +997,66 @@ export const AlienGuardianDeathSystem = new System({
                     killerAuthority.commit();
                     killerAuthority.project(killer!);
                 }
+                const killerOwner = killer?.components.get(MultiplayerData)?.owner;
+                const killerToken = killerOwner && killerOwner !== 'server'
+                    ? playerStore?.getTokenForPeer(killerOwner)
+                    : undefined;
+                const killerPilotId = (killerToken && playerStore?.getPublicPilotId?.(killerToken))
+                    || (killerOwner && killerOwner !== 'server' ? killerOwner : attackerUuid);
+                const killerFaction: ConquestFaction = isConquestMode(killerState)
+                    ? conquestFactionFromGovt(playerConquestFaction(killerState, killerShipId))
+                    : 'federation';
+                matchController?.recordKill({
+                    killerId: killerPilotId,
+                    killerName,
+                    killerFaction,
+                    killerTier: estimateHullCombatTier(killerShipId),
+                    killerShipId,
+                    systemId: resolvedSystemId,
+                    isBot: false,
+                    victimTier: guardian.tier,
+                    bounty: guardian.bountyCredits,
+                    now: time.time,
+                });
                 killer?.components.set(BoardingNoticeComponent, {
                     text: `ALIEN ENTITY DESTROYED! +${guardian.bountyCredits.toLocaleString()} cr — Exotic Matter salvage detected!`,
                 });
+            } else if (killerBot) {
+                killerName = killerBot.callsign;
+                killerBot.gatheredCredits += guardian.bountyCredits;
+                matchController?.recordKill({
+                    killerId: killerBot.botId ?? attackerUuid,
+                    killerName,
+                    killerFaction: conquestFactionFromGovt(killerBot.factionGovt),
+                    killerTier: estimateHullCombatTier(killerShipId, killerBot.tier),
+                    killerShipId: killerShipId ?? killerBot.shipId,
+                    systemId: resolvedSystemId,
+                    isBot: true,
+                    victimTier: guardian.tier,
+                    bounty: guardian.bountyCredits,
+                    now: time.time,
+                });
+            } else if (matchController) {
+                const dockedRosterBot = matchController.findRosterBotByEntityUuid(attackerUuid);
+                if (dockedRosterBot && dockedRosterBot.alive) {
+                    killerName = dockedRosterBot.callsign;
+                    dockedRosterBot.gatheredCredits += guardian.bountyCredits;
+                    if (dockedRosterBot.docked) {
+                        dockedRosterBot.docked.botState.gatheredCredits += guardian.bountyCredits;
+                    }
+                    matchController.recordKill({
+                        killerId: dockedRosterBot.botId,
+                        killerName,
+                        killerFaction: dockedRosterBot.faction,
+                        killerTier: estimateHullCombatTier(dockedRosterBot.shipId, dockedRosterBot.tier),
+                        killerShipId: dockedRosterBot.shipId,
+                        systemId: resolvedSystemId,
+                        isBot: true,
+                        victimTier: guardian.tier,
+                        bounty: guardian.bountyCredits,
+                        now: time.time,
+                    });
+                }
             }
         }
 
