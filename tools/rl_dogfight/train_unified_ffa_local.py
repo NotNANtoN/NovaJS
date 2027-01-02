@@ -37,6 +37,16 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pure_bitnet_morris import PureBitLinear
+from offpolicy_kit import (
+    MRQWorldModel,
+    OffPolicyTrajectoryReplay,
+    ShopDockIQLCritic,
+    ShopDockIQLReplay,
+    SimBaV2TwinSpaceCritic,
+    compute_retrace_targets_for_chunks,
+    shop_awr_loss,
+    update_ema_encoder_weights,
+)
 from rl_algo_kit import (
     HLGaussCodec,
     PFSPPool,
@@ -1627,6 +1637,94 @@ def run_phase1_ppo(
     shop_actor_buf: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
     dock_actor_buf: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
 
+    # Optional v20 Off-Policy & Robotics RL modules (strictly training-only, ZERO JS export bytes!)
+    use_offpol_space = bool(args.offpol_space_critic)
+    use_offpol_shop = bool(args.offpol_shop_iql)
+    use_mrq = bool(args.mrq_world_model)
+    offpol_space_critic = (
+        SimBaV2TwinSpaceCritic(
+            z_dim=UNIFIED_TRUNK_IN,
+            core_dim=model.core_dim,
+            num_bins=model.hl_codec.num_bins if model.hl_codec is not None else 51,
+            width=int(args.offpol_space_width),
+            use_phase=model.use_phase_critic,
+            hl_codec=model.hl_codec,
+        ).to(device)
+        if use_offpol_space
+        else None
+    )
+    ema_offpol_space = copy.deepcopy(offpol_space_critic).to(device) if offpol_space_critic is not None else None
+    if ema_offpol_space is not None:
+        for p in ema_offpol_space.parameters():
+            p.requires_grad_(False)
+    opt_offpol_space = (
+        torch.optim.Adam(offpol_space_critic.parameters(), lr=critic_lr_eff)
+        if offpol_space_critic is not None
+        else None
+    )
+    traj_replay = (
+        OffPolicyTrajectoryReplay(
+            max_updates=int(args.offpol_space_updates),
+            seq_len=32,
+            chunks_per_update=int(args.offpol_space_chunks),
+            prio_alpha=0.5,
+        )
+        if (use_offpol_space or use_mrq)
+        else None
+    )
+    iql_critic = (
+        ShopDockIQLCritic(
+            core_dim=model.core_dim,
+            shop_dim=model.shop_dim,
+            dock_dim=UNIFIED_DOCK_DIM,
+            num_bins=model.hl_codec.num_bins if model.hl_codec is not None else 51,
+            use_phase=model.use_phase_critic,
+            tau_iql=float(args.shop_iql_tau),
+            hl_codec=model.hl_codec,
+        ).to(device)
+        if use_offpol_shop
+        else None
+    )
+    opt_iql_critic = (
+        torch.optim.Adam(iql_critic.parameters(), lr=critic_lr_eff)
+        if iql_critic is not None
+        else None
+    )
+    iql_replay = (
+        ShopDockIQLReplay(max_updates=int(args.offpol_shop_updates))
+        if use_offpol_shop
+        else None
+    )
+    mrq_model = (
+        MRQWorldModel(
+            z_dim=UNIFIED_TRUNK_IN,
+            act_dim=model.flight_act_dim,
+            horizons=(1, 4, 10),
+            hidden=384,
+        ).to(device)
+        if use_mrq
+        else None
+    )
+    ema_enc_model = copy.deepcopy(model).to(device) if use_mrq else None
+    if ema_enc_model is not None:
+        for p in ema_enc_model.parameters():
+            p.requires_grad_(False)
+    opt_mrq = (
+        torch.optim.Adam([
+            {"params": enc_params, "lr": args.ppo_lr * 0.6},
+            {"params": list(mrq_model.parameters()), "lr": float(args.mrq_lr)},
+        ])
+        if mrq_model is not None
+        else None
+    )
+    if use_offpol_space or use_offpol_shop or use_mrq:
+        print(
+            f"[OffPolicyKit] space_simba={use_offpol_space}(W={args.offpol_space_width},K={args.offpol_space_updates}) "
+            f"shop_iql={use_offpol_shop}(K={args.offpol_shop_updates},tau={args.shop_iql_tau},awr={args.shop_awr_coef}) "
+            f"mrq_wm={use_mrq}(steps={args.mrq_steps})",
+            flush=True,
+        )
+
     t0 = time.time()
     total_updates = start_update + args.ppo_updates
 
@@ -1810,13 +1908,22 @@ def run_phase1_ppo(
                 if z_all_cache is not None:
                     z_all_cache[s:e] = z_b.cpu()
                 ph_b = phase_oh_t[s:e].to(device) if model.use_phase_critic else None
-                vf_b, vs_b = model.value_space_dual(z_b, gru_b, ph_b)
-                vf_np[s:e] = vf_b.cpu().numpy()
-                vs_np[s:e] = vs_b.cpu().numpy()
-                if args.dtvb_smdp or args.hl_gauss:
-                    vfe_b, vse_b = eval_ema_space_dual(z_b, gru_b, ph_b)
+                if offpol_space_critic is not None and ema_offpol_space is not None:
+                    core_b = obs_b[:, : model.core_dim]
+                    vf_b, vs_b = offpol_space_critic.predict_dual(z_b, core_b, ph_b, conservative=False)
+                    vf_np[s:e] = vf_b.cpu().numpy()
+                    vs_np[s:e] = vs_b.cpu().numpy()
+                    vfe_b, vse_b = ema_offpol_space.predict_dual(z_b, core_b, ph_b, conservative=False)
                     vf_ema_np[s:e] = vfe_b.cpu().numpy()
                     vs_ema_np[s:e] = vse_b.cpu().numpy()
+                else:
+                    vf_b, vs_b = model.value_space_dual(z_b, gru_b, ph_b)
+                    vf_np[s:e] = vf_b.cpu().numpy()
+                    vs_np[s:e] = vs_b.cpu().numpy()
+                    if args.dtvb_smdp or args.hl_gauss:
+                        vfe_b, vse_b = eval_ema_space_dual(z_b, gru_b, ph_b)
+                        vf_ema_np[s:e] = vfe_b.cpu().numpy()
+                        vs_ema_np[s:e] = vse_b.cpu().numpy()
 
         mc_fast_np = None
         mc_slow_np = None
@@ -1869,9 +1976,102 @@ def run_phase1_ppo(
         ret_t = torch.from_numpy(ret_np)
         ret_slow_t = torch.from_numpy(ret_slow_np)
 
-        # 100%-data fast space critic pass on cached (z, h, phase_oh) (+ optional 2-update ring buffer!)
+        # Push episode-contiguous L=32 chunks with ReaPER/LAP priority into fp16 trajectory ring buffer
+        retrace_mean_c = 1.0
+        if traj_replay is not None:
+            td_err_abs_np = np.abs(ret_np - vf_np).astype(np.float32)
+            traj_replay.add_rollout(
+                obs_t=obs_t,
+                act_t=act_t,
+                raw_old_t=raw_old_t,
+                rew_np=fl_all[:, fl_tail + 0],
+                dt_np=fl_all[:, fl_tail + 1],
+                done_np=fl_all[:, fl_tail + 2],
+                is_new_np=fl_all[:, fl_tail + 3],
+                phase_np=fl_phase_np,
+                td_err_abs_np=td_err_abs_np,
+                turn_std=turn_std,
+                bern_temp=bern_temp,
+                ret_fast_np=ret_np,
+                ret_slow_np=ret_slow_np,
+            )
+
+        # 100%-data fast space critic pass (either v20 SimBaV2 Twin HL-Gauss + Retrace replay, or legacy cached)
         trained_space_critic_cached = False
-        if z_all_cache is not None:
+        if offpol_space_critic is not None and ema_offpol_space is not None and opt_offpol_space is not None and traj_replay is not None and z_all_cache is not None:
+            trained_space_critic_cached = True
+            c_loss_acc = 0.0
+            c_steps = 0
+            c_bs = 16384 if device.type == "cuda" else 4096
+            obs_core_fresh = obs_t[:, : model.core_dim]
+            # 1) 1-2 fresh passes on 100% current rollout (zero staleness)
+            n_fr_ep = 2 if is_critic_warmup else 1
+            for _ in range(n_fr_ep):
+                perm_f = torch.randperm(N)
+                for s in range(0, N, c_bs):
+                    ci = perm_f[s : s + c_bs]
+                    if ci.numel() < 32:
+                        continue
+                    opt_offpol_space.zero_grad()
+                    loss_c = offpol_space_critic.loss(
+                        z_all_cache[ci].to(device),
+                        obs_core_fresh[ci].to(device),
+                        ret_t[ci].to(device),
+                        ret_slow_t[ci].to(device),
+                        phase_oh_t[ci].to(device) if model.use_phase_critic else None,
+                    )
+                    loss_c.backward()
+                    torch.nn.utils.clip_grad_norm_(offpol_space_critic.parameters(), 2.0)
+                    opt_offpol_space.step()
+                    offpol_space_critic.project_weights()
+                    c_loss_acc += float(loss_c.item())
+                    c_steps += 1
+            # 2) High-UTD 50/50 RLPD Off-Policy Replay with FRESH z & Group-Tempered Retrace(lambda)!
+            if len(traj_replay.entries) >= 2:
+                sampled_chunks = traj_replay.sample_rlpd_chunks(
+                    total_chunks=int(args.offpol_space_chunks),
+                    fresh_frac=0.50,
+                )
+                ema_boot_blend = max(0.0, min(0.85, (prev_critic_ev - 0.15) / 0.35))
+                rz, rcore, rph, rrf, rrs, retrace_mean_c = compute_retrace_targets_for_chunks(
+                    model,
+                    ema_offpol_space,
+                    sampled_chunks,
+                    device=device,
+                    cur_turn_std=turn_std,
+                    cur_inv_bt=1.0 / max(0.2, bern_temp),
+                    tau_flight=args.tau_flight,
+                    tau_macro=args.tau_shop,
+                    tau_lam_fast=args.tau_lam_ret_fast,
+                    tau_lam_slow=args.tau_lam_ret_slow,
+                    ema_boot_blend=ema_boot_blend,
+                )
+                n_r = rz.shape[0]
+                for _ in range(int(args.offpol_space_epochs)):
+                    perm_r = torch.randperm(n_r)
+                    for s in range(0, n_r, c_bs):
+                        ci = perm_r[s : s + c_bs]
+                        if ci.numel() < 32:
+                            continue
+                        opt_offpol_space.zero_grad()
+                        loss_c = offpol_space_critic.loss(
+                            rz[ci].to(device),
+                            rcore[ci].to(device),
+                            rrf[ci].to(device),
+                            rrs[ci].to(device),
+                            rph[ci].to(device) if model.use_phase_critic else None,
+                        )
+                        loss_c.backward()
+                        torch.nn.utils.clip_grad_norm_(offpol_space_critic.parameters(), 2.0)
+                        opt_offpol_space.step()
+                        offpol_space_critic.project_weights()
+                        c_loss_acc += float(loss_c.item())
+                        c_steps += 1
+            vf_loss_cached = c_loss_acc / max(1, c_steps)
+            with torch.no_grad():
+                for pe, pl in zip(ema_offpol_space.parameters(), offpol_space_critic.parameters()):
+                    pe.mul_(0.88).add_(pl, alpha=0.12)
+        elif z_all_cache is not None:
             trained_space_critic_cached = True
             if args.space_critic_buf > 1:
                 space_critic_buf.append((
@@ -1922,12 +2122,17 @@ def run_phase1_ppo(
         else:
             vf_loss_cached = 0.0
 
-        # Prepare Dock & Shop tensors
+        # Prepare Dock & Shop tensors (including pre-dock obs_core[:core_dim] fixing No-RNN blindness!)
         dk_h_t = torch.from_numpy(dk_all[:, :G])
         dk_obs_t = torch.from_numpy(dk_all[:, G : G + UNIFIED_DOCK_DIM])
         dk_act_t = torch.from_numpy(dk_all[:, dk_act_col])
         dk_oldp_t = torch.from_numpy(dk_all[:, dk_oldp_col]).clamp(1e-4, 1.0 - 1e-4)
         dk_ret_t = torch.from_numpy(dk_ret_np)
+        if dk_all.shape[0] > 0:
+            dk_fidx_np = np.clip(np.round(dk_all[:, dk_fidx_col]).astype(np.int64), 0, max(0, N - 1))
+            dk_obs_core_t = obs_t[torch.from_numpy(dk_fidx_np), : model.core_dim].clone()
+        else:
+            dk_obs_core_t = torch.zeros((0, model.core_dim), dtype=torch.float32)
 
         sh_h_t = torch.from_numpy(sh_all[:, :G])
         sh_cands_t = torch.from_numpy(sh_all[:, G : G + MC * SD].reshape(-1, MC, SD))
@@ -1935,6 +2140,11 @@ def run_phase1_ppo(
         sh_act_t = torch.from_numpy(sh_all[:, sh_act_col].astype(np.int64))
         sh_oldlp_t = torch.from_numpy(sh_all[:, sh_oldlp_col])
         sh_ret_t = torch.from_numpy(sh_ret_np)
+        if sh_all.shape[0] > 0:
+            sh_fidx_np = np.clip(np.round(sh_all[:, sh_fidx_col]).astype(np.int64), 0, max(0, N - 1))
+            sh_obs_core_t = obs_t[torch.from_numpy(sh_fidx_np), : model.core_dim].clone()
+        else:
+            sh_obs_core_t = torch.zeros((0, model.core_dim), dtype=torch.float32)
 
         # Build sequence windows [max_seqs, burn_in + T] (either event-stratified R2D2 or uniform contiguous)
         T = args.ppo_seq_len
@@ -2417,8 +2627,16 @@ def run_phase1_ppo(
             dk_act_d = dk_act_t.to(device)
             dk_oldp_d = dk_oldp_t.to(device)
             dk_ret_d = dk_ret_t.to(device)
+            dk_phase_oh_t = F.one_hot(torch.from_numpy(dk_phase_np).long().clamp(0, 3), num_classes=4).float() if model.use_phase_critic else torch.zeros((dk_obs_t.shape[0], 4))
             with torch.no_grad():
-                v_dk0 = model.value_dock(dk_h_d, dk_obs_d).cpu()
+                if iql_critic is not None:
+                    _, v_dk0_d = iql_critic.dock_iql_advantage(
+                        dk_obs_core_t.to(device), dk_obs_d, dk_act_d,
+                        dk_phase_oh_t.to(device) if model.use_phase_critic else None,
+                    )
+                    v_dk0 = v_dk0_d.cpu()
+                else:
+                    v_dk0 = model.value_dock(dk_h_d, dk_obs_d).cpu()
                 dk_adv_np = (dk_ret_t - v_dk0).numpy()
                 if args.dtvb_smdp or args.hl_gauss:
                     dk_adv_np, _, _ = apply_phase_and_twin_norm(
@@ -2429,12 +2647,37 @@ def run_phase1_ppo(
                     dk_adv_cpu = (dk_ret_t - v_dk0)
                     dk_adv_cpu = (dk_adv_cpu - dk_adv_cpu.mean()) / (dk_adv_cpu.std() + 1e-5)
                 dk_old_lp_cpu = dk_act_t * torch.log(dk_oldp_t) + (1.0 - dk_act_t) * torch.log(1.0 - dk_oldp_t)
-            for _ in range(10 if model.hl_gauss else 3):
-                opt_critic.zero_grad()
-                model.value_dock_loss(dk_h_d, dk_obs_d, dk_ret_d).backward()
-                opt_critic.step()
+            if iql_critic is not None and iql_replay is not None and opt_iql_critic is not None:
+                iql_replay.add_dock(dk_h_t, dk_obs_core_t, dk_obs_t, dk_act_t, dk_ret_t, dk_phase_oh_t)
+                dk_all_buf = iql_replay.all_dock()
+                if dk_all_buf is not None:
+                    n_db = dk_all_buf["obs"].shape[0]
+                    db_bs = min(512, n_db)
+                    for _ in range(4):
+                        pb = torch.randperm(n_db)
+                        for b0 in range(0, n_db, db_bs):
+                            bi = pb[b0 : b0 + db_bs]
+                            if bi.numel() < 8:
+                                continue
+                            opt_iql_critic.zero_grad()
+                            lq_d, lv_d = iql_critic.dock_iql_loss(
+                                dk_all_buf["core"][bi].to(device, dtype=torch.float32),
+                                dk_all_buf["obs"][bi].to(device),
+                                dk_all_buf["act"][bi].to(device),
+                                dk_all_buf["ret"][bi].to(device),
+                                dk_all_buf["ph"][bi].to(device) if model.use_phase_critic else None,
+                            )
+                            (lq_d + 0.5 * lv_d).backward()
+                            torch.nn.utils.clip_grad_norm_(iql_critic.parameters(), 2.0)
+                            opt_iql_critic.step()
+                            iql_critic.project_weights()
+            else:
+                for _ in range(10 if model.hl_gauss else 3):
+                    opt_critic.zero_grad()
+                    model.value_dock_loss(dk_h_d, dk_obs_d, dk_ret_d).backward()
+                    opt_critic.step()
             if not is_critic_warmup:
-                if args.shop_replay_updates > 1:
+                if args.shop_replay_updates > 1 and iql_critic is None:
                     dock_actor_buf.append((dk_h_t.clone(), dk_obs_t.clone(), dk_act_t.clone(), dk_old_lp_cpu.clone(), dk_adv_cpu.clone()))
                     if len(dock_actor_buf) > args.shop_replay_updates:
                         dock_actor_buf.pop(0)
@@ -2457,6 +2700,33 @@ def run_phase1_ppo(
                     l_dk.backward()
                     opt_actor.step()
                     dk_loss_sum += float(l_dk.item())
+                # Zero-IS Off-Policy AWR over 24-update Dock IQL Replay!
+                if iql_critic is not None and iql_replay is not None and len(iql_replay.dock_entries) >= 2 and args.shop_awr_coef > 0.0:
+                    dk_all_buf = iql_replay.all_dock()
+                    if dk_all_buf is not None:
+                        n_db = dk_all_buf["obs"].shape[0]
+                        k_dk = min(2048, n_db)
+                        di = torch.randperm(n_db)[:k_dk]
+                        dh_b = dk_all_buf["h"][di].to(device)
+                        dc_b = dk_all_buf["core"][di].to(device, dtype=torch.float32)
+                        do_b = dk_all_buf["obs"][di].to(device)
+                        da_b = dk_all_buf["act"][di].to(device)
+                        dp_b = dk_all_buf["ph"][di].to(device) if model.use_phase_critic else None
+                        with torch.no_grad():
+                            dk_iql_adv, _ = iql_critic.dock_iql_advantage(dc_b, do_b, da_b, dp_b)
+                            dk_anc_lg = model.dock_logit(dh_b, do_b).clamp(-14.0, 14.0)
+                            dk_anc_p = torch.sigmoid(dk_anc_lg)
+                            adv_n = (dk_iql_adv - dk_iql_adv.mean()) / dk_iql_adv.std().clamp(min=1e-4)
+                            w_dk = torch.exp((adv_n / max(0.1, float(args.shop_awr_beta))).clamp(-6.0, 4.0)).clamp(0.0, 10.0)
+                            w_dk = w_dk / w_dk.mean().clamp(min=1e-4)
+                        for _ in range(2):
+                            opt_actor.zero_grad()
+                            lg_d = model.dock_logit(dh_b, do_b).clamp(-14.0, 14.0)
+                            bce_d = F.binary_cross_entropy_with_logits(lg_d, da_b, reduction="none")
+                            kl_d = (dk_anc_p * (F.softplus(-lg_d) - F.softplus(-dk_anc_lg)) + (1.0 - dk_anc_p) * (F.softplus(lg_d) - F.softplus(dk_anc_lg))).mean()
+                            l_dk_awr = float(args.shop_awr_coef) * ((w_dk * bce_d).mean() + float(args.shop_awr_kl) * kl_d)
+                            l_dk_awr.backward()
+                            opt_actor.step()
 
         # Update Universal Shopper Head (ZERO STE, Asymmetric Clip-PPO + per-phase std scaling + 3-update off-policy replay!)
         shop_ev = 0.0
@@ -2471,10 +2741,16 @@ def run_phase1_ppo(
             sh_act_d = sh_act_t.to(device)
             sh_ret_d = sh_ret_t.to(device)
             sh_ph_d = sh_phase_oh_t.to(device) if sh_phase_oh_t is not None else None
+            sh_core_d = sh_obs_core_t.to(device)
             with torch.no_grad():
-                v_sh0 = model.value_shop(sh_h_d, sh_cands_d, sh_msk_d, sh_ph_d).cpu()
+                if iql_critic is not None:
+                    _, q_sh0_d, v_sh0_d = iql_critic.shop_iql_advantage(sh_core_d, sh_cands_d, sh_msk_d, sh_act_d, sh_ph_d)
+                    v_sh0 = v_sh0_d.cpu()
+                    sh_v_np = q_sh0_d.cpu().numpy()
+                else:
+                    v_sh0 = model.value_shop(sh_h_d, sh_cands_d, sh_msk_d, sh_ph_d).cpu()
+                    sh_v_np = v_sh0.numpy()
                 sh_r_np = sh_ret_t.numpy()
-                sh_v_np = v_sh0.numpy()
                 sh_var = float(np.var(sh_r_np))
                 shop_ev = 1.0 - float(np.var(sh_r_np - sh_v_np)) / max(1e-6, sh_var) if sh_var > 1e-6 else 0.0
                 # Per-phase std scaling (keeps phase mean signal intact for small slices while equalizing scale!)
@@ -2494,8 +2770,36 @@ def run_phase1_ppo(
                     sh_adv_c = sh_adv_c * ev_scale
                 lg_sh0 = (model.shop_logits(sh_h_d, sh_cands_d) * inv_sh_t).masked_fill(~sh_msk_d, -1e9)
                 sh_oldlp_exact = F.log_softmax(lg_sh0, dim=-1).gather(1, sh_act_d.unsqueeze(1)).squeeze(1).cpu()
-            # Fit shop critic (rolling multi-update minibatch replay buffer)
-            if args.shop_critic_buf > 1:
+            # Fit shop critic (either v20 24-update Expectile-IQL Twin Q-Critic, or legacy rolling state critic)
+            if iql_critic is not None and iql_replay is not None and opt_iql_critic is not None:
+                iql_replay.add_shop(
+                    sh_h_t, sh_obs_core_t, sh_cands_t, sh_msk, sh_act_t, sh_ret_t,
+                    sh_phase_oh_t if sh_phase_oh_t is not None else torch.zeros((sh_cands_t.shape[0], 4)),
+                )
+                sh_all_buf = iql_replay.all_shop()
+                if sh_all_buf is not None:
+                    n_sb = sh_all_buf["cands"].shape[0]
+                    sb_bs = min(512, n_sb)
+                    for _ in range(4):
+                        pb = torch.randperm(n_sb)
+                        for b0 in range(0, n_sb, sb_bs):
+                            bi = pb[b0 : b0 + sb_bs]
+                            if bi.numel() < 8:
+                                continue
+                            opt_iql_critic.zero_grad()
+                            lq_s, lv_s = iql_critic.shop_iql_loss(
+                                sh_all_buf["core"][bi].to(device, dtype=torch.float32),
+                                sh_all_buf["cands"][bi].to(device, dtype=torch.float32),
+                                sh_all_buf["mask"][bi].to(device),
+                                sh_all_buf["act"][bi].to(device),
+                                sh_all_buf["ret"][bi].to(device),
+                                sh_all_buf["ph"][bi].to(device) if model.use_phase_critic else None,
+                            )
+                            (lq_s + 0.5 * lv_s).backward()
+                            torch.nn.utils.clip_grad_norm_(iql_critic.parameters(), 2.0)
+                            opt_iql_critic.step()
+                            iql_critic.project_weights()
+            elif args.shop_critic_buf > 1:
                 sh_critic_buf.append((
                     sh_h_t.detach().clone(),
                     sh_cands_t.detach().clone(),
@@ -2533,7 +2837,7 @@ def run_phase1_ppo(
                     model.value_shop_loss(sh_h_d, sh_cands_d, sh_msk_d, sh_ret_d, sh_ph_d).backward()
                     opt_shop_critic.step()
             if not is_critic_warmup:
-                if args.shop_replay_updates > 1:
+                if args.shop_replay_updates > 1 and iql_critic is None:
                     shop_actor_buf.append((
                         sh_h_t.clone(), sh_cands_t.clone(), sh_msk.clone(), sh_act_t.clone(),
                         sh_oldlp_exact.clone(), sh_adv_c.clone(),
@@ -2573,6 +2877,36 @@ def run_phase1_ppo(
                     sh_loss_sum += float(l_sh.item())
                     if sh_kl > 0.03:
                         break
+                # Zero-IS Off-Policy AWR over 24-update Shop IQL Replay (fresh Q_min - V^tau advantages!)
+                if iql_critic is not None and iql_replay is not None and len(iql_replay.shop_entries) >= 2 and args.shop_awr_coef > 0.0:
+                    sh_all_buf = iql_replay.all_shop()
+                    if sh_all_buf is not None:
+                        n_sb = sh_all_buf["cands"].shape[0]
+                        k_sh = min(4096, n_sb)
+                        si = torch.randperm(n_sb)[:k_sh]
+                        sh_b_h = sh_all_buf["h"][si].to(device)
+                        sh_b_core = sh_all_buf["core"][si].to(device, dtype=torch.float32)
+                        sh_b_c = sh_all_buf["cands"][si].to(device, dtype=torch.float32)
+                        sh_b_m = sh_all_buf["mask"][si].to(device)
+                        sh_b_a = sh_all_buf["act"][si].to(device)
+                        sh_b_ph = sh_all_buf["ph"][si].to(device) if model.use_phase_critic else None
+                        with torch.no_grad():
+                            adv_iql_sh, _, _ = iql_critic.shop_iql_advantage(sh_b_core, sh_b_c, sh_b_m, sh_b_a, sh_b_ph)
+                            anc_lg_sh = model.shop_logits(sh_b_h, sh_b_c)
+                        for _ in range(2):
+                            opt_shop.zero_grad()
+                            live_lg_sh = model.shop_logits(sh_b_h, sh_b_c)
+                            l_awr, kl_awr = shop_awr_loss(
+                                live_lg_sh, anc_lg_sh, sh_b_a, adv_iql_sh, sh_b_m, inv_sh_t,
+                                beta=float(args.shop_awr_beta),
+                                w_max=12.0,
+                                kl_coef=float(args.shop_awr_kl),
+                            )
+                            (float(args.shop_awr_coef) * l_awr).backward()
+                            torch.nn.utils.clip_grad_norm_(shop_params, 1.0)
+                            opt_shop.step()
+                            if kl_awr > 0.04:
+                                break
 
         # Standard post-epoch Morris commit (skipped when --flip-then-project already committed cleanly in Stage 2!)
         avg_kl = kl_sum / max(1, n_mb)
@@ -2589,8 +2923,69 @@ def run_phase1_ppo(
                 for pe, pl in zip(m_ema.parameters(), m_live.parameters()):
                     pe.mul_(0.85).add_(pl, alpha=0.15)
 
+        # Optional v20 MR.Q / REPPO Self-Predictive Multi-Horizon Latent World Model + Hazard Predictor
+        # Trained on 50/50 RLPD replay strictly into the 7 FP entity encoders (100% Notch-safe!)
+        mrq_stats = ""
+        if mrq_model is not None and ema_enc_model is not None and opt_mrq is not None and traj_replay is not None and not is_critic_warmup:
+            for l in model.morris_layers():
+                l.accum_enabled = False
+            mrq_chunks = traj_replay.sample_rlpd_chunks(
+                total_chunks=max(128, int(args.mrq_steps) * 64),
+                fresh_frac=0.50,
+            )
+            if mrq_chunks:
+                m_obs = torch.cat([c["obs"] for c in mrq_chunks], dim=0)
+                m_act = torch.cat([c["act"] for c in mrq_chunks], dim=0)
+                m_rew = torch.cat([c["rew"] for c in mrq_chunks], dim=0)
+                m_done = torch.cat([c["done"] for c in mrq_chunks], dim=0)
+                m_new = torch.cat([c["is_new"] for c in mrq_chunks], dim=0)
+                n_mc = m_obs.shape[0]
+                m_bs = 64
+                eq_kw = {
+                    "ship_cnt_off": model.ship_cnt_off,
+                    "proj_cnt_off": model.proj_cnt_off,
+                    "ast_cnt_off": model.ast_cnt_off,
+                    "ore_cnt_off": model.ore_cnt_off,
+                    "planet_cnt_off": model.planet_cnt_off,
+                    "radar_off": model.radar_off,
+                } if args.bl_sign else None
+                d_acc = r_acc = h_acc = 0.0
+                n_ms = 0
+                perm_m = torch.randperm(n_mc)
+                for step_i in range(int(args.mrq_steps)):
+                    s0 = (step_i * m_bs) % max(1, n_mc - m_bs + 1)
+                    mi = perm_m[s0 : s0 + m_bs]
+                    if mi.numel() < 16:
+                        continue
+                    opt_mrq.zero_grad()
+                    m_loss, m_info = mrq_model.compute_loss(
+                        model,
+                        ema_enc_model,
+                        m_obs[mi].to(device, dtype=torch.float32),
+                        m_act[mi].to(device, dtype=torch.float32),
+                        m_rew[mi].to(device),
+                        m_done[mi].to(device),
+                        m_new[mi].to(device),
+                        dyn_coef=float(args.mrq_dyn_coef),
+                        rew_coef=float(args.mrq_rew_coef),
+                        haz_coef=float(args.mrq_haz_coef),
+                        eq_kwargs=eq_kw,
+                    )
+                    m_loss.backward()
+                    torch.nn.utils.clip_grad_norm_(enc_params, 1.0)
+                    torch.nn.utils.clip_grad_norm_(mrq_model.parameters(), 2.0)
+                    opt_mrq.step()
+                    d_acc += m_info["dyn"]
+                    r_acc += m_info["rew"]
+                    h_acc += m_info["haz"]
+                    n_ms += 1
+                update_ema_encoder_weights(ema_enc_model, model, enc_prefixes, tau=float(args.mrq_ema_tau))
+                if n_ms > 0:
+                    mrq_stats = f" mrq={d_acc/n_ms:.2f}/{r_acc/n_ms:.2f}/{h_acc/n_ms:.2f}"
+
         # Optional PPG Auxiliary Representation Distillation into the 1-Bit Trunk (Rank #2b SOTA!)
         if args.ppg_aux_every > 0 and model.v_aux is not None and not is_critic_warmup and (upd % args.ppg_aux_every == 0) and ppg_buf:
+            ppg_snaps = [l.snapshot_state() for l in model.morris_layers()] if args.flip_then_project else None
             for l in model.morris_layers():
                 l.accum_enabled = True
                 l.clear_grad_accum()
@@ -2630,10 +3025,32 @@ def run_phase1_ppo(
                         torch.nn.utils.clip_grad_norm_(critic_params, 2.0)
                         opt_actor.step()
                         opt_critic.step()
-            for l in model.morris_layers():
-                fl_n, _ = l.commit_morris_step(step_rate=0.6 * cur_sr, **morris_kw)
-                flips += int(fl_n)
-            model.clamp_morris_scales(args.min_scale, args.max_scale, args.max_scale_med_ratio)
+            if ppg_snaps is not None and ppg_buf:
+                p_obs0, p_new0, p_h00, p_int0, _, _, _ = ppg_buf[-1]
+                k_ck = min(128, p_obs0.shape[0])
+                with torch.no_grad():
+                    lg_p0, _, _, _ = model.forward_flight_seq(p_obs0[:k_ck].to(device), p_new0[:k_ck].to(device), p_h00[:k_ck].to(device), p_int0[:k_ck].to(device), burn_in=K_burn)
+                ppg_sr = 0.6 * cur_sr
+                for _bt in range(3):
+                    fl_try = 0
+                    for l in model.morris_layers():
+                        fl_n, _ = l.commit_morris_step(step_rate=ppg_sr, **morris_kw)
+                        fl_try += int(fl_n)
+                    model.clamp_morris_scales(args.min_scale, max_scale, max_med_ratio)
+                    with torch.no_grad():
+                        lg_p1, _, _, _ = model.forward_flight_seq(p_obs0[:k_ck].to(device), p_new0[:k_ck].to(device), p_h00[:k_ck].to(device), p_int0[:k_ck].to(device), burn_in=K_burn)
+                        dkl_p = float(exact_flight_kl(lg_p0, None, lg_p1, None, None, turn_std, inv_bt)[0].item())
+                    if dkl_p <= 0.40 * args.target_kl:
+                        flips += fl_try
+                        break
+                    for l, sn in zip(model.morris_layers(), ppg_snaps):
+                        l.restore_state(sn)
+                    ppg_sr *= 0.5
+            else:
+                for l in model.morris_layers():
+                    fl_n, _ = l.commit_morris_step(step_rate=0.6 * cur_sr, **morris_kw)
+                    flips += int(fl_n)
+                model.clamp_morris_scales(args.min_scale, max_scale, max_med_ratio)
             if model.attn_res and model.attn_res_q is not None and args.attn_res_q_max > 0.0:
                 with torch.no_grad():
                     qn = model.attn_res_q.norm(dim=-1, keepdim=True).clamp(min=1e-6)
@@ -2662,6 +3079,10 @@ def run_phase1_ppo(
             diag_extra += f" snr={mean_snr:.2f}"
         if pfsp_pool is not None and league_pool_paths:
             diag_extra += f" pfspMinWR={pfsp_pool.hardest_wr(league_pool_paths):.2f}"
+        if use_offpol_space:
+            diag_extra += f" cRet={retrace_mean_c:.2f}"
+        if mrq_stats:
+            diag_extra += mrq_stats
         sell_s = f" X:{sh_x}" if sh_x > 0 else ""
         print(
             f"[Phase 1] {tag} upd {upd:03d}/{total_updates} ({time.time()-t0:6.1f}s, roll {roll_s:.1f}s) | "
@@ -2935,6 +3356,25 @@ def main():
     ap.add_argument("--shop-ev-gate", action="store_true")
     ap.add_argument("--v13-col-boost", type=float, default=1.0)
     ap.add_argument("--reset-best", action="store_true")
+    # v20 Modern Robotics & Off-Policy RL flags (training-only, ZERO JS export overhead!)
+    ap.add_argument("--offpol-space-critic", action="store_true", help="384-d SimBaV2+WN Twin HL-Gauss Space Critic + K-update fp16 Retrace/ReaPER replay")
+    ap.add_argument("--offpol-space-width", type=int, default=384)
+    ap.add_argument("--offpol-space-updates", type=int, default=8)
+    ap.add_argument("--offpol-space-chunks", type=int, default=6144)
+    ap.add_argument("--offpol-space-epochs", type=int, default=4)
+    ap.add_argument("--offpol-shop-iql", action="store_true", help="24-update Shop/Dock Expectile-IQL Twin Q-Critic + Zero-IS KL-Anchored AWR")
+    ap.add_argument("--offpol-shop-updates", type=int, default=24)
+    ap.add_argument("--shop-iql-tau", type=float, default=0.70)
+    ap.add_argument("--shop-awr-coef", type=float, default=0.40)
+    ap.add_argument("--shop-awr-beta", type=float, default=1.0)
+    ap.add_argument("--shop-awr-kl", type=float, default=0.50)
+    ap.add_argument("--mrq-world-model", action="store_true", help="MR.Q/REPPO multi-horizon self-predictive world model + hazard predictor on FP encoders")
+    ap.add_argument("--mrq-steps", type=int, default=24)
+    ap.add_argument("--mrq-lr", type=float, default=2.5e-4)
+    ap.add_argument("--mrq-dyn-coef", type=float, default=0.50)
+    ap.add_argument("--mrq-rew-coef", type=float, default=0.35)
+    ap.add_argument("--mrq-haz-coef", type=float, default=0.35)
+    ap.add_argument("--mrq-ema-tau", type=float, default=0.02)
     args = ap.parse_args()
 
     torch.set_num_threads(1)

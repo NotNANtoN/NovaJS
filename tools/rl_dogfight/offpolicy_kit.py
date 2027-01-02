@@ -1,0 +1,954 @@
+"""
+Modern Robotics & Off-Policy RL Kit for NovaJS Unified Pure-BitNet (`v20+`).
+
+Every module in this file is strictly training-only (ZERO exported bytes, ZERO
+runtime inference latency — actor stays a ~333 KB W1A1 Pure-BitNet running in
+~80 us/eval in JS/WASM SIMD) and strictly respects 1-bit Notch conviction-counter
+stability by decoupling high-UTD off-policy replay from `PureBitLinear._grad_accum`:
+
+  1. SimBaV2TwinSpaceCritic (ICML 2025 SimBaV2 + FastTD3 + CrossQ WN):
+     Wide 384-d 2-block hyperspherical residual Twin HL-Gauss distributional
+     critics taking [z_fresh, obs_core, phase_oh] with post-step row-wise L2
+     weight normalization (zero high-UTD plasticity loss).
+  2. OffPolicyTrajectoryReplay (Pinned-CPU fp16 Ring Buffer + Group-Tempered
+     Continuous-Time Retrace(lambda) + ICLR 2026 ReaPER/LAP + RLPD 50/50):
+     Stores episode-contiguous L=32 windows over K=8 updates (~2M real 20 Hz
+     steps), recomputes fresh non-stale features & Retrace(lambda) targets on
+     every update (defeating 7-dim hybrid IS collapse via geometric-mean
+     Bernoulli log-ratios), and prioritizes kills/deaths/underdog/high-tier.
+  3. ShopDockIQLCritic & ShopDockIQLReplay (IQL Expectile Q-Learning + SimBaV2
+     Twin Candidate HL-Gauss Q-Critic + Zero-IS KL-Anchored AWR):
+     Fixes No-RNN pre-dock blindness by conditioning on pre-dock obs_core[:76],
+     retains K=24 updates (~30k shop / ~10k dock decisions), learns in-support
+     Twin Q + Expectile V^tau (tau=0.70) without OOD max-overestimation across
+     64 candidates, and updates sh1/sh2 & d1/d2 with zero-IS KL-anchored AWR.
+  4. MRQWorldModel (ICLR 2025 MR.Q + ICLR 2026 REPPO Self-Predictive Latent
+     World Model + Imminent Hazard Predictor):
+     Trains multi-horizon latent dynamics (k in {1, 4, 10} = 0.05s/0.20s/0.50s),
+     window reward, and 3 imminent-hazard logits (death/combat-gain/sentry) on
+     the 50/50 replay buffer, backpropagating ONLY into the 7 FP entity encoders
+     (100% decoupled from 1-bit Notch weights, paired with BL-SIGN equilibrium).
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+from typing import Optional
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+try:
+    from rl_algo_kit import (
+        HLGaussCodec,
+        encoder_equilibrium_loss,
+        exact_shop_kl,
+        symlog,
+    )
+except ImportError:
+    from tools.rl_dogfight.rl_algo_kit import (
+        HLGaussCodec,
+        encoder_equilibrium_loss,
+        exact_shop_kl,
+        symlog,
+    )
+
+
+# ── 1. SimBaV2 Hyperspherical Residual Block + Weight Normalization ─────────
+
+def _rms_sphere_norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """SimBaV2 RMS-sphere normalization (RMS=1, ||x||_2=sqrt(D)) so linear heads get full-scale gradients from step 1."""
+    return x / torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
+
+
+@torch.no_grad()
+def project_linear_rows_l2(module: nn.Module, target_norm: float = 1.0) -> None:
+    """SimBaV2 / CrossQ+WN post-step row-wise L2 projection (eliminates high-UTD plasticity decay)."""
+    for m in module.modules():
+        if isinstance(m, nn.Linear) and m.weight.ndim == 2:
+            w = m.weight.data
+            nrm = w.norm(dim=1, keepdim=True).clamp(min=1e-6)
+            w.mul_(target_norm / nrm)
+
+
+class SimBaV2Block(nn.Module):
+    """ICML 2025 SimBaV2 hyperspherical residual block with learnable channel lerp (RMS=1)."""
+
+    def __init__(self, dim: int, hidden_mult: int = 2, alpha_init: float = 0.25) -> None:
+        super().__init__()
+        h = dim * hidden_mult
+        self.fc1 = nn.Linear(dim, h, bias=False)
+        self.fc2 = nn.Linear(h, dim, bias=False)
+        self.scale = nn.Parameter(torch.ones(h))
+        self.alpha = nn.Parameter(torch.full((dim,), float(alpha_init)))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = F.silu(self.fc1(x) * self.scale)
+        y = _rms_sphere_norm(self.fc2(h))
+        a = torch.sigmoid(self.alpha).clamp(0.05, 0.95)
+        return _rms_sphere_norm((1.0 - a) * x + a * y)
+
+
+class _SingleSimBaSpaceHead(nn.Module):
+    def __init__(self, in_dim: int, width: int, num_bins: int, n_horizons: int = 2) -> None:
+        super().__init__()
+        self.in_norm = nn.LayerNorm(in_dim)
+        self.enc = nn.Linear(in_dim, width, bias=True)
+        self.b1 = SimBaV2Block(width, hidden_mult=2)
+        self.b2 = SimBaV2Block(width, hidden_mult=2)
+        self.out = nn.Linear(width, num_bins * n_horizons)
+        nn.init.normal_(self.out.weight, std=0.02)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = _rms_sphere_norm(F.silu(self.enc(self.in_norm(x))))
+        h = self.b1(h)
+        h = self.b2(h)
+        return self.out(h)
+
+    @torch.no_grad()
+    def project_weights(self) -> None:
+        project_linear_rows_l2(self.b1)
+        project_linear_rows_l2(self.b2)
+
+
+class SimBaV2TwinSpaceCritic(nn.Module):
+    """
+    Training-only 384-wide Twin SimBaV2 HL-Gauss Space Critic taking
+    [z_fresh(288), obs_core(core_dim), phase_oh(4)].
+    """
+
+    def __init__(
+        self,
+        z_dim: int,
+        core_dim: int,
+        num_bins: int = 51,
+        width: int = 384,
+        use_phase: bool = True,
+        hl_codec: Optional[HLGaussCodec] = None,
+    ) -> None:
+        super().__init__()
+        self.z_dim = int(z_dim)
+        self.core_dim = int(core_dim)
+        self.num_bins = int(num_bins)
+        self.use_phase = bool(use_phase)
+        self.hl_codec = hl_codec or HLGaussCodec(num_bins=num_bins)
+        in_dim = self.z_dim + self.core_dim + (4 if self.use_phase else 0)
+        self.v1 = _SingleSimBaSpaceHead(in_dim, width, num_bins, n_horizons=2)
+        self.v2 = _SingleSimBaSpaceHead(in_dim, width, num_bins, n_horizons=2)
+        self.project_weights()
+
+    def _pack(self, z: torch.Tensor, obs_core: torch.Tensor, phase_oh: Optional[torch.Tensor]) -> torch.Tensor:
+        parts = [z.detach(), obs_core]
+        if self.use_phase:
+            parts.append(phase_oh if phase_oh is not None else z.new_zeros((z.shape[0], 4)))
+        return torch.cat(parts, dim=-1)
+
+    @torch.no_grad()
+    def predict_dual(
+        self,
+        z: torch.Tensor,
+        obs_core: torch.Tensor,
+        phase_oh: Optional[torch.Tensor] = None,
+        conservative: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        x = self._pack(z, obs_core, phase_oh)
+        r1 = self.v1(x)
+        r2 = self.v2(x)
+        K = self.num_bins
+        vf1 = self.hl_codec.expected_value(r1[:, :K])
+        vf2 = self.hl_codec.expected_value(r2[:, :K])
+        vs1 = self.hl_codec.expected_value(r1[:, K : 2 * K])
+        vs2 = self.hl_codec.expected_value(r2[:, K : 2 * K])
+        if conservative:
+            return torch.minimum(vf1, vf2), torch.minimum(vs1, vs2)
+        return 0.5 * (vf1 + vf2), 0.5 * (vs1 + vs2)
+
+    def loss(
+        self,
+        z: torch.Tensor,
+        obs_core: torch.Tensor,
+        ret_fast: torch.Tensor,
+        ret_slow: torch.Tensor,
+        phase_oh: Optional[torch.Tensor] = None,
+        weights: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        x = self._pack(z, obs_core, phase_oh)
+        r1 = self.v1(x)
+        r2 = self.v2(x)
+        K = self.num_bins
+        if weights is None:
+            l1 = self.hl_codec.loss(r1[:, :K], ret_fast) + 0.5 * self.hl_codec.loss(r1[:, K : 2 * K], ret_slow)
+            l2 = self.hl_codec.loss(r2[:, :K], ret_fast) + 0.5 * self.hl_codec.loss(r2[:, K : 2 * K], ret_slow)
+            return 0.5 * (l1 + l2)
+        w = weights.reshape(-1)
+        pf = self.hl_codec.to_probs(ret_fast.reshape(-1))
+        ps = self.hl_codec.to_probs(ret_slow.reshape(-1))
+        ce1f = -(pf * F.log_softmax(r1[:, :K], dim=-1)).sum(dim=-1)
+        ce2f = -(pf * F.log_softmax(r2[:, :K], dim=-1)).sum(dim=-1)
+        ce1s = -(ps * F.log_softmax(r1[:, K : 2 * K], dim=-1)).sum(dim=-1)
+        ce2s = -(ps * F.log_softmax(r2[:, K : 2 * K], dim=-1)).sum(dim=-1)
+        return (w * (0.5 * (ce1f + ce2f) + 0.25 * (ce1s + ce2s))).mean()
+
+    @torch.no_grad()
+    def project_weights(self) -> None:
+        self.v1.project_weights()
+        self.v2.project_weights()
+
+
+# ── 2. Episode-Contiguous fp16 Trajectory Ring Buffer + Retrace(lambda) ─────
+
+class OffPolicyTrajectoryReplay:
+    """
+    Episode-contiguous L=32 chunk ring buffer over the last K updates (~1.5M-2.2M
+    real 20 Hz steps in CPU fp16). Supports:
+      - ReaPER/LAP rare-event prioritization (kills, deaths, underdog, high-tier)
+      - 50/50 RLPD fresh + historical mixing
+      - Fresh GPU re-evaluation of z_t, V_ema(s_t), and Group-Tempered
+        Continuous-Time Retrace(lambda) targets (defeating 7-dim IS collapse!).
+    """
+
+    def __init__(
+        self,
+        max_updates: int = 8,
+        seq_len: int = 32,
+        chunks_per_update: int = 6144,
+        prio_alpha: float = 0.5,
+    ) -> None:
+        self.max_updates = int(max_updates)
+        self.seq_len = int(seq_len)
+        self.chunks_per_update = int(chunks_per_update)
+        self.prio_alpha = float(prio_alpha)
+        self.entries: list[dict[str, torch.Tensor | float]] = []
+
+    def add_rollout(
+        self,
+        obs_t: torch.Tensor,
+        act_t: torch.Tensor,
+        raw_old_t: torch.Tensor,
+        rew_np: np.ndarray,
+        dt_np: np.ndarray,
+        done_np: np.ndarray,
+        is_new_np: np.ndarray,
+        phase_np: np.ndarray,
+        td_err_abs_np: np.ndarray,
+        turn_std: float,
+        bern_temp: float,
+        ret_fast_np: Optional[np.ndarray] = None,
+        ret_slow_np: Optional[np.ndarray] = None,
+    ) -> int:
+        """Extracts episode-contiguous L=32 chunks with ReaPER/LAP rare-event priority."""
+        N = int(obs_t.shape[0])
+        L = self.seq_len
+        if N < L + 2:
+            return 0
+        # Build non-overlapping + strided candidate starts that stay mostly inside episodes
+        stride = max(8, L // 2)
+        starts = np.arange(0, N - L, stride, dtype=np.int64)
+        if starts.size == 0:
+            return 0
+
+        # Compute ReaPER reliability * event priority per chunk!
+        # High-value events: kills/big hits (rew > 0.4), deaths (done > 0.5),
+        # sentry perimeter (obs[:, 60] > 0.5), underdog phase (phase == 3), high tier (obs[:, 16] > 0.3).
+        n_cand = starts.size
+        idx_mat = starts[:, None] + np.arange(L, dtype=np.int64)[None, :]  # [C, L]
+        ch_rew = rew_np[idx_mat]
+        ch_done = done_np[idx_mat]
+        ch_td = np.abs(td_err_abs_np[idx_mat])
+        ch_phase = phase_np[starts]
+
+        # ReaPER reliability score: chunks with terminal/reward anchors & lower tail error get higher reliability
+        tot_td = ch_td.sum(axis=1) + 1e-4
+        tail_td = ch_td[:, L // 2 :].sum(axis=1)
+        reliability = np.clip(1.0 - 0.5 * (tail_td / tot_td), 0.35, 1.0)
+        mean_td = ch_td.mean(axis=1)
+        # LAP priority floor max(delta * R, 1.0)^alpha + rare event boosts
+        has_kill_or_big = (ch_rew.max(axis=1) > 0.40).astype(np.float32)
+        has_death = (ch_done.max(axis=1) > 0.5).astype(np.float32)
+        is_underdog = (ch_phase == 3).astype(np.float32)
+        prio = np.power(np.maximum(mean_td * reliability, 1.0), self.prio_alpha)
+        prio = prio + 1.5 * has_kill_or_big + 1.5 * has_death + 0.6 * is_underdog
+
+        # Select top/stratified chunks_per_update (50% highest priority + 50% uniform coverage)
+        k_keep = min(n_cand, self.chunks_per_update)
+        if k_keep < n_cand:
+            k_top = k_keep // 2
+            top_i = np.argpartition(prio, -k_top)[-k_top:]
+            mask_rem = np.ones(n_cand, dtype=bool)
+            mask_rem[top_i] = False
+            rem_pool = np.flatnonzero(mask_rem)
+            uni_i = np.random.choice(rem_pool, size=k_keep - k_top, replace=False)
+            sel = np.concatenate([top_i, uni_i])
+        else:
+            sel = np.arange(n_cand, dtype=np.int64)
+
+        sel_idx = idx_mat[sel]  # [K, L]
+        flat_idx = torch.from_numpy(sel_idx.reshape(-1))
+        end_idx = sel_idx[:, -1]
+        entry = {
+            "obs": obs_t[flat_idx].reshape(k_keep, L, -1).to(torch.float16).contiguous(),
+            "act": act_t[flat_idx].reshape(k_keep, L, -1).to(torch.float16).contiguous(),
+            "old_lg": raw_old_t[flat_idx].reshape(k_keep, L, -1).to(torch.float16).contiguous(),
+            "rew": torch.from_numpy(rew_np[sel_idx].astype(np.float32)).contiguous(),
+            "dt": torch.from_numpy(np.clip(dt_np[sel_idx], 0.01, 5.0).astype(np.float32)).contiguous(),
+            "done": torch.from_numpy(done_np[sel_idx].astype(np.float32)).contiguous(),
+            "is_new": torch.from_numpy(is_new_np[sel_idx].astype(np.float32)).contiguous(),
+            "end_rf": torch.from_numpy(ret_fast_np[end_idx].astype(np.float32)).contiguous() if ret_fast_np is not None else torch.zeros(k_keep, dtype=torch.float32),
+            "end_rs": torch.from_numpy(ret_slow_np[end_idx].astype(np.float32)).contiguous() if ret_slow_np is not None else torch.zeros(k_keep, dtype=torch.float32),
+            "has_end_ret": 1.0 if (ret_fast_np is not None and ret_slow_np is not None) else 0.0,
+            "phase": torch.from_numpy(phase_np[starts[sel]].astype(np.int64)).contiguous(),
+            "prio": torch.from_numpy(prio[sel].astype(np.float32)).contiguous(),
+            "turn_std": float(turn_std),
+            "inv_bt": 1.0 / max(0.2, float(bern_temp)),
+        }
+        self.entries.append(entry)
+        if len(self.entries) > self.max_updates:
+            self.entries.pop(0)
+        return k_keep
+
+    def sample_rlpd_chunks(
+        self,
+        total_chunks: int,
+        fresh_frac: float = 0.50,
+    ) -> list[dict[str, torch.Tensor | float]]:
+        """
+        RLPD 50/50 sampling: half from the newest update, half prioritized across
+        all older updates in the ring buffer. Returns per-source sliced dicts so
+        each source keeps its exact behavior `(turn_std, inv_bt)`.
+        """
+        if not self.entries:
+            return []
+        out: list[dict[str, torch.Tensor | float]] = []
+        n_ent = len(self.entries)
+        if n_ent == 1:
+            e = self.entries[0]
+            k = min(total_chunks, int(e["obs"].shape[0]))
+            p = e["prio"]
+            probs = (p / p.sum().clamp_min(1e-8)).numpy()
+            idx = torch.from_numpy(np.random.choice(int(e["obs"].shape[0]), size=k, replace=False, p=probs))
+            out.append({**{key: val[idx] if isinstance(val, torch.Tensor) else val for key, val in e.items()}})
+            return out
+
+        k_fresh = min(int(round(total_chunks * fresh_frac)), int(self.entries[-1]["obs"].shape[0]))
+        k_hist = max(0, total_chunks - k_fresh)
+
+        # Fresh slice
+        ef = self.entries[-1]
+        pf = ef["prio"]
+        probs_f = (pf / pf.sum().clamp_min(1e-8)).numpy()
+        idx_f = torch.from_numpy(np.random.choice(int(ef["obs"].shape[0]), size=k_fresh, replace=False, p=probs_f))
+        out.append({key: val[idx_f] if isinstance(val, torch.Tensor) else val for key, val in ef.items()})
+
+        # Historical slices distributed evenly across older updates (prioritized inside each)
+        n_old = n_ent - 1
+        per_old = max(1, k_hist // n_old)
+        for j in range(n_old):
+            eo = self.entries[j]
+            ko = min(per_old, int(eo["obs"].shape[0]))
+            po = eo["prio"]
+            probs_o = (po / po.sum().clamp_min(1e-8)).numpy()
+            idx_o = torch.from_numpy(np.random.choice(int(eo["obs"].shape[0]), size=ko, replace=False, p=probs_o))
+            out.append({key: val[idx_o] if isinstance(val, torch.Tensor) else val for key, val in eo.items()})
+        return out
+
+
+@torch.no_grad()
+def compute_retrace_targets_for_chunks(
+    model,
+    ema_space_critic: SimBaV2TwinSpaceCritic,
+    chunk_batches: list[dict[str, torch.Tensor | float]],
+    *,
+    device: torch.device,
+    cur_turn_std: float,
+    cur_inv_bt: float,
+    tau_flight: float = 65.0,
+    tau_macro: float = 240.0,
+    tau_lam_fast: float = 15.0,
+    tau_lam_slow: float = 35.0,
+    ema_boot_blend: float = 0.75,
+    eval_bs_chunks: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float]:
+    """
+    Runs ONE fast batched GPU pass to compute 100% FRESH non-stale `z_t` and
+    Group-Tempered Continuous-Time Retrace(lambda) targets for `(V_fast, V_slow)`.
+
+    Uses geometric-mean Bernoulli log-ratio across the 6 Bernoullis + turn
+    Gaussian log-ratio so 7-dim hybrid actions NEVER collapse c_t -> 0!
+    Returns flat CPU tensors: (z_all, obs_core_all, phase_oh_all, ret_fast_all, ret_slow_all, mean_c_ratio).
+    """
+    core_dim = model.core_dim
+    z_list, core_list, ph_list, rf_list, rs_list = [], [], [], [], []
+    c_ratio_sum = 0.0
+    c_ratio_cnt = 0
+
+    for cb in chunk_batches:
+        obs_c = cb["obs"]          # [K, L, O] fp16
+        act_c = cb["act"]          # [K, L, A] fp16
+        old_lg_c = cb["old_lg"]    # [K, L, A] fp16
+        rew_c = cb["rew"]          # [K, L]
+        dt_c = cb["dt"]            # [K, L]
+        done_c = cb["done"]        # [K, L]
+        is_new_c = cb["is_new"]    # [K, L]
+        phase_c = cb["phase"]      # [K]
+        old_turn_std = float(cb["turn_std"])
+        old_inv_bt = float(cb["inv_bt"])
+
+        K, L, O = obs_c.shape
+        for s in range(0, K, eval_bs_chunks):
+            e = min(K, s + eval_bs_chunks)
+            B = e - s
+            obs_b = obs_c[s:e].to(device, dtype=torch.float32)         # [B, L, O]
+            act_b = act_c[s:e].to(device, dtype=torch.float32)         # [B, L, A]
+            old_lg_b = old_lg_c[s:e].to(device, dtype=torch.float32)   # [B, L, A]
+            rew_b = rew_c[s:e].to(device)
+            dt_b = dt_c[s:e].to(device)
+            done_b = done_c[s:e].to(device)
+            new_b = is_new_c[s:e].to(device)
+            ph_oh = F.one_hot(phase_c[s:e].to(device).clamp(0, 3), num_classes=4).float()  # [B, 4]
+            ph_oh_seq = ph_oh.unsqueeze(1).expand(B, L, 4).reshape(B * L, 4)
+
+            obs_flat = obs_b.reshape(B * L, O)
+            z_flat = model.encode_trunk(obs_flat)
+            core_flat = obs_flat[:, :core_dim]
+            vf_flat, vs_flat = ema_space_critic.predict_dual(z_flat, core_flat, ph_oh_seq, conservative=False)
+            vf = vf_flat.reshape(B, L)
+            vs = vs_flat.reshape(B, L)
+
+            # Evaluate current policy flight logits for exact group-tempered Retrace ratio!
+            h0 = torch.zeros((B, model.gru_h), device=device, dtype=torch.float32)
+            lg_cur, _, _, _ = model.forward_flight_seq(obs_b, new_b, h0)
+
+            # Turn Gaussian log-ratio (clipped softly for numerical safety)
+            a_turn = act_b[..., 0]
+            mu_cur = lg_cur[..., 0]
+            mu_old = old_lg_b[..., 0]
+            lp_turn_cur = -0.5 * ((a_turn - mu_cur) / max(1e-4, cur_turn_std)).pow(2) - math.log(max(1e-4, cur_turn_std))
+            lp_turn_old = -0.5 * ((a_turn - mu_old) / max(1e-4, old_turn_std)).pow(2) - math.log(max(1e-4, old_turn_std))
+            dl_turn = (lp_turn_cur - lp_turn_old).clamp(-4.0, 4.0)
+
+            # Geometric-mean Bernoulli log-ratio across the 6 discrete flight controls
+            a_bern = act_b[..., 1:]
+            l_b_cur = (lg_cur[..., 1:] * cur_inv_bt).clamp(-14.0, 14.0)
+            l_b_old = (old_lg_b[..., 1:] * old_inv_bt).clamp(-14.0, 14.0)
+            lp_b_cur = -F.binary_cross_entropy_with_logits(l_b_cur, a_bern, reduction="none")
+            lp_b_old = -F.binary_cross_entropy_with_logits(l_b_old, a_bern, reduction="none")
+            dl_bern = (lp_b_cur - lp_b_old).mean(dim=-1).clamp(-4.0, 4.0)
+
+            # Group-tempered truncated Retrace weight rho_t = min(1.0, exp(0.5*(dl_turn + dl_bern)))
+            dl_grp = 0.5 * (dl_turn + dl_bern)
+            rho = torch.exp(dl_grp.clamp(-6.0, 0.0)).clamp(0.0, 1.0)
+            c_ratio_sum += float(rho.mean().item()) * B
+            c_ratio_cnt += B
+
+            # Continuous-time Retrace(lambda) backward scan across steps t = L-2 .. 0!
+            # At chunk boundary t = L-1 (1.6s ahead), blend fresh EMA critic with stored full-horizon
+            # episode return (prevents 1.6s myopic collapse during critic warmup while converging to
+            # pure fresh Retrace bootstrapping once critic EV is calibrated!).
+            gam_f = torch.exp(-dt_b / max(1.0, tau_flight))
+            gam_s = torch.exp(-dt_b / max(1.0, tau_macro))
+            lam_f = torch.exp(-dt_b / max(1.0, tau_lam_fast))
+            lam_s = torch.exp(-dt_b / max(1.0, tau_lam_slow))
+
+            ret_f = vf.clone()
+            ret_s = vs.clone()
+            if float(cb.get("has_end_ret", 0.0)) > 0.5:
+                end_rf_b = cb["end_rf"][s:e].to(device)
+                end_rs_b = cb["end_rs"][s:e].to(device)
+                b_w = float(max(0.0, min(1.0, ema_boot_blend)))
+                boot_f = b_w * vf[:, L - 1] + (1.0 - b_w) * end_rf_b
+                boot_s = b_w * vs[:, L - 1] + (1.0 - b_w) * end_rs_b
+                acc_f = boot_f - vf[:, L - 1]
+                acc_s = boot_s - vs[:, L - 1]
+            else:
+                acc_f = torch.zeros(B, device=device, dtype=torch.float32)
+                acc_s = torch.zeros(B, device=device, dtype=torch.float32)
+
+            for t in range(L - 2, -1, -1):
+                cont = (1.0 - done_b[:, t]) * (1.0 - new_b[:, t + 1])
+                delta_f = rew_b[:, t] + gam_f[:, t] * cont * vf[:, t + 1] - vf[:, t]
+                delta_s = rew_b[:, t] + gam_s[:, t] * cont * vs[:, t + 1] - vs[:, t]
+                c_f = rho[:, t] * lam_f[:, t] * cont
+                c_s = rho[:, t] * lam_s[:, t] * cont
+                acc_f = rho[:, t] * delta_f + gam_f[:, t] * c_f * acc_f
+                acc_s = rho[:, t] * delta_s + gam_s[:, t] * c_s * acc_s
+                ret_f[:, t] = vf[:, t] + acc_f
+                ret_s[:, t] = vs[:, t] + acc_s
+
+            # Slice valid prefix [:, :L-1] (exact non-boundary steps)
+            M = L - 1
+            z_list.append(z_flat.reshape(B, L, -1)[:, :M].reshape(B * M, -1).cpu())
+            core_list.append(core_flat.reshape(B, L, -1)[:, :M].reshape(B * M, -1).cpu())
+            ph_list.append(ph_oh_seq.reshape(B, L, 4)[:, :M].reshape(B * M, 4).cpu())
+            rf_list.append(ret_f[:, :M].reshape(B * M).cpu())
+            rs_list.append(ret_s[:, :M].reshape(B * M).cpu())
+
+    mean_c = c_ratio_sum / max(1, c_ratio_cnt)
+    return (
+        torch.cat(z_list, dim=0),
+        torch.cat(core_list, dim=0),
+        torch.cat(ph_list, dim=0),
+        torch.cat(rf_list, dim=0),
+        torch.cat(rs_list, dim=0),
+        mean_c,
+    )
+
+
+# ── 3. Shop & Dock Expectile-IQL Twin HL-Gauss Q-Critic + Zero-IS AWR ───────
+
+class ShopDockIQLCritic(nn.Module):
+    """
+    Training-only Off-Policy Expectile-IQL Twin HL-Gauss Q-Critics for Shop & Dock:
+      - Fixes No-RNN blindness by conditioning directly on pre-dock `obs_core[:76]`!
+      - Shop: Twin 256-wide SimBaV2 candidate Q(ctx, c_a) -> 51-bin HL-Gauss +
+        Expectile State Value V_shop^tau(ctx) (tau=0.70, zero OOD max-overestimation).
+      - Dock: Twin 128-wide SimBaV2 action Q([obs_core, dock_obs, phase], a in {0,1}) +
+        Expectile State Value V_dock^tau.
+    """
+
+    def __init__(
+        self,
+        core_dim: int,
+        shop_dim: int,
+        dock_dim: int = 12,
+        num_bins: int = 51,
+        use_phase: bool = True,
+        tau_iql: float = 0.70,
+        hl_codec: Optional[HLGaussCodec] = None,
+    ) -> None:
+        super().__init__()
+        self.core_dim = int(core_dim)
+        self.shop_dim = int(shop_dim)
+        self.dock_dim = int(dock_dim)
+        self.num_bins = int(num_bins)
+        self.use_phase = bool(use_phase)
+        self.tau_iql = float(tau_iql)
+        self.hl_codec = hl_codec or HLGaussCodec(num_bins=num_bins)
+
+        ph_dim = 4 if self.use_phase else 0
+        sh_ctx_in = self.core_dim + 2 * self.shop_dim + ph_dim
+        self.sh_ctx_norm = nn.LayerNorm(sh_ctx_in)
+        self.sh_ctx = nn.Linear(sh_ctx_in, 192, bias=True)
+        self.sh_ctx_b = SimBaV2Block(192, hidden_mult=2)
+
+        # Twin candidate Q heads: [ctx(192), cand_feat(shop_dim)] -> 256 -> 51 HL-Gauss bins
+        q_in = 192 + self.shop_dim
+        self.sh_q1_in = nn.Linear(q_in, 256, bias=True)
+        self.sh_q1_b = SimBaV2Block(256, hidden_mult=2)
+        self.sh_q1_out = nn.Linear(256, num_bins)
+        self.sh_q2_in = nn.Linear(q_in, 256, bias=True)
+        self.sh_q2_b = SimBaV2Block(256, hidden_mult=2)
+        self.sh_q2_out = nn.Linear(256, num_bins)
+
+        # In-sample Expectile state value V_shop^tau(ctx) -> scalar
+        self.sh_v_in = nn.Linear(192, 128, bias=True)
+        self.sh_v_out = nn.Linear(128, 1)
+
+        # Dock Twin Q ([obs_core, dock_obs, phase] -> 2 * 51 bins) + Expectile V_dock^tau
+        dk_in = self.core_dim + self.dock_dim + ph_dim
+        self.dk_norm = nn.LayerNorm(dk_in)
+        self.dk_q1_in = nn.Linear(dk_in, 160, bias=True)
+        self.dk_q1_b = SimBaV2Block(160, hidden_mult=2)
+        self.dk_q1_out = nn.Linear(160, 2 * num_bins)
+        self.dk_q2_in = nn.Linear(dk_in, 160, bias=True)
+        self.dk_q2_b = SimBaV2Block(160, hidden_mult=2)
+        self.dk_q2_out = nn.Linear(160, 2 * num_bins)
+        self.dk_v_in = nn.Linear(dk_in, 128, bias=True)
+        self.dk_v_out = nn.Linear(128, 1)
+
+        for head in (self.sh_q1_out, self.sh_q2_out, self.dk_q1_out, self.dk_q2_out):
+            nn.init.normal_(head.weight, std=0.02)
+            nn.init.zeros_(head.bias)
+        nn.init.zeros_(self.sh_v_out.bias)
+        nn.init.zeros_(self.dk_v_out.bias)
+        self.project_weights()
+
+    def _encode_shop_ctx(
+        self,
+        obs_core: torch.Tensor,
+        cands: torch.Tensor,
+        mask: torch.Tensor,
+        phase_oh: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        mf = mask.unsqueeze(-1).float()
+        c_mean = (cands * mf).sum(dim=1) / mf.sum(dim=1).clamp(min=1.0)
+        c_max = cands.masked_fill(~mask.unsqueeze(-1), -1e9).max(dim=1).values
+        parts = [obs_core, c_mean, c_max]
+        if self.use_phase:
+            parts.append(phase_oh if phase_oh is not None else obs_core.new_zeros((obs_core.shape[0], 4)))
+        ctx = _rms_sphere_norm(F.silu(self.sh_ctx(self.sh_ctx_norm(torch.cat(parts, dim=-1)))))
+        return self.sh_ctx_b(ctx)
+
+    def shop_q_logits_taken(
+        self,
+        obs_core: torch.Tensor,
+        cands: torch.Tensor,
+        mask: torch.Tensor,
+        act_idx: torch.Tensor,
+        phase_oh: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ctx = self._encode_shop_ctx(obs_core, cands, mask, phase_oh)
+        B = cands.shape[0]
+        c_act = cands[torch.arange(B, device=cands.device), act_idx]
+        x = torch.cat([ctx, c_act], dim=-1)
+        q1 = self.sh_q1_out(self.sh_q1_b(_rms_sphere_norm(F.silu(self.sh_q1_in(x)))))
+        q2 = self.sh_q2_out(self.sh_q2_b(_rms_sphere_norm(F.silu(self.sh_q2_in(x)))))
+        v = self.sh_v_out(_rms_sphere_norm(F.silu(self.sh_v_in(ctx.detach())))).squeeze(-1)
+        return q1, q2, v
+
+    @torch.no_grad()
+    def shop_iql_advantage(
+        self,
+        obs_core: torch.Tensor,
+        cands: torch.Tensor,
+        mask: torch.Tensor,
+        act_idx: torch.Tensor,
+        phase_oh: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        q1_lg, q2_lg, v = self.shop_q_logits_taken(obs_core, cands, mask, act_idx, phase_oh)
+        q1 = self.hl_codec.expected_value(q1_lg)
+        q2 = self.hl_codec.expected_value(q2_lg)
+        q_min = torch.minimum(q1, q2)
+        return q_min - v, q_min, v
+
+    def shop_iql_loss(
+        self,
+        obs_core: torch.Tensor,
+        cands: torch.Tensor,
+        mask: torch.Tensor,
+        act_idx: torch.Tensor,
+        targets: torch.Tensor,
+        phase_oh: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        q1_lg, q2_lg, v = self.shop_q_logits_taken(obs_core, cands, mask, act_idx, phase_oh)
+        l_q = 0.5 * (self.hl_codec.loss(q1_lg, targets) + self.hl_codec.loss(q2_lg, targets))
+        with torch.no_grad():
+            q_min = torch.minimum(self.hl_codec.expected_value(q1_lg), self.hl_codec.expected_value(q2_lg))
+        diff = q_min - v
+        w_exp = torch.where(diff < 0.0, 1.0 - self.tau_iql, self.tau_iql)
+        l_v = (w_exp * diff.pow(2)).mean()
+        return l_q, l_v
+
+    def _pack_dock(
+        self,
+        obs_core: torch.Tensor,
+        dock_obs: torch.Tensor,
+        phase_oh: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        parts = [obs_core, dock_obs]
+        if self.use_phase:
+            parts.append(phase_oh if phase_oh is not None else obs_core.new_zeros((obs_core.shape[0], 4)))
+        return torch.cat(parts, dim=-1)
+
+    def dock_iql_loss(
+        self,
+        obs_core: torch.Tensor,
+        dock_obs: torch.Tensor,
+        act: torch.Tensor,
+        targets: torch.Tensor,
+        phase_oh: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        x = self.dk_norm(self._pack_dock(obs_core, dock_obs, phase_oh))
+        B = x.shape[0]
+        K = self.num_bins
+        a_idx = act.long().clamp(0, 1)
+        q1_all = self.dk_q1_out(self.dk_q1_b(_rms_sphere_norm(F.silu(self.dk_q1_in(x))))).reshape(B, 2, K)
+        q2_all = self.dk_q2_out(self.dk_q2_b(_rms_sphere_norm(F.silu(self.dk_q2_in(x))))).reshape(B, 2, K)
+        ar = torch.arange(B, device=x.device)
+        q1_a = q1_all[ar, a_idx]
+        q2_a = q2_all[ar, a_idx]
+        l_q = 0.5 * (self.hl_codec.loss(q1_a, targets) + self.hl_codec.loss(q2_a, targets))
+        v = self.dk_v_out(_rms_sphere_norm(F.silu(self.dk_v_in(x)))).squeeze(-1)
+        with torch.no_grad():
+            q_min = torch.minimum(self.hl_codec.expected_value(q1_a), self.hl_codec.expected_value(q2_a))
+        diff = q_min - v
+        w_exp = torch.where(diff < 0.0, 1.0 - self.tau_iql, self.tau_iql)
+        l_v = (w_exp * diff.pow(2)).mean()
+        return l_q, l_v
+
+    @torch.no_grad()
+    def dock_iql_advantage(
+        self,
+        obs_core: torch.Tensor,
+        dock_obs: torch.Tensor,
+        act: torch.Tensor,
+        phase_oh: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        x = self.dk_norm(self._pack_dock(obs_core, dock_obs, phase_oh))
+        B = x.shape[0]
+        K = self.num_bins
+        a_idx = act.long().clamp(0, 1)
+        q1_all = self.dk_q1_out(self.dk_q1_b(_rms_sphere_norm(F.silu(self.dk_q1_in(x))))).reshape(B, 2, K)
+        q2_all = self.dk_q2_out(self.dk_q2_b(_rms_sphere_norm(F.silu(self.dk_q2_in(x))))).reshape(B, 2, K)
+        ar = torch.arange(B, device=x.device)
+        q_min = torch.minimum(
+            self.hl_codec.expected_value(q1_all[ar, a_idx]),
+            self.hl_codec.expected_value(q2_all[ar, a_idx]),
+        )
+        v = self.dk_v_out(_rms_sphere_norm(F.silu(self.dk_v_in(x)))).squeeze(-1)
+        return q_min - v, v
+
+    @torch.no_grad()
+    def project_weights(self) -> None:
+        for m in (self.sh_ctx_b, self.sh_q1_b, self.sh_q2_b, self.dk_q1_b, self.dk_q2_b):
+            project_linear_rows_l2(m)
+
+
+class ShopDockIQLReplay:
+    """24-update CPU ring buffer for rare Shop (~30k) & Dock (~10k) decisions with pre-dock obs_core."""
+
+    def __init__(self, max_updates: int = 24) -> None:
+        self.max_updates = int(max_updates)
+        self.shop_entries: list[dict[str, torch.Tensor]] = []
+        self.dock_entries: list[dict[str, torch.Tensor]] = []
+
+    def add_shop(
+        self,
+        h: torch.Tensor,
+        obs_core: torch.Tensor,
+        cands: torch.Tensor,
+        mask: torch.Tensor,
+        act: torch.Tensor,
+        ret: torch.Tensor,
+        phase_oh: torch.Tensor,
+    ) -> None:
+        if cands.shape[0] < 2:
+            return
+        self.shop_entries.append({
+            "h": h.detach().cpu().clone(),
+            "core": obs_core.detach().cpu().to(torch.float16).clone(),
+            "cands": cands.detach().cpu().to(torch.float16).clone(),
+            "mask": mask.detach().cpu().clone(),
+            "act": act.detach().cpu().clone(),
+            "ret": ret.detach().cpu().clone(),
+            "ph": phase_oh.detach().cpu().clone(),
+        })
+        if len(self.shop_entries) > self.max_updates:
+            self.shop_entries.pop(0)
+
+    def add_dock(
+        self,
+        h: torch.Tensor,
+        obs_core: torch.Tensor,
+        dock_obs: torch.Tensor,
+        act: torch.Tensor,
+        ret: torch.Tensor,
+        phase_oh: torch.Tensor,
+    ) -> None:
+        if dock_obs.shape[0] < 2:
+            return
+        self.dock_entries.append({
+            "h": h.detach().cpu().clone(),
+            "core": obs_core.detach().cpu().to(torch.float16).clone(),
+            "obs": dock_obs.detach().cpu().clone(),
+            "act": act.detach().cpu().clone(),
+            "ret": ret.detach().cpu().clone(),
+            "ph": phase_oh.detach().cpu().clone(),
+        })
+        if len(self.dock_entries) > self.max_updates:
+            self.dock_entries.pop(0)
+
+    def all_shop(self) -> Optional[dict[str, torch.Tensor]]:
+        if not self.shop_entries:
+            return None
+        return {k: torch.cat([e[k] for e in self.shop_entries], dim=0) for k in self.shop_entries[0]}
+
+    def all_dock(self) -> Optional[dict[str, torch.Tensor]]:
+        if not self.dock_entries:
+            return None
+        return {k: torch.cat([e[k] for e in self.dock_entries], dim=0) for k in self.dock_entries[0]}
+
+
+def shop_awr_loss(
+    live_raw_lg: torch.Tensor,
+    anc_raw_lg: torch.Tensor,
+    act: torch.Tensor,
+    adv_iql: torch.Tensor,
+    mask: torch.Tensor,
+    inv_sh_t: float,
+    beta: float = 1.0,
+    w_max: float = 12.0,
+    kl_coef: float = 0.5,
+    ent_coef: float = 0.006,
+) -> tuple[torch.Tensor, float]:
+    """
+    Zero-IS Advantage-Weighted Regression (AWAC/IQL) for the 64-arm Shopper over
+    24 updates of past experience, anchored analytically via `exact_shop_kl`.
+    """
+    lg = (live_raw_lg * inv_sh_t).masked_fill(~mask, -1e9)
+    log_p = F.log_softmax(lg, dim=-1)
+    chosen_lp = log_p.gather(1, act.unsqueeze(1)).squeeze(1)
+    adv_n = (adv_iql - adv_iql.mean()) / adv_iql.std().clamp(min=1e-4)
+    w = torch.exp((adv_n / max(0.1, beta)).clamp(-6.0, 4.0)).clamp(0.0, w_max)
+    w = w / w.mean().clamp(min=1e-4)
+    awr = -(w.detach() * chosen_lp).mean()
+    kl = exact_shop_kl(anc_raw_lg.detach(), live_raw_lg, mask, inv_sh_t)
+    probs = torch.exp(log_p).masked_fill(~mask, 0.0)
+    ent = -(probs * log_p.clamp(min=-20.0)).sum(dim=-1).mean()
+    reg = 2.0e-4 * (live_raw_lg.pow(2) * mask.float()).sum() / mask.float().sum().clamp(min=1.0)
+    return awr + kl_coef * kl - ent_coef * ent + reg, float(kl.item())
+
+
+# ── 4. MR.Q / REPPO Self-Predictive Multi-Horizon Latent World Model ────────
+
+class MRQWorldModel(nn.Module):
+    """
+    ICLR 2025 MR.Q + ICLR 2026 REPPO Self-Predictive Latent World Model &
+    Imminent Hazard Predictor trained on the 50/50 RLPD replay ring buffer.
+
+    Backpropagates ONLY into the 7 FP entity encoders (`enc_params`) + its own
+    training-only predictor heads — 100% decoupled from 1-bit `PureBitLinear`
+    Notch counters! Zero exported bytes, zero inference latency.
+    """
+
+    def __init__(
+        self,
+        z_dim: int,
+        act_dim: int,
+        horizons: tuple[int, ...] = (1, 4, 10),
+        hidden: int = 384,
+    ) -> None:
+        super().__init__()
+        self.z_dim = int(z_dim)
+        self.act_dim = int(act_dim)
+        self.horizons = tuple(int(k) for k in horizons)
+
+        # Action-chunk conditioned multi-horizon latent predictor + reward head
+        self.dyn_heads = nn.ModuleList([
+            nn.Sequential(
+                nn.Linear(self.z_dim + self.act_dim, hidden),
+                nn.SiLU(),
+                nn.Linear(hidden, self.z_dim),
+            )
+            for _ in self.horizons
+        ])
+        self.rew_heads = nn.ModuleList([
+            nn.Sequential(
+                nn.Linear(self.z_dim, 128),
+                nn.SiLU(),
+                nn.Linear(128, 1),
+            )
+            for _ in self.horizons
+        ])
+        # 3 binary imminent-hazard logits from z_t:
+        # [0] imminent_death_1.5s, [1] imminent_combat_gain_0.8s, [2] imminent_sentry_0.8s
+        self.haz_head = nn.Sequential(
+            nn.Linear(self.z_dim, 192),
+            nn.SiLU(),
+            nn.Linear(192, 3),
+        )
+
+    def compute_loss(
+        self,
+        model,
+        ema_enc_model,
+        obs_seq: torch.Tensor,      # [B, L, O]
+        act_seq: torch.Tensor,      # [B, L, A]
+        rew_seq: torch.Tensor,      # [B, L]
+        done_seq: torch.Tensor,     # [B, L]
+        new_seq: torch.Tensor,      # [B, L]
+        *,
+        dyn_coef: float = 1.0,
+        rew_coef: float = 0.5,
+        haz_coef: float = 0.5,
+        eq_kwargs: Optional[dict] = None,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        B, L, O = obs_seq.shape
+        max_k = max(self.horizons)
+        T0 = L - max_k
+        if T0 < 2:
+            z0 = obs_seq.new_tensor(0.0, requires_grad=True)
+            return z0, {"dyn": 0.0, "rew": 0.0, "haz": 0.0}
+
+        # Live FP encoder pass ONLY on anchor steps t = 0 .. T0-1 (fast!)
+        obs_anc = obs_seq[:, :T0].reshape(B * T0, O)
+        z_anc = model.encode_trunk(obs_anc).reshape(B, T0, self.z_dim)
+
+        # EMA target encoder pass (stop-gradient) on all target steps t = 1 .. L-1
+        with torch.no_grad():
+            z_tgt_all = ema_enc_model.encode_trunk(obs_seq.reshape(B * L, O)).reshape(B, L, self.z_dim)
+            z_tgt_norm = z_tgt_all / z_tgt_all.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+
+            # Validity mask across step boundaries: valid if no done[u] or new[u+1] occurred in [t, t+k)
+            step_cont = ((1.0 - done_seq[:, :-1]) * (1.0 - new_seq[:, 1:])).clamp(0.0, 1.0)  # [B, L-1]
+
+        dyn_loss = z_anc.new_tensor(0.0)
+        rew_loss = z_anc.new_tensor(0.0)
+        z_anc_flat = z_anc.reshape(B * T0, self.z_dim)
+
+        for h_idx, k in enumerate(self.horizons):
+            # Action-chunk summary over [t, t+k)
+            a_sum = act_seq[:, :T0].clone()
+            r_sum = rew_seq[:, :T0].clone()
+            valid = step_cont[:, :T0].clone()
+            for j in range(1, k):
+                a_sum = a_sum + act_seq[:, j : j + T0]
+                r_sum = r_sum + rew_seq[:, j : j + T0] * valid
+                valid = valid * step_cont[:, j : j + T0]
+            a_mean = (a_sum / float(k)).reshape(B * T0, self.act_dim)
+            v_flat = valid.reshape(B * T0)
+            v_denom = v_flat.sum().clamp(min=1.0)
+
+            z_hat = self.dyn_heads[h_idx](torch.cat([z_anc_flat, a_mean], dim=-1))
+            z_hat_n = z_hat / z_hat.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+            z_t_n = z_tgt_norm[:, k : k + T0].reshape(B * T0, self.z_dim)
+            # Cosine MSE: ||norm(z_hat) - norm(z_tgt)||^2 in [0, 4]
+            d_per = (z_hat_n - z_t_n).pow(2).sum(dim=-1)
+            dyn_loss = dyn_loss + (d_per * v_flat).sum() / v_denom
+
+            # Symlog window reward prediction
+            r_hat = self.rew_heads[h_idx](z_hat).squeeze(-1)
+            r_tgt = symlog(r_sum.reshape(B * T0))
+            r_per = F.smooth_l1_loss(r_hat, r_tgt, reduction="none")
+            rew_loss = rew_loss + (r_per * v_flat).sum() / v_denom
+
+        dyn_loss = dyn_loss / float(len(self.horizons))
+        rew_loss = rew_loss / float(len(self.horizons))
+
+        # 3 Imminent-Hazard targets extracted purely from replay sequences (ZERO worker changes!)
+        with torch.no_grad():
+            h_d_win = min(L - T0, 30)  # up to 1.5s ahead
+            h_c_win = min(L - T0, 16)  # up to 0.8s ahead
+            # Death within next window (respecting episode reset via new_seq)
+            death_tgt = torch.zeros((B, T0), device=obs_seq.device)
+            comb_tgt = torch.zeros((B, T0), device=obs_seq.device)
+            sent_tgt = torch.zeros((B, T0), device=obs_seq.device)
+            alive_run = torch.ones((B, T0), device=obs_seq.device)
+            for j in range(h_d_win):
+                if j > 0:
+                    alive_run = alive_run * (1.0 - new_seq[:, j : j + T0])
+                death_tgt = torch.maximum(death_tgt, done_seq[:, j : j + T0] * alive_run)
+                if j < h_c_win:
+                    comb_tgt = torch.maximum(comb_tgt, (rew_seq[:, j : j + T0] > 0.35).float() * alive_run)
+                    if O > 60:
+                        sent_tgt = torch.maximum(sent_tgt, (obs_seq[:, j : j + T0, 60] > 0.5).float() * alive_run)
+            haz_tgt = torch.stack([death_tgt, comb_tgt, sent_tgt], dim=-1).reshape(B * T0, 3)
+
+        haz_lg = self.haz_head(z_anc_flat)
+        haz_loss = F.binary_cross_entropy_with_logits(haz_lg, haz_tgt)
+
+        total = dyn_coef * dyn_loss + rew_coef * rew_loss + haz_coef * haz_loss
+        if eq_kwargs is not None:
+            total = total + encoder_equilibrium_loss(obs_anc, z_anc_flat, **eq_kwargs)
+
+        return total, {
+            "dyn": float(dyn_loss.item()),
+            "rew": float(rew_loss.item()),
+            "haz": float(haz_loss.item()),
+        }
+
+
+@torch.no_grad()
+def update_ema_encoder_weights(
+    ema_model: nn.Module,
+    live_model: nn.Module,
+    enc_prefixes: tuple[str, ...],
+    tau: float = 0.02,
+) -> None:
+    """Polyak-EMA update strictly on the 7 FP entity encoder branches."""
+    for (n_e, p_e), (_, p_l) in zip(ema_model.named_parameters(), live_model.named_parameters()):
+        if n_e.startswith(enc_prefixes):
+            p_e.mul_(1.0 - tau).add_(p_l, alpha=tau)
