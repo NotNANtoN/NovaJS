@@ -63,6 +63,7 @@ const MEGA_BOT_DOCTRINE_RING: readonly MegaBotDoctrine[] = [
 ] as const;
 
 const FFA_BOT_ID_RE = /^ffa-(\d+)$/i;
+const doctrineByBotIdCache = new Map<string, MegaBotDoctrine | undefined>();
 
 /**
  * Maps a Sol `ffa_mega` bot ID (`ffa-0`..`ffa-15`, etc.) to its faction
@@ -71,11 +72,19 @@ const FFA_BOT_ID_RE = /^ffa-(\d+)$/i;
  */
 export function resolveMegaBotDoctrine(botId: string | undefined): MegaBotDoctrine | undefined {
     if (!botId) return undefined;
+    const hit = doctrineByBotIdCache.get(botId);
+    if (hit !== undefined || doctrineByBotIdCache.has(botId)) return hit;
     const m = FFA_BOT_ID_RE.exec(botId.trim());
-    if (!m) return undefined;
-    const idx = Number(m[1]);
-    if (!Number.isFinite(idx) || idx < 0) return undefined;
-    return MEGA_BOT_DOCTRINE_RING[idx % MEGA_BOT_DOCTRINE_RING.length];
+    let res: MegaBotDoctrine | undefined;
+    if (m) {
+        const idx = Number(m[1]);
+        if (Number.isFinite(idx) && idx >= 0) {
+            res = MEGA_BOT_DOCTRINE_RING[idx % MEGA_BOT_DOCTRINE_RING.length];
+        }
+    }
+    if (doctrineByBotIdCache.size > 256) doctrineByBotIdCache.clear();
+    doctrineByBotIdCache.set(botId, res);
+    return res;
 }
 
 export function doctrineHomePlanetId(doctrine: MegaBotDoctrine): string {
@@ -259,8 +268,8 @@ export const MEGA_HUB_SPECS: readonly MegaHubSpec[] = [
         hasCommodity: true,
         flags: MAJOR_PLANET_HUB_FLAGS,
         shipNums: new Set<number>([
-            // Starters
-            128, 129, 136,
+            // Universal civilian starters, hauler & Asteroid Miner
+            128, 129, 136, 379,
             // Full Auroran Empire line + Thunderhead (157) + Auroran Thunderforge (380)
             138, 139, 152, 153, 154, 155, 156, 157, 380,
         ]),
@@ -294,8 +303,8 @@ export const MEGA_HUB_SPECS: readonly MegaHubSpec[] = [
         hasCommodity: true,
         flags: MAJOR_STATION_HUB_FLAGS,
         shipNums: new Set<number>([
-            // Starters
-            128, 129,
+            // Universal civilian starters, hauler & Asteroid Miner
+            128, 129, 136, 379,
             // Full Polaris line (Arachnid, Dragon, Cambrian, Manta, Scarab, Striker, Raven, Sprite, Zephyr)
             158, 159, 160, 161, 162, 163, 164, 182, 256,
         ]),
@@ -332,8 +341,8 @@ export const MEGA_HUB_SPECS: readonly MegaHubSpec[] = [
         hasCommodity: true,
         flags: MAJOR_PLANET_HUB_FLAGS,
         shipNums: new Set<number>([
-            // Starters
-            128, 129,
+            // Universal civilian starters, hauler & Asteroid Miner
+            128, 129, 136, 379,
             // Full Pirate line + Kestrel (378)
             146, 147, 148, 149, 150, 151, 166, 275, 378,
         ]),
@@ -371,8 +380,8 @@ export const MEGA_HUB_SPECS: readonly MegaHubSpec[] = [
         hasCommodity: true,
         flags: MAJOR_PLANET_HUB_FLAGS,
         shipNums: new Set<number>([
-            // Starters
-            128, 129,
+            // Universal civilian starters, hauler & Asteroid Miner
+            128, 129, 136, 379,
             // Full Rebel & Wild Geese line
             177, 178, 179, 180, 181, 191, 274, 276, 412,
         ]),

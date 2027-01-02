@@ -121,9 +121,18 @@ def commit_module_notch(
     min_scale: float = 0.002,
     max_scale: float = 4.0,
     max_median_ratio: float = 5.0,
+    known_grad_n: Optional[int] = None,
 ) -> tuple[int, float]:
-    """Commit ONE No-PE3 Notch conviction step across all PureBitLinear layers in `module`."""
+    """Commit ONE No-PE3 Notch conviction step across all PureBitLinear layers in `module` (zero per-layer CUDA syncs!)."""
     layers = _collect_notch_layers(module)
+    if not layers:
+        return 0, 0.0
+    dev = layers[0].w_int.device
+    flips_acc = torch.zeros((1,), device=dev, dtype=torch.int32) if dev.type == "cuda" else None
+    if known_grad_n is None and layers[0]._grad_accum is None:
+        known_grad_n = int(layers[0]._grad_accum_n_buf.item())
+        if known_grad_n <= 0:
+            return 0, 0.0
     flips = 0
     tot = 0
     for l in layers:
@@ -133,10 +142,14 @@ def commit_module_notch(
             mom_beta=mom_beta,
             noise_th=0.0,
             snr_gate=False,
+            flips_out=flips_acc,
+            known_grad_n=known_grad_n,
         )
         l.clamp_scale(min_scale=min_scale, max_scale=max_scale, max_median_ratio=max_median_ratio)
         flips += int(fl)
         tot += int(l.w_int.numel())
+    if flips_acc is not None:
+        flips += int(flips_acc.item())
     return flips, flips / float(max(1, tot))
 
 
@@ -291,8 +304,8 @@ class SimBaV2TwinSpaceCritic(nn.Module):
         return _collect_notch_layers(self)
 
     @torch.no_grad()
-    def commit_morris(self, step_rate: float = 56.0, ema_beta: float = 0.95, mom_beta: float = 0.80) -> tuple[int, float]:
-        return commit_module_notch(self, step_rate=step_rate, ema_beta=ema_beta, mom_beta=mom_beta)
+    def commit_morris(self, step_rate: float = 56.0, ema_beta: float = 0.95, mom_beta: float = 0.80, known_grad_n: Optional[int] = None) -> tuple[int, float]:
+        return commit_module_notch(self, step_rate=step_rate, ema_beta=ema_beta, mom_beta=mom_beta, known_grad_n=known_grad_n)
 
     @torch.no_grad()
     def project_weights(self) -> None:
@@ -468,6 +481,10 @@ def compute_retrace_targets_for_chunks(
     ema_boot_blend: float = 0.75,
     eval_bs_chunks: int = 256,
     return_actor_data: bool = False,
+    encode_fn=None,
+    ema_pred_fn=None,
+    forward_fn=None,
+    keep_on_device: bool = False,
 ):
     """
     Runs ONE fast batched GPU pass to compute 100% FRESH non-stale `z_t` and
@@ -510,14 +527,22 @@ def compute_retrace_targets_for_chunks(
             ph_oh_seq = ph_oh.unsqueeze(1).expand(B, L, 4).reshape(B * L, 4)
 
             obs_flat = obs_b.reshape(B * L, O)
-            z_flat = model.encode_trunk(obs_flat)
+            z_flat = encode_fn(obs_flat) if encode_fn is not None else model.encode_trunk(obs_flat)
             core_flat = obs_flat[:, :core_dim]
-            vf_flat, vs_flat = ema_space_critic.predict_dual(z_flat, core_flat, ph_oh_seq, conservative=False)
+            vf_flat, vs_flat = (
+                ema_pred_fn(z_flat, core_flat, ph_oh_seq, conservative=False)
+                if ema_pred_fn is not None
+                else ema_space_critic.predict_dual(z_flat, core_flat, ph_oh_seq, conservative=False)
+            )
             vf = vf_flat.reshape(B, L)
             vs = vs_flat.reshape(B, L)
 
             h0 = torch.zeros((B, model.gru_h), device=device, dtype=torch.float32)
-            lg_cur, _, _, _ = model.forward_flight_seq(obs_b, new_b, h0)
+            lg_cur, _, _, _ = (
+                forward_fn(obs_b, new_b, h0)
+                if forward_fn is not None
+                else model.forward_flight_seq(obs_b, new_b, h0)
+            )
 
             a_turn = act_b[..., 0]
             mu_cur = lg_cur[..., 0]
@@ -569,11 +594,18 @@ def compute_retrace_targets_for_chunks(
                 ret_s[:, t] = vs[:, t] + acc_s
 
             M = L - 1
-            z_list.append(z_flat.reshape(B, L, -1)[:, :M].reshape(B * M, -1).cpu())
-            core_list.append(core_flat.reshape(B, L, -1)[:, :M].reshape(B * M, -1).cpu())
-            ph_list.append(ph_oh_seq.reshape(B, L, 4)[:, :M].reshape(B * M, 4).cpu())
-            rf_list.append(ret_f[:, :M].reshape(B * M).cpu())
-            rs_list.append(ret_s[:, :M].reshape(B * M).cpu())
+            if keep_on_device:
+                z_list.append(z_flat.reshape(B, L, -1)[:, :M].reshape(B * M, -1))
+                core_list.append(core_flat.reshape(B, L, -1)[:, :M].reshape(B * M, -1))
+                ph_list.append(ph_oh_seq.reshape(B, L, 4)[:, :M].reshape(B * M, 4))
+                rf_list.append(ret_f[:, :M].reshape(B * M))
+                rs_list.append(ret_s[:, :M].reshape(B * M))
+            else:
+                z_list.append(z_flat.reshape(B, L, -1)[:, :M].reshape(B * M, -1).cpu())
+                core_list.append(core_flat.reshape(B, L, -1)[:, :M].reshape(B * M, -1).cpu())
+                ph_list.append(ph_oh_seq.reshape(B, L, 4)[:, :M].reshape(B * M, 4).cpu())
+                rf_list.append(ret_f[:, :M].reshape(B * M).cpu())
+                rs_list.append(ret_s[:, :M].reshape(B * M).cpu())
             if return_actor_data:
                 adv_b = (0.7 * (ret_f[:, :M] - vf[:, :M]) + 0.3 * (ret_s[:, :M] - vs[:, :M]))
                 act_obs_l.append(obs_b[:, :M].to(torch.float16).cpu())
@@ -1001,8 +1033,8 @@ class MRQWorldModel(nn.Module):
         return _collect_notch_layers(self)
 
     @torch.no_grad()
-    def commit_morris(self, step_rate: float = 56.0, ema_beta: float = 0.95, mom_beta: float = 0.80) -> tuple[int, float]:
-        return commit_module_notch(self, step_rate=step_rate, ema_beta=ema_beta, mom_beta=mom_beta)
+    def commit_morris(self, step_rate: float = 56.0, ema_beta: float = 0.95, mom_beta: float = 0.80, known_grad_n: Optional[int] = None) -> tuple[int, float]:
+        return commit_module_notch(self, step_rate=step_rate, ema_beta=ema_beta, mom_beta=mom_beta, known_grad_n=known_grad_n)
 
     @torch.no_grad()
     def project_weights(self) -> None:

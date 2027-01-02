@@ -115,6 +115,7 @@ export interface TacticalShipSummary {
     spawnProtected: boolean;
     safeOrbit: boolean;
     isDisabled: boolean;
+    cloakAlpha: number;
     ownerUuid: string | undefined;
 }
 
@@ -321,6 +322,7 @@ export function buildTacticalShipSummaries(
             playerStore,
         );
 
+        const candCloakAlpha = candidateCloak?.cloaked ? (candidateCloak.alpha ?? 1) : 1;
         let entry = tacticalShipScratch[count];
         if (!entry) {
             entry = {
@@ -348,6 +350,7 @@ export function buildTacticalShipSummaries(
                 spawnProtected: Boolean(row[20]?.spawnProtected),
                 safeOrbit: Boolean(row[20]?.safeOrbit),
                 isDisabled: Boolean(candidateDisabled),
+                cloakAlpha: candCloakAlpha,
                 ownerUuid: candidateOwnerUuid,
             };
             tacticalShipScratch[count] = entry;
@@ -376,6 +379,7 @@ export function buildTacticalShipSummaries(
             entry.spawnProtected = Boolean(row[20]?.spawnProtected);
             entry.safeOrbit = Boolean(row[20]?.safeOrbit);
             entry.isDisabled = Boolean(candidateDisabled);
+            entry.cloakAlpha = candCloakAlpha;
             entry.ownerUuid = candidateOwnerUuid;
         }
         if (runtime) {

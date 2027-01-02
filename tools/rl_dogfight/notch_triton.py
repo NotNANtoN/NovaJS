@@ -184,8 +184,10 @@ if HAS_TRITON:
         stride_wk,
         stride_gn,
         stride_gk,
+        accum_scale,
         BINARY_ACT: tl.constexpr,
         SPLIT_M: tl.constexpr,
+        ACCUM_DIRECT: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
         BLOCK_M: tl.constexpr,
@@ -223,18 +225,26 @@ if HAS_TRITON:
                 x_tile = tl.where(mask_m[:, None] & mask_k[None, :], x_tile, 0.0)
             acc = tl.dot(dy_t, x_tile.to(tl.bfloat16), acc=acc, out_dtype=tl.float32)
 
-        if SPLIT_M == 1:
-            tl.store(
-                g_out_ptr + offs_n[:, None] * stride_gn + offs_k[None, :] * stride_gk,
-                acc,
-                mask=mask_n[:, None] & mask_k[None, :],
-            )
+        if ACCUM_DIRECT:
+            if accum_scale > 0.0:
+                tl.atomic_add(
+                    g_out_ptr + offs_n[:, None] * stride_gn + offs_k[None, :] * stride_gk,
+                    acc * accum_scale,
+                    mask=mask_n[:, None] & mask_k[None, :],
+                )
         else:
-            tl.atomic_add(
-                g_out_ptr + offs_n[:, None] * stride_gn + offs_k[None, :] * stride_gk,
-                acc,
-                mask=mask_n[:, None] & mask_k[None, :],
-            )
+            if SPLIT_M == 1:
+                tl.store(
+                    g_out_ptr + offs_n[:, None] * stride_gn + offs_k[None, :] * stride_gk,
+                    acc,
+                    mask=mask_n[:, None] & mask_k[None, :],
+                )
+            else:
+                tl.atomic_add(
+                    g_out_ptr + offs_n[:, None] * stride_gn + offs_k[None, :] * stride_gk,
+                    acc,
+                    mask=mask_n[:, None] & mask_k[None, :],
+                )
 
         # Fused dscale reduction directly against int8 w_int (zero FP32 w_f allocation!)
         w_tile = tl.load(
@@ -277,6 +287,7 @@ if HAS_TRITON:
         rng_seed,
         IS_TERNARY: tl.constexpr,
         HAS_DECAY: tl.constexpr,
+        ZERO_GRAD_AFTER: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):
         """Single-kernel SRAM-fused No-PE3 Notch Morris optimizer (1 CTA per output row)."""
@@ -291,6 +302,8 @@ if HAS_TRITON:
         tl.store(scale_ptr + row, sc_w)
 
         g_u = tl.load(g_ptr + row * stride_g + offs_k, mask=mask, other=0.0).to(tl.float32) * inv_grad_n
+        if ZERO_GRAD_AFTER:
+            tl.store(g_ptr + row * stride_g + offs_k, tl.zeros((BLOCK_K,), dtype=tl.float32), mask=mask)
         w_old_i8 = tl.load(w_ptr + row * stride_w + offs_k, mask=mask, other=0)
         w_f = w_old_i8.to(tl.float32)
 
@@ -598,8 +611,10 @@ def notch_linear_bwd_triton(
         w_c.stride(1),
         g_unscaled.stride(0),
         g_unscaled.stride(1),
+        1.0,
         BINARY_ACT=binary_act,
         SPLIT_M=SPLIT_M,
+        ACCUM_DIRECT=False,
         BLOCK_N=BN_W,
         BLOCK_K=BK_W,
         BLOCK_M=BM_W,
@@ -609,6 +624,193 @@ def notch_linear_bwd_triton(
 
     dbias = dy_2d.to(torch.float32).sum(dim=0).to(scale.dtype) if has_bias else None
     return dx_2d.to(grad_output.dtype).reshape_as(x), g_unscaled, dscale.to(scale.dtype), dbias
+
+
+def notch_linear_bwd_direct_accum_triton(
+    grad_output: torch.Tensor,
+    x: torch.Tensor,
+    w_int: torch.Tensor,
+    scale: torch.Tensor,
+    grad_accum: torch.Tensor,
+    accum_scale: float,
+    binary_act: bool,
+    has_bias: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused backward that directly atomic-adds `g_unscaled * accum_scale` into `grad_accum` (zero alloc!)."""
+    K = x.shape[-1]
+    N = w_int.shape[0]
+    dy_2d = grad_output.reshape(-1, N).contiguous()
+    x_2d = x.reshape(-1, K).contiguous()
+    M = dy_2d.shape[0]
+    w_c = w_int.contiguous()
+    sc_c = scale.contiguous()
+
+    dx_2d = torch.empty((M, K), device=x.device, dtype=torch.float32)
+    BM_X = 128 if M >= 128 else (64 if M >= 64 else 32)
+    BK_X = 64 if K >= 64 else 32
+    BN_X = 64 if N >= 64 else 32
+    _notch_linear_bwd_x_kernel[(triton.cdiv(M, BM_X), triton.cdiv(K, BK_X))](
+        dy_2d,
+        w_c,
+        sc_c,
+        dx_2d,
+        M,
+        N,
+        K,
+        dy_2d.stride(0),
+        dy_2d.stride(1),
+        w_c.stride(0),
+        w_c.stride(1),
+        dx_2d.stride(0),
+        dx_2d.stride(1),
+        BLOCK_M=BM_X,
+        BLOCK_K=BK_X,
+        BLOCK_N=BN_X,
+        num_warps=4,
+        num_stages=3,
+    )
+
+    BN_W = 64 if N >= 64 else 32
+    BK_W = 64 if K >= 64 else 32
+    BM_W = 64 if M >= 64 else 32
+    SPLIT_M = 4 if M >= 1024 else 1
+    dscale = torch.zeros((N,), device=x.device, dtype=torch.float32)
+    _notch_linear_bwd_w_dscale_splitm_kernel[(triton.cdiv(N, BN_W), triton.cdiv(K, BK_W), SPLIT_M)](
+        dy_2d,
+        x_2d,
+        w_c,
+        grad_accum,
+        dscale,
+        M,
+        N,
+        K,
+        dy_2d.stride(0),
+        dy_2d.stride(1),
+        x_2d.stride(0),
+        x_2d.stride(1),
+        w_c.stride(0),
+        w_c.stride(1),
+        grad_accum.stride(0),
+        grad_accum.stride(1),
+        float(accum_scale),
+        BINARY_ACT=binary_act,
+        SPLIT_M=SPLIT_M,
+        ACCUM_DIRECT=True,
+        BLOCK_N=BN_W,
+        BLOCK_K=BK_W,
+        BLOCK_M=BM_W,
+        num_warps=4,
+        num_stages=3,
+    )
+
+    dbias = dy_2d.to(torch.float32).sum(dim=0).to(scale.dtype) if has_bias else torch.empty((0,), device=x.device, dtype=scale.dtype)
+    return dx_2d.to(grad_output.dtype).reshape_as(x), dscale.to(scale.dtype), dbias
+
+
+# ── torch.compile / CUDA-Graph-Compatible Custom Ops for PureBitLinear ───────
+if hasattr(torch, "library") and hasattr(torch.library, "custom_op"):
+
+    @torch.library.custom_op("notch::bit_linear_bwd", mutates_args=("grad_accum", "grad_accum_n"))
+    def _op_bit_linear_bwd(
+        grad_output: torch.Tensor,
+        x: torch.Tensor,
+        w_int: torch.Tensor,
+        scale: torch.Tensor,
+        grad_accum: torch.Tensor,
+        grad_accum_n: torch.Tensor,
+        accum_scale: float,
+        binary_act: bool,
+        has_bias: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        dx, dscale, dbias = notch_linear_bwd_direct_accum_triton(
+            grad_output, x, w_int, scale, grad_accum, accum_scale, binary_act, has_bias
+        )
+        if accum_scale > 0.0:
+            grad_accum_n.add_(1)
+        return dx, dscale, dbias
+
+    @_op_bit_linear_bwd.register_fake
+    def _op_bit_linear_bwd_fake(
+        grad_output: torch.Tensor,
+        x: torch.Tensor,
+        w_int: torch.Tensor,
+        scale: torch.Tensor,
+        grad_accum: torch.Tensor,
+        grad_accum_n: torch.Tensor,
+        accum_scale: float,
+        binary_act: bool,
+        has_bias: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        dx = torch.empty_like(x)
+        dscale = torch.empty_like(scale)
+        dbias = torch.empty_like(scale) if has_bias else torch.empty((0,), device=x.device, dtype=scale.dtype)
+        return dx, dscale, dbias
+
+    @torch.library.custom_op("notch::bit_linear", mutates_args=())
+    def _op_bit_linear(
+        x: torch.Tensor,
+        scale: torch.Tensor,
+        bias: Optional[torch.Tensor],
+        w_int: torch.Tensor,
+        grad_accum: torch.Tensor,
+        grad_accum_n: torch.Tensor,
+        accum_scale: float,
+        binary_act: bool,
+    ) -> torch.Tensor:
+        return notch_linear_fwd_triton(x, w_int, scale, bias, binary_act)
+
+    @_op_bit_linear.register_fake
+    def _op_bit_linear_fake(
+        x: torch.Tensor,
+        scale: torch.Tensor,
+        bias: Optional[torch.Tensor],
+        w_int: torch.Tensor,
+        grad_accum: torch.Tensor,
+        grad_accum_n: torch.Tensor,
+        accum_scale: float,
+        binary_act: bool,
+    ) -> torch.Tensor:
+        return torch.empty((*x.shape[:-1], w_int.shape[0]), device=x.device, dtype=x.dtype)
+
+    def _op_bit_linear_setup_ctx(ctx, inputs, output):
+        x, scale, bias, w_int, grad_accum, grad_accum_n, accum_scale, binary_act = inputs
+        ctx.save_for_backward(x, scale, w_int, grad_accum, grad_accum_n)
+        ctx.has_bias = bias is not None
+        ctx.accum_scale = float(accum_scale)
+        ctx.binary_act = bool(binary_act)
+
+    def _op_bit_linear_autograd_bwd(ctx, grad_output):
+        x, scale, w_int, grad_accum, grad_accum_n = ctx.saved_tensors
+        dx, dscale, dbias = _op_bit_linear_bwd(
+            grad_output,
+            x,
+            w_int,
+            scale,
+            grad_accum,
+            grad_accum_n,
+            ctx.accum_scale,
+            ctx.binary_act,
+            ctx.has_bias,
+        )
+        return dx, dscale, (dbias if ctx.has_bias else None), None, None, None, None, None
+
+    _op_bit_linear.register_autograd(_op_bit_linear_autograd_bwd, setup_context=_op_bit_linear_setup_ctx)
+    HAS_COMPILE_CUSTOM_OP = True
+else:
+    HAS_COMPILE_CUSTOM_OP = False
+
+
+def notch_bit_linear_compiled(
+    x: torch.Tensor,
+    scale: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    w_int: torch.Tensor,
+    grad_accum: torch.Tensor,
+    grad_accum_n: torch.Tensor,
+    accum_scale: float,
+    binary_act: bool,
+) -> torch.Tensor:
+    return _op_bit_linear(x, scale, bias, w_int, grad_accum, grad_accum_n, accum_scale, binary_act)
 
 
 @torch.no_grad()
@@ -636,12 +838,14 @@ def notch_morris_commit_triton(
     z_lo: int,
     z_hi: int,
     multi_step_max: int,
+    flips_out: Optional[torch.Tensor] = None,
+    zero_grad_after: bool = False,
 ) -> int:
     N, K = w_int.shape
     BLOCK_K = triton.next_power_of_2(K)
     assert BLOCK_K <= 4096, f"K={K} exceeds single-row Triton SRAM kernel limit"
-    flips = torch.zeros((1,), device=w_int.device, dtype=torch.int32)
-    g_c = g_accum.contiguous()
+    flips = flips_out if flips_out is not None else torch.zeros((1,), device=w_int.device, dtype=torch.int32)
+    g_c = g_accum if g_accum.is_contiguous() else g_accum.contiguous()
     num_warps = 4 if BLOCK_K <= 512 else 8
     _notch_morris_commit_kernel[(N,)](
         g_c,
@@ -674,9 +878,12 @@ def notch_morris_commit_triton(
         _next_rng_seed(),
         IS_TERNARY=is_ternary,
         HAS_DECAY=(fsm_decay > 0.0),
+        ZERO_GRAD_AFTER=(zero_grad_after and (g_c is g_accum)),
         BLOCK_K=BLOCK_K,
         num_warps=num_warps,
     )
+    if flips_out is not None:
+        return 0
     return int(flips.item())
 
 

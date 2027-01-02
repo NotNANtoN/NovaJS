@@ -89,11 +89,32 @@ import {
     UnifiedFfaWeightsJson,
 } from '../../nova/src/nova_plugin/conquest/unified_ffa_brain';
 import { loadRetailGameDataSync } from './retail_game_data';
+import { tryEnableNativeBitnetAccel } from './native_bitnet_bridge';
 
 const MAGIC = 0x55464641; // 'UFFA'
 const FORMAT_VER = 2;
+const FORMAT_VER_FP16_OBS = 3;
 const MAX_SHOP_CANDS = 16;
 const MAX_SHOP_CANDS_V12 = 64;
+
+const _f32View = new Float32Array(1);
+const _u32View = new Uint32Array(_f32View.buffer);
+function float32ToFloat16Bits(val: number): number {
+    _f32View[0] = val;
+    const x = _u32View[0]!;
+    const sign = (x >>> 16) & 0x8000;
+    const exp = ((x >>> 23) & 0xff) - 127;
+    const mant = x & 0x007fffff;
+    if (exp === 128) return sign | 0x7c00 | (mant ? 0x0200 : 0);
+    if (exp > 15) return sign | 0x7bff;
+    if (exp < -14) {
+        if (exp < -24) return sign;
+        const m = (mant | 0x00800000) >>> (-14 - exp);
+        return sign | ((m + 0x00001000) >>> 13);
+    }
+    const h = sign | ((exp + 15) << 10) | ((mant + 0x00001000) >>> 13);
+    return h;
+}
 
 // Binary record strides (in Float32 elements)
 const FLIGHT_STRIDE = UNIFIED_OBS_DIM + UNIFIED_GRU_H + UNIFIED_FLIGHT_ACT_DIM + UNIFIED_FLIGHT_ACT_DIM + 6;
@@ -360,6 +381,7 @@ function writeBinaryDataset(
     actDim: number = UNIFIED_FLIGHT_ACT_DIM,
     shopDim: number = SHOPPER_FEAT_DIM,
     maxShopCands: number = MAX_SHOP_CANDS,
+    fp16Obs = false,
 ): { flightN: number; dockN: number; shopN: number } {
     const trajList = [...botTrajs];
     let flightN = 0;
@@ -386,10 +408,98 @@ function writeBinaryDataset(
     const shopN = allShop.length;
 
     const flightStride = obsDim + gruH + actDim + actDim + 8;
+    const flightTailStride = gruH + actDim + actDim + 8;
     const dockStride = gruH + DOCK_WAIT_OBS_DIM + 6;
     const shopStride = gruH + maxShopCands * shopDim + 8;
 
     const headerBytes = 10 * 4;
+    if (fp16Obs) {
+        // FORMAT_VER = 3: Split fp16 flight_obs [flightN, obsDim] (2x smaller I/O & PCIe!)
+        // followed by 4-byte-aligned fp32 flight_tail [flightN, tailStride] + dock + shop.
+        const obsBytesRaw = flightN * obsDim * 2;
+        const obsBytesAligned = (obsBytesRaw + 3) & ~3;
+        const tailAndRestFloats = flightN * flightTailStride + dockN * dockStride + shopN * shopStride;
+        const buf = Buffer.allocUnsafe(headerBytes + obsBytesAligned + tailAndRestFloats * 4);
+        const hdr = new Int32Array(buf.buffer, buf.byteOffset, 10);
+        hdr[0] = MAGIC;
+        hdr[1] = FORMAT_VER_FP16_OBS;
+        hdr[2] = flightN;
+        hdr[3] = dockN;
+        hdr[4] = shopN;
+        hdr[5] = obsDim;
+        hdr[6] = gruH;
+        hdr[7] = actDim;
+        hdr[8] = maxShopCands;
+        hdr[9] = shopDim;
+
+        const u16Obs = new Uint16Array(buf.buffer, buf.byteOffset + headerBytes, flightN * obsDim);
+        const f32 = new Float32Array(buf.buffer, buf.byteOffset + headerBytes + obsBytesAligned, tailAndRestFloats);
+        let obsOff = 0;
+        let off = 0;
+        for (let t = 0; t < trajList.length; t++) {
+            const tr = trajList[t]!;
+            if (tr.flatFlightStride === flightStride && tr.flatFlight && tr.flatFlightCount > 0) {
+                const src = tr.flatFlight;
+                const nRows = tr.flatFlightCount;
+                for (let r = 0; r < nRows; r++) {
+                    const rowBase = r * flightStride;
+                    for (let c = 0; c < obsDim; c++) {
+                        u16Obs[obsOff++] = float32ToFloat16Bits(src[rowBase + c]!);
+                    }
+                    const tailBase = rowBase + obsDim;
+                    for (let c = 0; c < flightTailStride; c++) {
+                        f32[off++] = src[tailBase + c]!;
+                    }
+                }
+            } else {
+                for (let i = 0; i < tr.flight.length; i++) {
+                    const r = tr.flight[i]!;
+                    for (let c = 0; c < obsDim; c++) {
+                        u16Obs[obsOff++] = float32ToFloat16Bits(r.obs[c]!);
+                    }
+                    f32.set(r.gruBefore.length === gruH ? r.gruBefore : r.gruBefore.subarray(0, gruH), off); off += gruH;
+                    f32.set(r.rawLogits.length === actDim ? r.rawLogits : r.rawLogits.subarray(0, actDim), off); off += actDim;
+                    f32.set(r.sampledAct.length === actDim ? r.sampledAct : r.sampledAct.subarray(0, actDim), off); off += actDim;
+                    f32[off++] = r.rew;
+                    f32[off++] = r.dtSec;
+                    f32[off++] = r.done;
+                    f32[off++] = r.isNewEp;
+                    f32[off++] = r.intent;
+                    f32[off++] = r.intentResel;
+                    f32[off++] = 4;
+                    f32[off++] = 0;
+                }
+            }
+        }
+        for (let i = 0; i < dockN; i++) {
+            const d = allDock[i]!;
+            f32.set(d.gruHidden.length === gruH ? d.gruHidden : d.gruHidden.subarray(0, gruH), off); off += gruH;
+            f32.set(d.dockObs, off); off += DOCK_WAIT_OBS_DIM;
+            f32[off++] = d.act;
+            f32[off++] = d.oldProb;
+            f32[off++] = d.rew;
+            f32[off++] = d.dtSec;
+            f32[off++] = d.done;
+            f32[off++] = d.flightIdx;
+        }
+        for (let i = 0; i < shopN; i++) {
+            const s = allShop[i]!;
+            f32.set(s.gruHidden.length === gruH ? s.gruHidden : s.gruHidden.subarray(0, gruH), off); off += gruH;
+            f32.set(s.candFeats, off); off += maxShopCands * shopDim;
+            f32[off++] = s.numCands;
+            f32[off++] = s.actIdx;
+            f32[off++] = s.oldLogp;
+            f32[off++] = s.rew;
+            f32[off++] = s.dtSec;
+            f32[off++] = s.done;
+            f32[off++] = s.flightIdx;
+            f32[off++] = 0;
+        }
+        fs.mkdirSync(path.dirname(outBinPath), { recursive: true });
+        fs.writeFileSync(outBinPath, buf);
+        return { flightN, dockN, shopN };
+    }
+
     const totalFloats = flightN * flightStride + dockN * dockStride + shopN * shopStride;
     const buf = Buffer.allocUnsafe(headerBytes + totalFloats * 4);
     const hdr = new Int32Array(buf.buffer, buf.byteOffset, 10);
@@ -2159,12 +2269,23 @@ async function runPpoRollout(
                     // Exact per-decision immediate shop reward/depreciation (aligned with fwd_ret_shop[f_idx+1]):
                     // Zero-churn invariant: max(regular outfit buy) + max(sell) <= 0.28 - 0.55 = -0.27 < 0 ALWAYS!
                     // Eliminates Buy->Sell 75%-refund credit burning while letting DTVB-SMDP reward real loadouts & capitals.
+                    let offeredHull = false;
+                    for (let c = 1; c < nC; c++) {
+                        if ((candidateFeats[c]?.[1] ?? 0) > 0.5) {
+                            offeredHull = true;
+                            break;
+                        }
+                    }
                     let shopImmRew = 0;
                     if (act === 0 || chosen[0]! > 0.5) {
                         const saveProg = chosen[3] ?? 0;
                         const curTierEst = (chosen[12] ?? 0) * 7;
-                        if (saveProg > 0.10 && saveProg < 0.99) {
-                            shopImmRew = curTierEst < 2.5 ? 0.16 : 0.08;
+                        if (!offeredHull && saveProg > 0.10) {
+                            // Saving toward next hull (including when docked at a non-home hub with full funds!)
+                            shopImmRew = curTierEst < 2.5 ? 0.22 : 0.10;
+                        } else if (offeredHull && curTierEst < 2.5) {
+                            // Affordable hull upgrade is right in front of a Shuttle/T2 miner: don't hoard cash!
+                            shopImmRew = -0.14;
                         }
                     } else if (act > 0 && chosen[1]! > 0.5) {
                         const curTierEst = (chosen[12] ?? 0) * 7;
@@ -2188,9 +2309,9 @@ async function runPpoRollout(
                         shopImmRew = tight ? -0.55 : -0.85;
                     } else if (act > 0 && chosen[0]! < 0.5) {
                         const curTierEst = (chosen[12] ?? 0) * 7;
-                        if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[18] ?? 0) > 0.5 && curTierEst >= 0.85) {
-                            // Escape Pod: on Tier 4+ warships & Capitals, re-insuring a 2M-15M hull beats buying a 4th gun!
-                            shopImmRew = curTierEst >= 4.0 ? 0.65 : 0.28;
+                        if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[18] ?? 0) > 0.5) {
+                            // Escape Pod: huge value on T1+ ships & Capitals, but burning 25k on a 10k T0 Shuttle delays Heavy Shuttle!
+                            shopImmRew = curTierEst >= 4.0 ? 0.65 : (curTierEst >= 0.85 ? 0.28 : -0.20);
                         } else if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[19] ?? 0) > 0.5) {
                             shopImmRew = 0.40; // Cloaking Device / Cloak Organ (Buy+Sell = 0.40 - 0.55 = -0.15 < 0)
                         } else if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[19] ?? 0) < -0.5) {
@@ -2330,7 +2451,16 @@ async function runPpoRollout(
 
     let counts = { flightN: 0, dockN: 0, shopN: 0 };
     if (req.outBinPath) {
-        counts = writeBinaryDataset(req.outBinPath, trajs.values(), unifiedW.gruDim, obsDim, actDim, shopDim, maxShopCands);
+        counts = writeBinaryDataset(
+            req.outBinPath,
+            trajs.values(),
+            unifiedW.gruDim,
+            obsDim,
+            actDim,
+            shopDim,
+            maxShopCands,
+            Boolean((req as { fp16Obs?: boolean }).fp16Obs),
+        );
     }
 
     const unifiedStats = summarizeRosterGroup(sim, unifiedSet, killCounts, deathCounts);
@@ -2422,6 +2552,7 @@ async function runPpoRollout(
 }
 
 async function main(): Promise<void> {
+    tryEnableNativeBitnetAccel();
     const retail = loadRetailGameDataSync();
     if (!retail.isRetail || retail.gameData.data.Ship.getCached('nova:128')?.name !== 'Shuttle') {
         throw new Error(

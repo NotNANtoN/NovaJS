@@ -154,6 +154,7 @@ import {
     computeBotTotalNetWorth,
     getUnifiedTeacherRecorder,
     packUnifiedFfaObservation,
+    UnifiedTickFlatArrays,
 } from './unified_ffa_brain';
 import {
     CONQUEST_TACTICAL_REASSESS_MS,
@@ -1359,6 +1360,71 @@ export interface ConquestTacticalAIParams {
     veinReserves?: PlanetaryVeinReserveState;
 }
 
+// Static Sol provenance cache keyed by `${originPlanetId}|${landedPlanetId}` (~196 static pairs max)
+const megaProvenancePairCache = new Map<string, { multiplier: number; isLocalOversupply: boolean }>();
+
+// Reusable tick-level pre-unpacked flat arrays for `packUnifiedFfaObservation` (1x/tick instead of 16x/tick!)
+const TICK_FLAT_SCRATCH: UnifiedTickFlatArrays = {
+    projLen: 0,
+    projX: new Float64Array(256),
+    projY: new Float64Array(256),
+    projVx: new Float64Array(256),
+    projVy: new Float64Array(256),
+    projSource: new Array(256),
+    projOwner: new Array(256),
+    astLen: 0,
+    astX: new Float64Array(128),
+    astY: new Float64Array(128),
+    astVx: new Float64Array(128),
+    astVy: new Float64Array(128),
+    astHp: new Float32Array(128),
+    astFlags: new Uint8Array(128),
+    astUuid: new Array(128),
+    oreLen: 0,
+    oreX: new Float64Array(256),
+    oreY: new Float64Array(256),
+    oreVx: new Float64Array(256),
+    oreVy: new Float64Array(256),
+    oreValW: new Float32Array(256),
+    oreReady: new Uint8Array(256),
+    plVeinHealth: new Float32Array(64),
+    plVeinLen: 0,
+};
+
+function ensureTickFlatCap(tf: UnifiedTickFlatArrays, pLen: number, aLen: number, oLen: number, plLen: number): void {
+    if (pLen > tf.projX.length) {
+        const cap = Math.max(pLen, tf.projX.length * 2);
+        tf.projX = new Float64Array(cap);
+        tf.projY = new Float64Array(cap);
+        tf.projVx = new Float64Array(cap);
+        tf.projVy = new Float64Array(cap);
+        tf.projSource = new Array(cap);
+        tf.projOwner = new Array(cap);
+    }
+    if (aLen > tf.astX.length) {
+        const cap = Math.max(aLen, tf.astX.length * 2);
+        tf.astX = new Float64Array(cap);
+        tf.astY = new Float64Array(cap);
+        tf.astVx = new Float64Array(cap);
+        tf.astVy = new Float64Array(cap);
+        tf.astHp = new Float32Array(cap);
+        tf.astFlags = new Uint8Array(cap);
+        tf.astUuid = new Array(cap);
+    }
+    if (oLen > tf.oreX.length) {
+        const cap = Math.max(oLen, tf.oreX.length * 2);
+        tf.oreX = new Float64Array(cap);
+        tf.oreY = new Float64Array(cap);
+        tf.oreVx = new Float64Array(cap);
+        tf.oreVy = new Float64Array(cap);
+        tf.oreValW = new Float32Array(cap);
+        tf.oreReady = new Uint8Array(cap);
+    }
+    if (plLen > tf.plVeinHealth.length) {
+        tf.plVeinHealth = new Float32Array(Math.max(plLen, tf.plVeinHealth.length * 2));
+    }
+}
+
 export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
     const {
         gameData,
@@ -1396,10 +1462,155 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
     };
 
     planetByBareIdScratch.clear();
+    let hasMegaHubCatalog = false;
+    const defaultPlatMultByPlanetId = new Map<string, number>();
     for (let pIdx = 0; pIdx < systemPlanets.length; pIdx++) {
         const sp = systemPlanets[pIdx]!;
         planetByBareIdScratch.set(bareResourceId(sp.id), sp);
+        if (sp.inhabited) {
+            if (isMega && !hasMegaHubCatalog && getMegaHubSpec(sp.id) !== undefined) {
+                hasMegaHubCatalog = true;
+            }
+            if (matchController) {
+                defaultPlatMultByPlanetId.set(
+                    sp.id,
+                    matchController.getMarketMultiplier(sp.id, 'Platinum', time.time),
+                );
+            }
+        }
     }
+
+    // Hoisted reusable market multiplier callbacks (zero per-bot closure alloc!)
+    const rawMarketMultiplierForPlanet = matchController
+        ? (planetId: string, commodity: string): number => (
+            commodity === 'Platinum'
+                ? (defaultPlatMultByPlanetId.get(planetId) ?? matchController.getMarketMultiplier(planetId, commodity, time.time))
+                : matchController.getMarketMultiplier(planetId, commodity, time.time)
+        )
+        : undefined;
+    let activeMarketBotState: ConquestBotState | undefined;
+    let tickFlatBuilt = false;
+    const ensureTickFlat = (): UnifiedTickFlatArrays => {
+        if (tickFlatBuilt) return TICK_FLAT_SCRATCH;
+        tickFlatBuilt = true;
+        const pLen = projectiles.length;
+        const aLen = asteroids.length;
+        const oRawLen = ores.length;
+        const plLen = systemPlanets.length;
+        ensureTickFlatCap(TICK_FLAT_SCRATCH, pLen, aLen, oRawLen, plLen);
+
+        TICK_FLAT_SCRATCH.projLen = pLen;
+        for (let i = 0; i < pLen; i++) {
+            const row = projectiles[i]!;
+            const pm = row[1];
+            TICK_FLAT_SCRATCH.projX[i] = pm.position.x;
+            TICK_FLAT_SCRATCH.projY[i] = pm.position.y;
+            TICK_FLAT_SCRATCH.projVx[i] = pm.velocity.x;
+            TICK_FLAT_SCRATCH.projVy[i] = pm.velocity.y;
+            TICK_FLAT_SCRATCH.projSource[i] = row[3];
+            TICK_FLAT_SCRATCH.projOwner[i] = row[4]?.owner;
+        }
+
+        TICK_FLAT_SCRATCH.astLen = aLen;
+        for (let i = 0; i < aLen; i++) {
+            const row = asteroids[i]!;
+            const aUuid = row[0];
+            const am = row[1];
+            const aa = row[2];
+            TICK_FLAT_SCRATCH.astUuid[i] = aUuid;
+            TICK_FLAT_SCRATCH.astX[i] = am.position.x;
+            TICK_FLAT_SCRATCH.astY[i] = am.position.y;
+            TICK_FLAT_SCRATCH.astVx[i] = am.velocity.x;
+            TICK_FLAT_SCRATCH.astVy[i] = am.velocity.y;
+            const aArm = entities.get(aUuid)?.components.get(ArmorComponent);
+            const hp = aArm && aArm.max > 0 ? aArm.current / aArm.max : 1;
+            TICK_FLAT_SCRATCH.astHp[i] = hp < 0 ? 0 : hp > 1 ? 1 : hp;
+            TICK_FLAT_SCRATCH.astFlags[i] = (aa.isComet ? 1 : 0) | (aa.isSwarm ? 2 : 0);
+        }
+
+        let oOut = 0;
+        for (let i = 0; i < oRawLen; i++) {
+            const row = ores[i]!;
+            const oUuid = row[0];
+            const ore = row[1];
+            if (!entities.has(oUuid) || Math.floor(ore.tons) < 1) continue;
+            const om = row[2];
+            const price = conquestCargoUnitPrice(ore.commodity);
+            TICK_FLAT_SCRATCH.oreX[oOut] = om.position.x;
+            TICK_FLAT_SCRATCH.oreY[oOut] = om.position.y;
+            TICK_FLAT_SCRATCH.oreVx[oOut] = om.velocity.x;
+            TICK_FLAT_SCRATCH.oreVy[oOut] = om.velocity.y;
+            TICK_FLAT_SCRATCH.oreValW[oOut] = price >= 8_000 ? 10 : price >= 4_000 ? 5 : price >= 1_800 ? 2 : 1;
+            TICK_FLAT_SCRATCH.oreReady[oOut] = (ore.spawnedAt === undefined || (time.time - ore.spawnedAt) >= CONQUEST_ORE_SCATTER_DELAY_MS) ? 1 : 0;
+            oOut++;
+        }
+        TICK_FLAT_SCRATCH.oreLen = oOut;
+
+        TICK_FLAT_SCRATCH.plVeinLen = plLen;
+        for (let i = 0; i < plLen; i++) {
+            const pl = systemPlanets[i]!;
+            if (pl.inhabited || pl.isStation) {
+                TICK_FLAT_SCRATCH.plVeinHealth[i] = 1.0;
+            } else {
+                const vs = veinReserves?.getVeinStatus(pl.id, time.time);
+                TICK_FLAT_SCRATCH.plVeinHealth[i] = !vs ? 1.0 : vs.veinState === 'rich' ? 1.0 : vs.veinState === 'strained' ? 0.4 : 0.0;
+            }
+        }
+        return TICK_FLAT_SCRATCH;
+    };
+
+    const provenanceMarketMultiplierForPlanet = (planetId: string, commodity: string): number => {
+        const mktMult = rawMarketMultiplierForPlanet
+            ? rawMarketMultiplierForPlanet(planetId, commodity)
+            : 1;
+        if (!isMega) {
+            return mktMult;
+        }
+        const cargo = activeMarketBotState?.carriedCargo;
+        if (!cargo || cargo.length === 0) {
+            return mktMult;
+        }
+        let matchedTons = 0;
+        let weightedMult = 0;
+        for (let ci = 0; ci < cargo.length; ci++) {
+            const entry = cargo[ci]!;
+            if (entry.tons <= 0 || entry.commodity !== commodity) continue;
+            if (entry.originPlanetId && sameResourceId(entry.originPlanetId, planetId)) continue;
+            if (!entry.originPlanetId) {
+                matchedTons += entry.tons;
+                weightedMult += entry.tons * mktMult;
+                continue;
+            }
+            const pairKey = `${entry.originPlanetId}|${planetId}`;
+            let prov = megaProvenancePairCache.get(pairKey);
+            if (!prov) {
+                const landedPlanet = planetByBareIdScratch.get(bareResourceId(planetId));
+                const landedPos: readonly [number, number] | undefined = landedPlanet
+                    ? [landedPlanet.position.x, landedPlanet.position.y]
+                    : resolveMegaAnyStellarPosition(planetId);
+                const origSp = planetByBareIdScratch.get(bareResourceId(entry.originPlanetId));
+                const originPos = origSp
+                    ? ([origSp.position.x, origSp.position.y] as const)
+                    : resolveMegaAnyStellarPosition(entry.originPlanetId);
+                const evaluated = evaluatePlanetaryCargoProvenance({
+                    originPlanetId: entry.originPlanetId,
+                    originPlanetName: origSp?.name,
+                    landedPlanetId: planetId,
+                    landedPlanetName: landedPlanet?.name,
+                    isMegaSystem: true,
+                    originPosition: originPos,
+                    landedPosition: landedPos,
+                });
+                prov = { multiplier: evaluated.multiplier, isLocalOversupply: evaluated.isLocalOversupply };
+                if (megaProvenancePairCache.size > 1024) megaProvenancePairCache.clear();
+                megaProvenancePairCache.set(pairKey, prov);
+            }
+            const effMult = prov.isLocalOversupply ? prov.multiplier : prov.multiplier * mktMult;
+            matchedTons += entry.tons;
+            weightedMult += entry.tons * effMult;
+        }
+        return matchedTons > 0 ? weightedMult / matchedTons : mktMult;
+    };
 
     const rallySquadRetreat = (leaderUuid: string, squadId: string | undefined) => {
         if (isFfa) return;
@@ -1745,7 +1956,6 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
         const cargoCap = botCargoCapacity(selfShipData, botState.tier);
         const carriedTons = totalCarriedCargoTons(botState);
         const cargoFillRatio = cargoCap > 0 ? carriedTons / cargoCap : 0;
-        const hasMegaHubCatalog = isMega && systemPlanets.some(p => p.inhabited && getMegaHubSpec(p.id) !== undefined);
         const nextHullUpgradeCost = hasMegaHubCatalog
             ? estimateNextMegaHubShipNetCost(gameData, selfShipData, botState.ownedOutfits, botState.botId)
             : (botState.tier + 1 < tiers.length ? upgradeCostForTier(botState.tier) : Infinity);
@@ -2263,56 +2473,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
             }
         }
 
-        // Provenance-aware market multiplier for unified & RL brains so they naturally
-        // haul planetary ore cross-Sol instead of dumping local moon ore at 0.10x.
-        const rawMarketMultiplierForPlanet = matchController
-            ? (planetId: string, commodity: string) => matchController.getMarketMultiplier(planetId, commodity, time.time)
-            : undefined;
-        const provenanceMarketMultiplierForPlanet = (planetId: string, commodity: string): number => {
-            const mktMult = rawMarketMultiplierForPlanet
-                ? rawMarketMultiplierForPlanet(planetId, commodity)
-                : 1;
-            if (!isMega) {
-                return mktMult;
-            }
-            const cargo = botState.carriedCargo;
-            if (!cargo || cargo.length === 0) {
-                return mktMult;
-            }
-            const landedPlanet = planetByBareIdScratch.get(bareResourceId(planetId));
-            const landedPos: readonly [number, number] | undefined = landedPlanet
-                ? [landedPlanet.position.x, landedPlanet.position.y]
-                : resolveMegaAnyStellarPosition(planetId);
-            let matchedTons = 0;
-            let weightedMult = 0;
-            for (let ci = 0; ci < cargo.length; ci++) {
-                const entry = cargo[ci]!;
-                if (entry.tons <= 0 || entry.commodity !== commodity) continue;
-                if (entry.originPlanetId && sameResourceId(entry.originPlanetId, planetId)) continue;
-                if (!entry.originPlanetId) {
-                    matchedTons += entry.tons;
-                    weightedMult += entry.tons * mktMult;
-                    continue;
-                }
-                const origSp = planetByBareIdScratch.get(bareResourceId(entry.originPlanetId));
-                const originPos = origSp
-                    ? ([origSp.position.x, origSp.position.y] as const)
-                    : resolveMegaAnyStellarPosition(entry.originPlanetId);
-                const prov = evaluatePlanetaryCargoProvenance({
-                    originPlanetId: entry.originPlanetId,
-                    originPlanetName: origSp?.name,
-                    landedPlanetId: planetId,
-                    landedPlanetName: landedPlanet?.name,
-                    isMegaSystem: true,
-                    originPosition: originPos,
-                    landedPosition: landedPos,
-                });
-                const effMult = prov.isLocalOversupply ? prov.multiplier : prov.multiplier * mktMult;
-                matchedTons += entry.tons;
-                weightedMult += entry.tons * effMult;
-            }
-            return matchedTons > 0 ? weightedMult / matchedTons : mktMult;
-        };
+        activeMarketBotState = botState;
 
         // Unified End-to-End Zero-STE Pure-BitNet Brain (`unified_ffa_w1a1_v1`)
         // Directly drives flight, weapons, docking, and harvesting in one shared trunk!
@@ -2346,9 +2507,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
             const curCarriedTons = totalCarriedCargoTons(botState);
             const curEstCargoCredits = estimateCarriedCargoValue(botState);
 
-            const nextHullCost = isMega
-                ? estimateNextMegaHubShipNetCost(gameData, selfShipData, botState.ownedOutfits, botState.botId)
-                : (botState.tier + 1 < tiers.length ? upgradeCostForTier(botState.tier) : Infinity);
+            const nextHullCost = nextHullUpgradeCost;
             const uRes = stepUnifiedBrainControl({
                 botEntity,
                 botUuid,
@@ -2381,9 +2540,12 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 entities,
                 gameData,
                 weights: unifiedWeights,
+                tickFlat: ensureTickFlat(),
                 ensureShipSummaries,
             });
-            const speed = Math.hypot(movement.velocity.x, movement.velocity.y);
+            const vxNow = movement.velocity.x;
+            const vyNow = movement.velocity.y;
+            const speed = Math.sqrt(vxNow * vxNow + vyNow * vyNow);
             let didHarvestOrLand = false;
             if (uRes.wantLandOrHarvest) {
                 // 2) Try docking at any in-range inhabited landable planet (exact same dockRadius = radius + 75 as legacy bots)

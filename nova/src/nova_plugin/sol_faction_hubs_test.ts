@@ -313,6 +313,12 @@ describe('Sol Mega-System Faction Hubs, Frontier Outposts & Europa Flag Fix', ()
         expect(isPurchaseAvailable(makeShip('nova:146'), titan, mega)).toBeFalse();
         expect(isPurchaseAvailable(makeShip('nova:157', 0), titan, mega)).toBeFalse();
 
+        // Universal civilian stepping-stone hulls (128, 129, 136 Terrapin, 379 Asteroid Miner) available at all 5 major Sol hubs
+        for (const majorHub of [earth, mars, europa, ceres, titan]) {
+            expect(isPurchaseAvailable(makeShip('nova:136'), majorHub, mega)).toBeTrue();
+            expect(isPurchaseAvailable(makeShip('nova:379'), majorHub, mega)).toBeTrue();
+        }
+
         // Debug IDs stay strictly rejected even when sharing a numeric suffix
         expect(isPurchaseAvailable(makeShip('debug:157', 0), mars, mega)).toBeFalse();
         expect(isPurchaseAvailable(makeOutfit('debug:333', 0), earth, mega)).toBeFalse();

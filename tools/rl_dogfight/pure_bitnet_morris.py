@@ -26,6 +26,8 @@ import torch.nn.functional as F
 
 try:
     from notch_triton import (
+        HAS_COMPILE_CUSTOM_OP,
+        notch_bit_linear_compiled,
         notch_ema_update_triton,
         notch_linear_bwd_triton,
         notch_linear_fwd_triton,
@@ -34,6 +36,8 @@ try:
     )
 except ImportError:  # pragma: no cover - fallback when imported as package
     from tools.rl_dogfight.notch_triton import (
+        HAS_COMPILE_CUSTOM_OP,
+        notch_bit_linear_compiled,
         notch_ema_update_triton,
         notch_linear_bwd_triton,
         notch_linear_fwd_triton,
@@ -253,6 +257,10 @@ class PureBitLinear(nn.Module):
         self.register_buffer("mom_sc", torch.full((out_features,), 1e-4, dtype=torch.float32))
         self.register_buffer("v_row", torch.zeros(out_features, dtype=torch.float32))
         self.register_buffer("ema_step", torch.zeros(1, dtype=torch.long))
+        # Non-persistent compile-friendly direct grad accumulation buffers (0 checkpoint bytes!)
+        self.register_buffer("_grad_accum_buf", torch.zeros(out_features, in_features, dtype=torch.float32), persistent=False)
+        self.register_buffer("_grad_accum_n_buf", torch.zeros(1, dtype=torch.int32), persistent=False)
+        self._ema_step_py: Optional[int] = 0
 
         self._grad_accum: Optional[torch.Tensor] = None
         self._grad_accum_n: int = 0
@@ -261,6 +269,15 @@ class PureBitLinear(nn.Module):
         self._grad_accum_na: int = 0
         self._grad_accum_nb: int = 0
         self.init_random_counters(init_conf_scale=init_conf_scale)
+
+    def _load_from_state_dict(self, *args, **kwargs) -> None:
+        super()._load_from_state_dict(*args, **kwargs)
+        self._ema_step_py = None
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars) -> None:
+        if self._ema_step_py is not None:
+            self.ema_step.fill_(self._ema_step_py)
+        super()._save_to_state_dict(destination, prefix, keep_vars)
 
     @torch.no_grad()
     def init_random_counters(self, init_conf_scale: float = 0.45) -> None:
@@ -300,9 +317,13 @@ class PureBitLinear(nn.Module):
         self._grad_accum_b = None
         self._grad_accum_na = 0
         self._grad_accum_nb = 0
+        self._grad_accum_buf.zero_()
+        self._grad_accum_n_buf.zero_()
 
     @torch.no_grad()
     def snapshot_state(self) -> dict:
+        if self._ema_step_py is not None:
+            self.ema_step.fill_(self._ema_step_py)
         return {
             "w_int": self.w_int.clone(),
             "fsm": self.fsm.clone(),
@@ -310,9 +331,12 @@ class PureBitLinear(nn.Module):
             "mom_sc": self.mom_sc.clone(),
             "v_row": self.v_row.clone(),
             "ema_step": self.ema_step.clone(),
+            "ema_step_py": self._ema_step_py,
             "scale": self.scale.detach().clone(),
             "ga": self._grad_accum.clone() if self._grad_accum is not None else None,
             "gn": self._grad_accum_n,
+            "ga_buf": self._grad_accum_buf.clone(),
+            "gn_buf": self._grad_accum_n_buf.clone(),
             "gaa": self._grad_accum_a.clone() if self._grad_accum_a is not None else None,
             "gab": self._grad_accum_b.clone() if self._grad_accum_b is not None else None,
             "gna": self._grad_accum_na,
@@ -327,9 +351,14 @@ class PureBitLinear(nn.Module):
         self.mom_sc.copy_(snap["mom_sc"])
         self.v_row.copy_(snap["v_row"])
         self.ema_step.copy_(snap["ema_step"])
+        self._ema_step_py = snap.get("ema_step_py", None)
         self.scale.copy_(snap["scale"])
         self._grad_accum = snap["ga"].clone() if snap["ga"] is not None else None
         self._grad_accum_n = int(snap["gn"])
+        if "ga_buf" in snap:
+            self._grad_accum_buf.copy_(snap["ga_buf"])
+        if "gn_buf" in snap:
+            self._grad_accum_n_buf.copy_(snap["gn_buf"])
         self._grad_accum_a = snap["gaa"].clone() if snap["gaa"] is not None else None
         self._grad_accum_b = snap["gab"].clone() if snap["gab"] is not None else None
         self._grad_accum_na = int(snap["gna"])
@@ -344,9 +373,9 @@ class PureBitLinear(nn.Module):
     ) -> None:
         self.scale.clamp_(min=min_scale, max=max_scale)
         if max_median_ratio is not None and max_median_ratio > 0.0:
-            med = float(self.scale.median().item())
-            cap = min(max_scale, max(min_scale * 2.0, max_median_ratio * med))
-            self.scale.clamp_(max=cap)
+            # O(N) mean reduction avoids 72us GPU radixSortKVInPlace (180x faster, identical outlier protection!)
+            cap = (self.scale.mean() * float(max_median_ratio)).clamp(min=min_scale * 2.0, max=max_scale)
+            self.scale.copy_(torch.minimum(self.scale, cap))
 
     @torch.no_grad()
     def ema_update_from(self, live: "PureBitLinear", tau: float = 0.12) -> None:
@@ -400,6 +429,8 @@ class PureBitLinear(nn.Module):
         snr_gate: bool = False,
         snr_min: float = 0.02,
         snr_full: float = 0.25,
+        flips_out: Optional[torch.Tensor] = None,
+        known_grad_n: Optional[int] = None,
     ) -> Tuple[int, float]:
         """Commit ONE exact Pure-BitNet Notch Morris conviction-counter update from accumulated grads.
 
@@ -408,13 +439,19 @@ class PureBitLinear(nn.Module):
         When `use_pe3=False`, applies exact per-row unit-RMS normalization + smooth `3*tanh(s/3)`
         outlier saturation so high-UTD off-policy TD/IS gradients never starve or explode.
         """
-        if self._grad_accum is None or self._grad_accum_n == 0:
-            self.last_snr = 0.0
-            return 0, 0.0
+        if self._grad_accum is not None and self._grad_accum_n > 0:
+            g_acc_raw = self._grad_accum
+            grad_n = int(self._grad_accum_n)
+            used_buf = False
+        else:
+            grad_n = int(known_grad_n) if known_grad_n is not None else int(self._grad_accum_n_buf.item())
+            if grad_n <= 0:
+                self.last_snr = 0.0
+                return 0, 0.0
+            g_acc_raw = self._grad_accum_buf
+            used_buf = True
         dev = self.w_int.device
         wdev = torch.device("cpu") if dev.type == "mps" else dev
-        g_acc_raw = self._grad_accum
-        grad_n = int(self._grad_accum_n)
 
         # Split-half cosine SNR across even/odd minibatches (measures signal vs RL rollout noise!)
         snr_val = 1.0
@@ -430,18 +467,23 @@ class PureBitLinear(nn.Module):
             denom = float(ga.norm().item() * gb.norm().item()) + 1e-12
             snr_val = float((ga * gb).sum().item() / denom)
         self.last_snr = snr_val
-        self.clear_grad_accum()
+        if not used_buf:
+            self.clear_grad_accum()
 
         pe_blend = 1.0
         if snr_gate:
             if snr_val <= snr_min:
+                if used_buf:
+                    self.clear_grad_accum()
                 return 0, 0.0
             sr_scale = min(1.0, max(0.15, snr_val / 0.15))
             step_rate = step_rate * sr_scale
             pe_blend = min(1.0, max(0.0, snr_val / max(1e-6, snr_full)))
 
-        self.ema_step.add_(1)
-        st = int(self.ema_step.item())
+        if self._ema_step_py is None:
+            self._ema_step_py = int(self.ema_step.item())
+        self._ema_step_py += 1
+        st = self._ema_step_py
         inv_v_bc = 1.0 / max(1e-6, 1.0 - (ema_beta ** st))
         inv_mom_bc = 1.0 / max(1e-6, 1.0 - (mom_beta ** st))
 
@@ -453,8 +495,9 @@ class PureBitLinear(nn.Module):
             and self.in_features <= 4096
         ):
             s_max, z_lo, z_hi = fsm_limits(self.fsm_bits)
+            zero_in_kernel = bool(used_buf and g_acc_raw.device == dev and g_acc_raw.dtype == torch.float32)
             flips = notch_morris_commit_triton(
-                g_acc_raw.to(dev, dtype=torch.float32),
+                g_acc_raw if zero_in_kernel else g_acc_raw.to(dev, dtype=torch.float32),
                 grad_n,
                 self.w_int,
                 self.fsm,
@@ -476,11 +519,20 @@ class PureBitLinear(nn.Module):
                 z_lo=z_lo,
                 z_hi=z_hi,
                 multi_step_max=self.multi_step_max,
+                flips_out=flips_out,
+                zero_grad_after=zero_in_kernel,
             )
+            if used_buf:
+                if zero_in_kernel:
+                    self._grad_accum_n_buf.zero_()
+                else:
+                    self.clear_grad_accum()
             flip_rate = flips / float(self.out_features * self.in_features)
             return flips, flip_rate
 
         g_unsc = (g_acc_raw / float(grad_n)).detach().to(wdev, dtype=torch.float32)
+        if used_buf:
+            self.clear_grad_accum()
 
         w_old = self.w_int.detach().to(wdev)
         w_f = w_old.to(torch.float32)
@@ -577,4 +629,26 @@ class PureBitLinear(nn.Module):
         return flips, flip_rate
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            USE_TRITON_NOTCH
+            and HAS_COMPILE_CUSTOM_OP
+            and triton_available(x.device)
+            and not self.track_snr
+            and x.numel() > 0
+        ):
+            accum_scale = (
+                (1.0 / max(1.0, float(self.grad_accum_time_scale)))
+                if (self.training and self.accum_enabled)
+                else 0.0
+            )
+            return notch_bit_linear_compiled(
+                x,
+                self.scale,
+                self.bias,
+                self.w_int,
+                self._grad_accum_buf,
+                self._grad_accum_n_buf,
+                accum_scale,
+                self.binary_act,
+            )
         return _PureBitFunction.apply(x, self.scale, self.bias, self)

@@ -126,6 +126,7 @@ import {
     UnifiedShopSellCandidate,
     UnifiedShopShipCandidate,
     UnifiedShopV13State,
+    UnifiedTickFlatArrays,
     UNIFIED_MAX_GRU_H,
     UNIFIED_OBS_DIM,
     UNIFIED_V12_OBS_DIM,
@@ -1404,6 +1405,7 @@ export function stepUnifiedBrainControl(params: {
     entities: EntityMap;
     gameData: GameDataInterface;
     weights: UnifiedFfaRuntime;
+    tickFlat?: UnifiedTickFlatArrays;
     ensureShipSummaries: () => void;
 }): {
     wantLandOrHarvest: boolean;
@@ -1464,6 +1466,7 @@ export function stepUnifiedBrainControl(params: {
             selfShipData: params.selfShipData,
             entities: params.entities,
             gameData: params.gameData,
+            tickFlat: params.tickFlat,
             out: cache.lastObs,
         });
         cache.hasObs = true;
