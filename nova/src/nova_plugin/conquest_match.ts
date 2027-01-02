@@ -897,7 +897,7 @@ export class ConquestMatchController {
         if (shipId !== undefined) bot.shipId = shipId;
         const stat = this.pilotStats.get(botId);
         if (stat) {
-            stat.tier = bot.tier;
+            stat.tier = estimateHullCombatTier(bot.shipId, bot.tier);
             stat.systemId = systemId;
             if (bot.shipId !== undefined) stat.shipId = bot.shipId;
             if (bot.aiModel !== undefined) stat.aiModel = bot.aiModel;
@@ -946,7 +946,7 @@ export class ConquestMatchController {
         bot.docked = docked;
         const stat = this.pilotStats.get(botId);
         if (stat) {
-            stat.tier = bot.tier;
+            stat.tier = estimateHullCombatTier(bot.shipId, bot.tier);
             stat.systemId = docked.systemId;
             if (bot.shipId !== undefined) stat.shipId = bot.shipId;
             if (this.refreshTopPilots()) {
@@ -1071,6 +1071,7 @@ export class ConquestMatchController {
         bot.pendingResume = false;
         bot.currentSystem = systemId;
         bot.entityUuid = entityUuid;
+        bot.lastEntityUuid = entityUuid;
         bot.transferredAt = undefined;
         bot.transferElapsedMs = undefined;
         bot.respawnRemainingMs = undefined;
@@ -1078,6 +1079,15 @@ export class ConquestMatchController {
         if (tier !== undefined) bot.tier = tier;
         if (gatheredCredits !== undefined) bot.gatheredCredits = gatheredCredits;
         if (ownedOutfits) bot.ownedOutfits = { ...ownedOutfits };
+        const stat = this.pilotStats.get(botId);
+        if (stat) {
+            stat.tier = estimateHullCombatTier(bot.shipId, bot.tier);
+            stat.systemId = systemId;
+            if (bot.shipId !== undefined) stat.shipId = bot.shipId;
+            if (this.refreshTopPilots()) {
+                this.version++;
+            }
+        }
     }
 
     markBotDied(
@@ -1151,7 +1161,7 @@ export class ConquestMatchController {
         bot.respawnRemainingMs = delayMs;
         const stat = this.pilotStats.get(botId);
         if (stat) {
-            stat.tier = bot.tier;
+            stat.tier = estimateHullCombatTier(bot.shipId, bot.tier);
             stat.systemId = bot.homeSystem;
             if (bot.shipId !== undefined) {
                 stat.shipId = bot.shipId;
@@ -1201,7 +1211,7 @@ export class ConquestMatchController {
         }
         const stat = this.pilotStats.get(botId);
         if (stat) {
-            stat.tier = bot.tier;
+            stat.tier = estimateHullCombatTier(bot.shipId, bot.tier);
             stat.systemId = systemId;
             if (bot.shipId !== undefined) stat.shipId = bot.shipId;
         }
@@ -1370,11 +1380,14 @@ export class ConquestMatchController {
             rb.kills = reconciledKills;
             stat.kills = reconciledKills;
             if (!rb.alive && !rb.pendingResume) {
-                stat.tier = rb.tier;
                 stat.shipId = rb.shipId ?? CONQUEST_STARTING_SHIP_ID;
             } else if (!stat.shipId) {
-                stat.shipId = rb.shipId ?? (rb.tier === 0 ? CONQUEST_STARTING_SHIP_ID : undefined);
+                const backfilledShipId = rb.shipId ?? (rb.tier === 0 ? CONQUEST_STARTING_SHIP_ID : undefined);
+                if (backfilledShipId !== undefined) {
+                    stat.shipId = backfilledShipId;
+                }
             }
+            stat.tier = estimateHullCombatTier(stat.shipId ?? rb.shipId, rb.tier);
         }
         const defaultSectors = createInitialConquestSectors(this.ruleset);
         const restoredSectors = defaultSectors.map(def => {
@@ -1790,6 +1803,21 @@ export class ConquestMatchController {
         this.state.updatedAt = now;
         this.refreshTopPilots();
         return result.winner;
+    }
+
+    /**
+     * Recomputes `topPilots` and `totalContenders`, bumping `this.version` and
+     * `this.state.updatedAt` whenever the standings changed so EVERY room sharing
+     * this controller (Sol, Frontier, Aurora) observes the version increment and
+     * broadcasts the updated leaderboard to its connected clients.
+     */
+    syncTopPilots(now: number): boolean {
+        if (!this.refreshTopPilots()) {
+            return false;
+        }
+        this.state.updatedAt = now;
+        this.version++;
+        return true;
     }
 
     refreshTopPilots(): boolean {

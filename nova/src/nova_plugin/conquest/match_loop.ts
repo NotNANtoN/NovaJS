@@ -313,7 +313,7 @@ export const ConquestMatchSystem = new System({
 
         // 3. Tick global war tickets, Victory trigger & Auto-Reset loop
         const matchTick = controller.tickMatch(time.time);
-        if (shouldSyncPilots && controller.refreshTopPilots()) {
+        if (shouldSyncPilots && controller.syncTopPilots(time.time)) {
             forceBroadcast = true;
         }
         if (matchTick.victoryTriggered) {

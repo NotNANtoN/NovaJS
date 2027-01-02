@@ -3282,7 +3282,10 @@ export class CombatLedger {
                     faction,
                     tier: estimateHullCombatTier(nextShipId),
                     shipId: nextShipId,
-                    systemId: sanitizedState.currentSystem || authority.system || 'nova:130',
+                    systemId: authority.system
+                        || authority.state.currentSystem
+                        || sanitizedState.currentSystem
+                        || 'nova:130',
                     isBot: false,
                     now: Date.now(),
                 });

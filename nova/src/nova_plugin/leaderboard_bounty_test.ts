@@ -18,15 +18,19 @@ import { isRight } from 'nova_ecs/either';
 import { CloakStateComponent } from './cloak_state';
 import { CombatLedger } from './combat_resources';
 import {
+    CONQUEST_FRONTIER_SYSTEM,
     CONQUEST_SOL_SYSTEM,
     ConquestBotComponent,
     ConquestBotState,
+    estimateHullCombatTier,
     FEDERATION_GOVT,
 } from './conquest_config';
 import {
+    CONQUEST_STATE_ENTITY_UUID,
     ConquestMatchController,
     ConquestMatchControllerResource,
     ConquestWorldStateCodec,
+    ConquestWorldStateComponent,
     PersistedArenaRealmStateCodec,
 } from './conquest_match';
 import { ConquestMatchSystem } from './conquest/match_loop';
@@ -46,7 +50,7 @@ import {
 } from './death_plugin';
 import { DestructionStartedComponent } from './destruction_state';
 import { createEntityBudget, EntityBudgetResource } from './entity_budget';
-import { HiredEscortComponent } from './fleet_lineage';
+import { HiredEscortComponent, OwnerComponent } from './fleet_lineage';
 import { GameDataResource } from './game_data_resource';
 import { ArmorComponent, ShieldComponent } from './health_plugin';
 import {
@@ -128,21 +132,98 @@ function makeBotState(overrides: Partial<ConquestBotState> = {}): ConquestBotSta
 describe('Leaderboard & Bounty accuracy', () => {
     it('awards calibrated combat bounties and heavy salvage for 0-cost Vell-os and 1-credit exotic hulls while preserving retail costs', () => {
         // Retail priced ships keep exact 35% of retail cost (floor 4,500)
-        expect(computeArenaKillBounty('nova:128', { cost: 10_000 }, 0)).toBe(4_500);
-        expect(computeArenaKillBounty('nova:141', { cost: 2_000_000 }, 6)).toBe(700_000);
-        expect(computeArenaKillBounty('nova:143', { cost: 12_000_000 }, 7)).toBe(4_200_000);
+        expect(computeArenaKillBounty('nova:128', { cost: 10_000 })).toBe(4_500);
+        expect(computeArenaKillBounty('nova:141', { cost: 2_000_000 })).toBe(700_000);
+        expect(computeArenaKillBounty('nova:143', { cost: 12_000_000 })).toBe(4_200_000);
+
+        // Combat tiers must be derived directly from SHIP_COMBAT_TIER_BY_ID (no fabricated victimTier!)
+        expect(estimateHullCombatTier('nova:173')).toBe(4);
+        expect(estimateHullCombatTier('nova:174')).toBe(6);
+        expect(estimateHullCombatTier('nova:175')).toBe(7);
+        expect(estimateHullCombatTier('nova:383')).toBe(7);
+        expect(estimateHullCombatTier('nova:168')).toBe(7);
+        expect(estimateHullCombatTier('nova:169')).toBe(5);
+        expect(estimateHullCombatTier('nova:170')).toBe(3);
+        expect(estimateHullCombatTier('nova:171')).toBe(7);
+        expect(estimateHullCombatTier('nova:176')).toBe(7);
 
         // 0-cost Vell-os psychic hulls must NOT fall back to 4,500 cr Shuttle floor!
-        expect(computeArenaHullValuation('nova:173', { cost: 0 }, 4)).toBe(600_000);
-        expect(computeArenaKillBounty('nova:173', { cost: 0 }, 4)).toBe(210_000);
-        expect(computeArenaHullValuation('nova:174', { cost: 0 }, 6)).toBe(2_000_000);
-        expect(computeArenaKillBounty('nova:174', { cost: 0 }, 6)).toBe(700_000);
-        expect(computeArenaHullValuation('nova:175', { cost: 0 }, 7)).toBe(5_000_000);
-        expect(computeArenaKillBounty('nova:175', { cost: 0 }, 7)).toBe(1_750_000);
-        expect(computeArenaKillBounty('nova:383', { cost: 0 }, 7)).toBe(1_750_000);
+        expect(computeArenaHullValuation('nova:173', { cost: 0 })).toBe(600_000);
+        expect(computeArenaKillBounty('nova:173', { cost: 0 })).toBe(210_000);
+        expect(computeArenaHullValuation('nova:174', { cost: 0 })).toBe(2_000_000);
+        expect(computeArenaKillBounty('nova:174', { cost: 0 })).toBe(700_000);
+        expect(computeArenaHullValuation('nova:175', { cost: 0 })).toBe(5_000_000);
+        expect(computeArenaKillBounty('nova:175', { cost: 0 })).toBe(1_750_000);
+        expect(computeArenaKillBounty('nova:383', { cost: 0 })).toBe(1_750_000);
 
-        // 1-credit exotic hulls (Wraith/Hyperioid) also use combat tier valuation
-        expect(computeArenaKillBounty('nova:168', { cost: 1 }, 7)).toBe(1_750_000);
+        // 1-credit exotic hulls (Wraith/Hyperioid/Krypt Pod) derive valuation from real hull tier
+        expect(computeArenaKillBounty('nova:168', { cost: 1 })).toBe(1_750_000);
+        expect(computeArenaKillBounty('nova:169', { cost: 1 })).toBe(420_000);
+        expect(computeArenaKillBounty('nova:170', { cost: 1 })).toBe(105_000);
+        expect(computeArenaKillBounty('nova:171', { cost: 1 })).toBe(1_750_000);
+        expect(computeArenaKillBounty('nova:176', { cost: 1 })).toBe(1_750_000);
+    });
+
+    it('blocks own-fleet kill/bounty/War-Score farming when destroying own bay fighter or hired escort', async () => {
+        for (const mode of ['ffa_mega', 'conquest'] as const) {
+            const controller = new ConquestMatchController({ ruleset: mode }, 1_000);
+            const world = new World(`own-fleet-anti-farm-${mode}`);
+            world.resources.set(PlatformResource, 'node');
+            world.resources.set(SystemIdResource, CONQUEST_SOL_SYSTEM);
+            world.resources.set(RealmModeResource, mode);
+            world.resources.set(ConquestMatchControllerResource, controller);
+            world.resources.set(EntityBudgetResource, createEntityBudget('modern'));
+            await world.addPlugin(TimePlugin);
+            world.addSystem(ConquestSalvageDropSystem);
+
+            const playerState = createInitialPlayerState();
+            playerState.pilotName = 'Exploit Tester';
+            playerState.gameMode = mode;
+            playerState.conquestFaction = 'federation';
+            playerState.credits = 25_000;
+            playerState.kills = 0;
+
+            const flagship = new Entity('flagship')
+                .addComponent(MultiplayerData, { owner: 'peer-farmer' })
+                .addComponent(MovementStateComponent, movAt(0, 0))
+                .addComponent(ShipComponent, { id: 'nova:175' })
+                .addComponent(PlayerStateComponent, playerState);
+            world.entities.set('flagship', flagship);
+
+            // Own Create Dart bay fighter (0-cost nova:173 valued at 600k / 210k bounty)
+            const bayFighter = new Entity('own-bay-dart')
+                .addComponent(MultiplayerData, { owner: 'server' })
+                .addComponent(MovementStateComponent, movAt(40, 0))
+                .addComponent(ShipComponent, { id: 'nova:173' })
+                .addComponent(ShipDataComponent, makeShipData('nova:173', 'Vell-os Dart', 0))
+                .addComponent(OwnerComponent, { owner: 'flagship' })
+                .addComponent(LastAttackerComponent, 'flagship');
+            world.entities.set('own-bay-dart', bayFighter);
+
+            // Own hired escort (no OwnerComponent; uses HiredEscortComponent)
+            const hiredEscort = new Entity('own-escort')
+                .addComponent(MultiplayerData, { owner: 'server' })
+                .addComponent(MovementStateComponent, movAt(60, 0))
+                .addComponent(ShipComponent, { id: 'nova:141' })
+                .addComponent(ShipDataComponent, makeShipData('nova:141', 'Fed Destroyer', 2_000_000))
+                .addComponent(HiredEscortComponent, {
+                    ownerUuid: 'flagship',
+                    contractId: 'esc-1',
+                    slot: 0,
+                })
+                .addComponent(LastAttackerComponent, 'flagship');
+            world.entities.set('own-escort', hiredEscort);
+
+            world.resources.get(TimeResource)!.time = 2_000;
+            world.emit(DeathEvent, world.resources.get(TimeResource)!, ['own-bay-dart']);
+            world.emit(DeathEvent, world.resources.get(TimeResource)!, ['own-escort']);
+            world.step();
+
+            expect(playerState.kills).toBe(0);
+            expect(playerState.credits).toBe(25_000);
+            expect(controller.getState().federationScore).toBe(0);
+            expect(controller.getState().topPilots.find(p => p.id === 'peer-farmer')).toBeUndefined();
+        }
     });
 
     it('awards Javelin kill bounty + heavy salvage + fleet-root escort credit through ConquestSalvageDropSystem', async () => {
@@ -761,5 +842,117 @@ describe('Leaderboard & Bounty accuracy', () => {
         expect(stat?.shipId).toBe('nova:141');
         expect(stat?.tier).toBe(6);
         expect(resolvePilotShipClassName(stat!).shipName).toBe('Fed Destroyer');
+    });
+
+    it('keeps bot stat.tier stable across syncRosterBotProgress and ConquestMatchSystem without oscillating or spamming broadcasts', () => {
+        const gameData = new MockGameData();
+        const controller = new ConquestMatchController({ ruleset: 'ffa_mega' }, 1_000);
+        const rosterBot = controller.getRoster()[0]!;
+        // Striker archetype tree index 5 holds nova:175 (Vell-os Javelin, effective hull tier 7 > tree index 5)
+        controller.markBotSpawned(rosterBot.botId, CONQUEST_SOL_SYSTEM, 'bot-javelin', 'nova:175');
+
+        const world = new World('tier-stability-test');
+        const simTime = { time: 2_000, delta_ms: 16, delta_s: 0.016, frame: 1 };
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(GameDataResource, gameData);
+        world.resources.set(SystemIdResource, CONQUEST_SOL_SYSTEM);
+        world.resources.set(RealmModeResource, 'ffa_mega');
+        world.resources.set(ConquestMatchControllerResource, controller);
+        world.resources.set(ConquestRuntimeResource, createConquestRuntimeState());
+        world.resources.set(EntityBudgetResource, createEntityBudget('modern'));
+        world.resources.set(TimeResource, simTime);
+        world.addSystem(ConquestMatchSystem);
+
+        const botEnt = new Entity('bot-javelin')
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(MovementStateComponent, movAt(0, 0))
+            .addComponent(ShipComponent, { id: 'nova:175' })
+            .addComponent(ConquestBotComponent, makeBotState({
+                botId: rosterBot.botId,
+                callsign: rosterBot.callsign,
+                tier: 5,
+                shipId: 'nova:175',
+            }));
+        world.entities.set('bot-javelin', botEnt);
+
+        // Initial ConquestMatchSystem sync establishes tier 7
+        world.step();
+        expect(controller.getState().topPilots.find(p => p.id === rosterBot.botId)?.tier).toBe(7);
+        const stableVersion = controller.getVersion();
+
+        // Simulate 8 Hz syncRosterBotProgress with raw tree index 5 + 2 Hz ConquestMatchSystem ticks
+        for (let i = 1; i <= 5; i++) {
+            controller.syncRosterBotProgress(
+                rosterBot.botId,
+                CONQUEST_SOL_SYSTEM,
+                5,
+                100_000 + i * 1_000,
+                'bot-javelin',
+                {},
+                'nova:175',
+            );
+            expect(controller.refreshTopPilots()).toBeFalse();
+            simTime.time = 2_000 + i * 600;
+            simTime.frame++;
+            world.step();
+            expect(controller.getState().topPilots.find(p => p.id === rosterBot.botId)?.tier).toBe(7);
+        }
+        expect(controller.getVersion()).toBe(stableVersion);
+    });
+
+    it('propagates pilot leaderboard updates across all corridor rooms sharing one ConquestMatchController', () => {
+        const gameData = new MockGameData();
+        const sharedController = new ConquestMatchController({ ruleset: 'ffa' }, 1_000);
+
+        const makeRoom = (sysId: string) => {
+            const world = new World(`room-${sysId}`);
+            const simTime = { time: 2_000, delta_ms: 16, delta_s: 0.016, frame: 1 };
+            world.resources.set(PlatformResource, 'node');
+            world.resources.set(GameDataResource, gameData);
+            world.resources.set(SystemIdResource, sysId);
+            world.resources.set(RealmModeResource, 'ffa');
+            world.resources.set(ConquestMatchControllerResource, sharedController);
+            world.resources.set(ConquestRuntimeResource, createConquestRuntimeState());
+            world.resources.set(EntityBudgetResource, createEntityBudget('modern'));
+            world.resources.set(TimeResource, simTime);
+            world.addSystem(ConquestMatchSystem);
+            return { world, simTime };
+        };
+
+        const sol = makeRoom(CONQUEST_SOL_SYSTEM);
+        const frontier = makeRoom(CONQUEST_FRONTIER_SYSTEM);
+
+        // Initial tick in both rooms at t=2_000
+        sol.world.step();
+        frontier.world.step();
+
+        // A human pilot joins Sol in a Polaris Dragon -> Sol syncs & bumps controller.version
+        const pilotState = createInitialPlayerState();
+        pilotState.pilotName = 'Sol Pilot';
+        pilotState.gameMode = 'ffa';
+        const solPilot = new Entity('sol-pilot')
+            .addComponent(MultiplayerData, { owner: 'peer-sol' })
+            .addComponent(MovementStateComponent, movAt(0, 0))
+            .addComponent(ShipComponent, { id: 'nova:159' })
+            .addComponent(PlayerStateComponent, pilotState);
+        sol.world.entities.set('sol-pilot', solPilot);
+
+        sol.simTime.time = 2_600;
+        sol.simTime.frame++;
+        sol.world.step();
+
+        // Frontier room ticks after broadcast interval (250ms) and MUST see the updated standings!
+        frontier.simTime.time = 2_600;
+        frontier.simTime.frame++;
+        frontier.world.step();
+
+        const frontierState = frontier.world.entities
+            .get(CONQUEST_STATE_ENTITY_UUID)
+            ?.components.get(ConquestWorldStateComponent);
+        const seenInFrontier = frontierState?.topPilots.find(p => p.id === 'peer-sol');
+        expect(seenInFrontier).toBeDefined();
+        expect(seenInFrontier?.shipId).toBe('nova:159');
+        expect(seenInFrontier?.tier).toBe(6);
+        expect(frontierState?.totalContenders).toBe(1);
     });
 });

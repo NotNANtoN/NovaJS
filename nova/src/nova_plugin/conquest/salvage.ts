@@ -490,7 +490,11 @@ export const ConquestSalvageDropSystem = new System({
         const resolvedAttackerUuid = lastAttackerUuid
             ? resolveFleetRootUuid(lastAttackerUuid, entities)
             : undefined;
-        if (resolvedAttackerUuid && resolvedAttackerUuid !== victimUuid) {
+        if (
+            resolvedAttackerUuid
+            && resolvedAttackerUuid !== victimUuid
+            && !areSameFleet(resolvedAttackerUuid, victimUuid, entities)
+        ) {
             const killerEnt = entities.get(resolvedAttackerUuid);
             const killerPlayer = killerEnt?.components.get(PlayerStateComponent);
             const killerBot = killerEnt?.components.get(ConquestBotComponent);

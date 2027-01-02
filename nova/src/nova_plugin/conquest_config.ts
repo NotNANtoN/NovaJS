@@ -825,6 +825,13 @@ const SHIP_COMBAT_TIER_BY_ID: Readonly<Record<string, number>> = {
     'nova:173': 4, // Vell-os Dart
     'nova:174': 6, // Vell-os Arrow
     'nova:175': 7, // Vell-os Javelin
+    'nova:383': 7, // Vell-os Javelin (variant)
+    // Deep-Space Alien / Exotic
+    'nova:168': 7, // Wraith (Adult)
+    'nova:169': 5, // Wraith (Youth)
+    'nova:170': 3, // Wraith (Child)
+    'nova:171': 7, // Hyperioid
+    'nova:176': 7, // Krypt Pod
     // Auroran Empire
     'nova:155': 1, // Firebird
     'nova:157': 1, // Thunderhead
