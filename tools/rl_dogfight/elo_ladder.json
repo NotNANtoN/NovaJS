@@ -398,10 +398,11 @@
       "generation": 17,
       "date": "2027-01-02",
       "deployed_live": true,
-      "is_current_live": true,
+      "is_current_live": false,
       "gauntlet": "",
       "weights_path": "tools/rl_dogfight/runs/v21c_notch_sovereign/cand_u024.json",
-      "highlight": "100% No-PE3 Notch (0 FP2D critic): ema_iql_critic+V_mean (shop_ev=0.54) + 6-upd warmup + non-frozen Notch actor"
+      "highlight": "100% No-PE3 Notch (0 FP2D critic): ema_iql_critic+V_mean (shop_ev=0.54) + 6-upd warmup + non-frozen Notch actor",
+      "was_live": true
     },
     "v21c_u048": {
       "label": "v21c-u048 (NoPE3 Notch)",
@@ -412,6 +413,16 @@
       "gauntlet": "",
       "weights_path": "tools/rl_dogfight/runs/v21c_notch_sovereign/cand_u048.json",
       "highlight": "100% No-PE3 Notch (0 FP2D critic) u048 (UNDG 8/12 + 5 consecutive pD=0 rollouts)"
+    },
+    "v22_u036": {
+      "label": "v22-u036 (Triton Notch Pure Net-Worth)",
+      "generation": 17,
+      "date": "2027-01-02",
+      "deployed_live": false,
+      "is_current_live": true,
+      "gauntlet": "",
+      "weights_path": "tools/rl_dogfight/runs/v22_networth_triton/cand_u036.json",
+      "highlight": ""
     }
   },
   "matches": [
@@ -4411,6 +4422,153 @@
           "tm_b": 3.0,
           "w1_a": 10,
           "w1_b": 6
+        }
+      }
+    },
+    {
+      "bot_a": "v22_u036",
+      "bot_b": "v21c_u024",
+      "seeds_per_phase": 8,
+      "phases": {
+        "early": {
+          "tm_a": 8.0,
+          "tm_b": 8.0,
+          "w1_a": 10.0,
+          "w1_b": 6.0,
+          "n": 16
+        },
+        "midgame": {
+          "tm_a": 8.0,
+          "tm_b": 8.0,
+          "w1_a": 10.0,
+          "w1_b": 6.0,
+          "n": 16
+        },
+        "endgame": {
+          "tm_a": 7.0,
+          "tm_b": 9.0,
+          "w1_a": 6.0,
+          "w1_b": 10.0,
+          "n": 16
+        }
+      },
+      "timestamp": "2027-01-02T14:17:05.315407+00:00"
+    },
+    {
+      "bot_a": "v22_u036",
+      "bot_b": "v21c_u048",
+      "seeds_per_phase": 8,
+      "phases": {
+        "early": {
+          "tm_a": 8.0,
+          "tm_b": 8.0,
+          "w1_a": 9.0,
+          "w1_b": 7.0,
+          "n": 16
+        },
+        "midgame": {
+          "tm_a": 11.0,
+          "tm_b": 5.0,
+          "w1_a": 11.0,
+          "w1_b": 5.0,
+          "n": 16
+        },
+        "endgame": {
+          "tm_a": 11.0,
+          "tm_b": 5.0,
+          "w1_a": 9.0,
+          "w1_b": 7.0,
+          "n": 16
+        }
+      },
+      "timestamp": "2027-01-02T14:17:05.315407+00:00"
+    },
+    {
+      "bot_a": "v22_u036",
+      "bot_b": "v20a_u048",
+      "seeds_per_phase": 8,
+      "phases": {
+        "early": {
+          "tm_a": 6.0,
+          "tm_b": 10.0,
+          "w1_a": 11.0,
+          "w1_b": 5.0,
+          "n": 16
+        },
+        "midgame": {
+          "tm_a": 11.0,
+          "tm_b": 5.0,
+          "w1_a": 10.0,
+          "w1_b": 6.0,
+          "n": 16
+        },
+        "endgame": {
+          "tm_a": 11.0,
+          "tm_b": 5.0,
+          "w1_a": 9.0,
+          "w1_b": 7.0,
+          "n": 16
+        }
+      },
+      "timestamp": "2027-01-02T14:17:05.315407+00:00"
+    },
+    {
+      "bot_a": "v22_u036",
+      "bot_b": "v19a_u072",
+      "seeds_per_phase": 8,
+      "phases": {
+        "early": {
+          "tm_a": 6.0,
+          "tm_b": 10.0,
+          "w1_a": 7.0,
+          "w1_b": 9.0,
+          "n": 16
+        },
+        "midgame": {
+          "tm_a": 8.0,
+          "tm_b": 8.0,
+          "w1_a": 9.0,
+          "w1_b": 7.0,
+          "n": 16
+        },
+        "endgame": {
+          "tm_a": 11.0,
+          "tm_b": 5.0,
+          "w1_a": 9.0,
+          "w1_b": 7.0,
+          "n": 16
+        }
+      },
+      "timestamp": "2027-01-02T14:17:05.315407+00:00"
+    },
+    {
+      "id": "v22_u036_vs_v17b_u180_20270102",
+      "date": "2027-01-02",
+      "bot_a": "v22_u036",
+      "bot_b": "v17b_u180",
+      "ruleset": "ffa_mega_v13_3state_sentry",
+      "mirrored": true,
+      "phases": {
+        "early": {
+          "n": 16,
+          "tm_a": 10.0,
+          "tm_b": 6.0,
+          "w1_a": 8,
+          "w1_b": 8
+        },
+        "midgame": {
+          "n": 16,
+          "tm_a": 10.0,
+          "tm_b": 6.0,
+          "w1_a": 7,
+          "w1_b": 9
+        },
+        "endgame": {
+          "n": 16,
+          "tm_a": 10.0,
+          "tm_b": 6.0,
+          "w1_a": 7,
+          "w1_b": 9
         }
       }
     }
