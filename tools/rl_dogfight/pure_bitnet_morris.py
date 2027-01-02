@@ -191,6 +191,7 @@ class PureBitLinear(nn.Module):
         use_pe3: bool = True,
         pe3_groups: int = 1,
         bias: bool = True,
+        init_conf_scale: float = 0.45,
     ) -> None:
         super().__init__()
         self.in_features = in_features
@@ -226,7 +227,7 @@ class PureBitLinear(nn.Module):
         self._grad_accum_b: Optional[torch.Tensor] = None
         self._grad_accum_na: int = 0
         self._grad_accum_nb: int = 0
-        self.init_random_counters()
+        self.init_random_counters(init_conf_scale=init_conf_scale)
 
     @torch.no_grad()
     def init_random_counters(self, init_conf_scale: float = 0.45) -> None:
@@ -315,6 +316,24 @@ class PureBitLinear(nn.Module):
             self.scale.clamp_(max=cap)
 
     @torch.no_grad()
+    def ema_update_from(self, live: "PureBitLinear", tau: float = 0.12) -> None:
+        """Zero-float-2D Integer-FSM Polyak EMA: tracks live int16 conviction + 1D scale/bias."""
+        s_max, _, _ = fsm_limits(self.fsm_bits)
+        sf_e = self.fsm.to(torch.float32)
+        sf_l = live.fsm.to(self.fsm.device, dtype=torch.float32)
+        sf_new = torch.round((1.0 - tau) * sf_e + tau * sf_l).clamp(-s_max, s_max).to(self.fsm.dtype)
+        self.fsm.copy_(sf_new)
+        if self.mode == "ternary":
+            z_row = compute_row_deadband(sf_new.abs(), self.deadband_ratio, self.morris_alpha, self.fsm_bits).unsqueeze(1)
+            w_new = (sf_new > z_row).to(torch.int8) - (sf_new < -z_row).to(torch.int8)
+        else:
+            w_new = torch.where(sf_new >= 0, torch.ones_like(self.w_int), -torch.ones_like(self.w_int))
+        self.w_int.copy_(w_new)
+        self.scale.mul_(1.0 - tau).add_(live.scale.to(self.scale.device), alpha=tau)
+        if self.bias is not None and live.bias is not None:
+            self.bias.mul_(1.0 - tau).add_(live.bias.to(self.bias.device), alpha=tau)
+
+    @torch.no_grad()
     def commit_morris_step(
         self,
         step_rate: float = 28.0,
@@ -326,22 +345,25 @@ class PureBitLinear(nn.Module):
         snr_min: float = 0.02,
         snr_full: float = 0.25,
     ) -> Tuple[int, float]:
-        """Commit ONE exact v23.1 Pure-BitNet Morris conviction-counter update from accumulated grads.
+        """Commit ONE exact Pure-BitNet Notch Morris conviction-counter update from accumulated grads.
 
-        Runs the integer conviction-counter + Polar Express 3-step math on CPU (<0.1ms for 112x112)
-        to avoid PyTorch 2.2 MPS int16/int32 kernel corruption bugs while keeping forward/backward on MPS.
+        Runs natively on CUDA (RTX 4090) for zero CPU<->GPU stalls; falls back to CPU only on Apple
+        MPS to avoid PyTorch MPS int16/int32 kernel corruption bugs.
+        When `use_pe3=False`, applies exact per-row unit-RMS normalization + smooth `3*tanh(s/3)`
+        outlier saturation so high-UTD off-policy TD/IS gradients never starve or explode.
         """
         if self._grad_accum is None or self._grad_accum_n == 0:
             self.last_snr = 0.0
             return 0, 0.0
         dev = self.w_int.device
-        g_unsc = (self._grad_accum / float(self._grad_accum_n)).detach().to("cpu", dtype=torch.float32)
+        wdev = torch.device("cpu") if dev.type == "mps" else dev
+        g_unsc = (self._grad_accum / float(self._grad_accum_n)).detach().to(wdev, dtype=torch.float32)
 
         # Split-half cosine SNR across even/odd minibatches (measures signal vs RL rollout noise!)
         snr_val = 1.0
         if self._grad_accum_a is not None and self._grad_accum_b is not None and self._grad_accum_na > 0 and self._grad_accum_nb > 0:
-            ga = (self._grad_accum_a / float(self._grad_accum_na)).detach().to("cpu", dtype=torch.float32)
-            gb = (self._grad_accum_b / float(self._grad_accum_nb)).detach().to("cpu", dtype=torch.float32)
+            ga = (self._grad_accum_a / float(self._grad_accum_na)).detach().to(wdev, dtype=torch.float32)
+            gb = (self._grad_accum_b / float(self._grad_accum_nb)).detach().to(wdev, dtype=torch.float32)
             denom = float(ga.norm().item() * gb.norm().item()) + 1e-12
             snr_val = float((ga * gb).sum().item() / denom)
         self.last_snr = snr_val
@@ -360,27 +382,27 @@ class PureBitLinear(nn.Module):
         inv_v_bc = 1.0 / max(1e-6, 1.0 - (ema_beta ** st))
         inv_mom_bc = 1.0 / max(1e-6, 1.0 - (mom_beta ** st))
 
-        w_old = self.w_int.detach().to("cpu")
+        w_old = self.w_int.detach().to(wdev)
         w_f = w_old.to(torch.float32)
         self.scale.clamp_(1e-4, 24.0)
-        scale_cpu = self.scale.detach().to("cpu", dtype=torch.float32)
+        scale_w = self.scale.detach().to(wdev, dtype=torch.float32)
 
         # 1) Scale by 1D row scale + Riemannian projection tangent to discrete sphere
-        g = g_unsc * scale_cpu.unsqueeze(1)
+        g = g_unsc * scale_w.unsqueeze(1)
         gw = (g * w_f).sum(dim=1, keepdim=True)
         ww = (w_f * w_f).sum(dim=1, keepdim=True).clamp_min(1.0)
         g = g - (gw / ww) * w_f
 
         # 2) Per-row variance EMA with v23.1 eps=1e-16 floor
-        v_row = self.v_row.detach().to("cpu", dtype=torch.float32)
+        v_row = self.v_row.detach().to(wdev, dtype=torch.float32)
         g_ms = (g * g).mean(dim=1)
         v_row.mul_(ema_beta).add_(g_ms, alpha=(1.0 - ema_beta))
         self.v_row.copy_(v_row.to(dev))
         s = g * torch.rsqrt(v_row * inv_v_bc + 1e-16).unsqueeze(1)
 
         # 3) Int8 stochastic-rounding momentum (ZERO float 2D momentum buffer!)
-        mom_q = self.mom_q.detach().to("cpu")
-        mom_sc = self.mom_sc.detach().to("cpu", dtype=torch.float32)
+        mom_q = self.mom_q.detach().to(wdev)
+        mom_sc = self.mom_sc.detach().to(wdev, dtype=torch.float32)
         m_prev = mom_q.to(torch.float32) * mom_sc.unsqueeze(1)
         mf = mom_beta * m_prev + (1.0 - mom_beta) * s
         sc_new = mf.abs().amax(dim=1).clamp_min(1e-7) / 127.0
@@ -392,7 +414,7 @@ class PureBitLinear(nn.Module):
         self.mom_q.copy_(q_int.to(dev))
         s = (q_int.to(torch.float32) * sc_new.unsqueeze(1)) * inv_mom_bc
 
-        # 4) Memory-free Polar Express 3-step orthogonalization (supports unfused multi-gate pe3 + SNR blending!)
+        # 4) Direction normalization: optional pe3 OR No-PE3 per-row unit-RMS + smooth outlier saturation!
         if self.use_pe3:
             if self.pe3_groups > 1 and (s.shape[0] % self.pe3_groups) == 0:
                 chunks = torch.chunk(s, self.pe3_groups, dim=0)
@@ -404,17 +426,22 @@ class PureBitLinear(nn.Module):
                 s = (1.0 - pe_blend) * (s / s_rms) + pe_blend * s_pe
             else:
                 s = s_pe
+        else:
+            # No Polar Express: restore exact unit-RMS scale per output neuron (eliminating 4x post-momentum
+            # shrinkage) + smooth 3*tanh(s/3) saturation so heavy-tailed off-policy TD/IS spikes stay safe!
+            row_rms = torch.sqrt((s * s).mean(dim=1, keepdim=True).clamp_min(1e-16))
+            s = 3.0 * torch.tanh((s / row_rms) * (1.0 / 3.0))
         s = torch.nan_to_num(s, nan=0.0, posinf=0.0, neginf=0.0)
 
         # 5) Generalized Exponential Morris conviction-counter update
         s_max, _, _ = fsm_limits(self.fsm_bits)
-        sf = self.fsm.detach().to("cpu", dtype=torch.int32)
+        sf = self.fsm.detach().to(wdev, dtype=torch.int32)
         abs_sf = sf.abs()
         if self.mode == "ternary":
             z_row = compute_row_deadband(abs_sf, self.deadband_ratio, self.morris_alpha, self.fsm_bits).unsqueeze(1)
             eff_mag = (abs_sf - z_row).clamp_min(0).to(torch.float32)
         else:
-            z_row = torch.zeros((self.out_features, 1), dtype=torch.int32)
+            z_row = torch.zeros((self.out_features, 1), device=wdev, dtype=torch.int32)
             eff_mag = abs_sf.to(torch.float32)
 
         if self.morris_alpha < 0.0:

@@ -44,6 +44,7 @@ from offpolicy_kit import (
     ShopDockIQLReplay,
     SimBaV2TwinSpaceCritic,
     compute_retrace_targets_for_chunks,
+    flight_awr_loss,
     shop_awr_loss,
     update_ema_encoder_weights,
 )
@@ -209,6 +210,7 @@ class UnifiedFfaPureBitNet(nn.Module):
         dual_router: bool = False,
         router_tau: float = 1.0,
         target_pointer: bool = False,
+        use_pe3: bool = True,
     ):
         super().__init__()
         self.res_h = res_h
@@ -288,7 +290,8 @@ class UnifiedFfaPureBitNet(nn.Module):
         else:
             self.z_bias = None
 
-        # 5-6 TRUE Zero-STE Pure-BitNet W1A1 layers (16-bit linear Morris + Polar Express pe3!)
+        # 5-6 TRUE Zero-STE Pure-BitNet W1A1 layers (16-bit linear Morris, optional Polar Express pe3)
+        self.use_pe3 = bool(use_pe3)
         kw = dict(
             mode="binary",
             binary_act=True,
@@ -296,7 +299,7 @@ class UnifiedFfaPureBitNet(nn.Module):
             morris_alpha=morris_alpha,
             deadband_ratio=-0.50,
             multi_step_max=128,
-            use_pe3=True,
+            use_pe3=self.use_pe3,
         )
         self.fc1 = PureBitLinear(UNIFIED_TRUNK_IN, res_h, bias=True, **kw)
         self.gru_ih = PureBitLinear(res_h, 3 * gru_h, bias=True, pe3_groups=(3 if morris_snr else 1), **kw)
@@ -400,10 +403,29 @@ class UnifiedFfaPureBitNet(nn.Module):
             nn.init.normal_(self.vsh_out.weight, std=0.02)
             nn.init.zeros_(self.vsh_out.bias)
 
-        self.v_aux = nn.Linear(res_h + gru_h, v_bins) if ppg_aux else None
-        if self.v_aux is not None and self.hl_gauss:
-            nn.init.normal_(self.v_aux.weight, std=0.02)
-            nn.init.zeros_(self.v_aux.bias)
+        if ppg_aux and not self.use_pe3:
+            self.v_aux = PureBitLinear(
+                res_h + gru_h,
+                v_bins,
+                mode="ternary",
+                binary_act=False,
+                fsm_bits=16,
+                morris_alpha=0.0,
+                deadband_ratio=-0.50,
+                multi_step_max=128,
+                use_pe3=False,
+                bias=True,
+                init_conf_scale=0.03,
+            )
+            with torch.no_grad():
+                self.v_aux.scale.mul_(0.10)
+        elif ppg_aux:
+            self.v_aux = nn.Linear(res_h + gru_h, v_bins)
+            if self.hl_gauss:
+                nn.init.normal_(self.v_aux.weight, std=0.02)
+                nn.init.zeros_(self.v_aux.bias)
+        else:
+            self.v_aux = None
 
     def morris_layers(self) -> list[PureBitLinear]:
         if self.rnn_type == "none":
@@ -821,7 +843,12 @@ class UnifiedFfaPureBitNet(nn.Module):
             else:
                 lin.reset_parameters()
         if self.v_aux is not None:
-            if self.hl_gauss:
+            if isinstance(self.v_aux, PureBitLinear):
+                self.v_aux.init_random_counters(init_conf_scale=0.03)
+                self.v_aux.scale.mul_(0.10)
+                if self.v_aux.bias is not None:
+                    nn.init.zeros_(self.v_aux.bias)
+            elif self.hl_gauss:
                 nn.init.normal_(self.v_aux.weight, std=0.02)
                 nn.init.zeros_(self.v_aux.bias)
             else:
@@ -1657,8 +1684,9 @@ def run_phase1_ppo(
     if ema_offpol_space is not None:
         for p in ema_offpol_space.parameters():
             p.requires_grad_(False)
+    notch_1d_lr = max(critic_lr_eff, 3.0e-3)
     opt_offpol_space = (
-        torch.optim.Adam(offpol_space_critic.parameters(), lr=critic_lr_eff)
+        torch.optim.Adam(offpol_space_critic.parameters(), lr=notch_1d_lr)
         if offpol_space_critic is not None
         else None
     )
@@ -1685,8 +1713,12 @@ def run_phase1_ppo(
         if use_offpol_shop
         else None
     )
+    ema_iql_critic = copy.deepcopy(iql_critic).to(device) if iql_critic is not None else None
+    if ema_iql_critic is not None:
+        for p in ema_iql_critic.parameters():
+            p.requires_grad_(False)
     opt_iql_critic = (
-        torch.optim.Adam(iql_critic.parameters(), lr=critic_lr_eff)
+        torch.optim.Adam(iql_critic.parameters(), lr=notch_1d_lr)
         if iql_critic is not None
         else None
     )
@@ -1711,17 +1743,18 @@ def run_phase1_ppo(
             p.requires_grad_(False)
     opt_mrq = (
         torch.optim.Adam([
-            {"params": enc_params, "lr": args.ppo_lr * 0.6},
-            {"params": list(mrq_model.parameters()), "lr": float(args.mrq_lr)},
+            {"params": enc_params, "lr": args.ppo_lr * float(args.mrq_enc_lr_mult)},
+            {"params": list(mrq_model.parameters()), "lr": max(float(args.mrq_lr), 3.0e-3)},
         ])
         if mrq_model is not None
         else None
     )
     if use_offpol_space or use_offpol_shop or use_mrq:
         print(
-            f"[OffPolicyKit] space_simba={use_offpol_space}(W={args.offpol_space_width},K={args.offpol_space_updates}) "
+            f"[OffPolicyKit-1BitNotch] pe3={model.use_pe3} notch_sr={args.offpol_notch_sr} "
+            f"space_simba={use_offpol_space}(W={args.offpol_space_width},K={args.offpol_space_updates}) "
             f"shop_iql={use_offpol_shop}(K={args.offpol_shop_updates},tau={args.shop_iql_tau},awr={args.shop_awr_coef}) "
-            f"mrq_wm={use_mrq}(steps={args.mrq_steps})",
+            f"fl_awr={args.offpol_flight_awr_coef} mrq_wm={use_mrq}(steps={args.mrq_steps},enc_lr={args.mrq_enc_lr_mult}x)",
             flush=True,
         )
 
@@ -1736,6 +1769,7 @@ def run_phase1_ppo(
         ent_coef = args.ent_start + (args.ent_end - args.ent_start) * frac
         cos_mult = 0.10 + 0.90 * 0.5 * (1.0 + math.cos(math.pi * frac))
         cur_sr = args.ppo_sr * cos_mult
+        cur_notch_sr = float(args.offpol_notch_sr) * (0.75 + 0.25 * cos_mult)
         cur_lr = args.ppo_lr * cos_mult
         cur_shop_lr = args.shop_lr * cos_mult
         for pg in opt_actor.param_groups:
@@ -1996,16 +2030,18 @@ def run_phase1_ppo(
                 ret_slow_np=ret_slow_np,
             )
 
-        # 100%-data fast space critic pass (either v20 SimBaV2 Twin HL-Gauss + Retrace replay, or legacy cached)
+        # 100%-data fast space critic pass (100% 1-bit Notch SimBaV2 Twin HL-Gauss + Retrace replay, or legacy)
         trained_space_critic_cached = False
+        retrace_actor_pack = None
         if offpol_space_critic is not None and ema_offpol_space is not None and opt_offpol_space is not None and traj_replay is not None and z_all_cache is not None:
             trained_space_critic_cached = True
             c_loss_acc = 0.0
             c_steps = 0
             c_bs = 16384 if device.type == "cuda" else 4096
             obs_core_fresh = obs_t[:, : model.core_dim]
-            # 1) 1-2 fresh passes on 100% current rollout (zero staleness)
-            n_fr_ep = 2 if is_critic_warmup else 1
+            notch_sr = cur_notch_sr
+            # 1) Fresh passes on 100% current rollout (zero staleness; deeper during warmup!)
+            n_fr_ep = 4 if is_critic_warmup else 1
             for _ in range(n_fr_ep):
                 perm_f = torch.randperm(N)
                 for s in range(0, N, c_bs):
@@ -2023,7 +2059,7 @@ def run_phase1_ppo(
                     loss_c.backward()
                     torch.nn.utils.clip_grad_norm_(offpol_space_critic.parameters(), 2.0)
                     opt_offpol_space.step()
-                    offpol_space_critic.project_weights()
+                    offpol_space_critic.commit_morris(step_rate=notch_sr, ema_beta=0.92, mom_beta=0.75)
                     c_loss_acc += float(loss_c.item())
                     c_steps += 1
             # 2) High-UTD 50/50 RLPD Off-Policy Replay with FRESH z & Group-Tempered Retrace(lambda)!
@@ -2033,7 +2069,8 @@ def run_phase1_ppo(
                     fresh_frac=0.50,
                 )
                 ema_boot_blend = max(0.0, min(0.85, (prev_critic_ev - 0.15) / 0.35))
-                rz, rcore, rph, rrf, rrs, retrace_mean_c = compute_retrace_targets_for_chunks(
+                want_actor_pack = bool(float(args.offpol_flight_awr_coef) > 0.0 and not is_critic_warmup)
+                ret_out = compute_retrace_targets_for_chunks(
                     model,
                     ema_offpol_space,
                     sampled_chunks,
@@ -2045,9 +2082,15 @@ def run_phase1_ppo(
                     tau_lam_fast=args.tau_lam_ret_fast,
                     tau_lam_slow=args.tau_lam_ret_slow,
                     ema_boot_blend=ema_boot_blend,
+                    return_actor_data=want_actor_pack,
                 )
+                if want_actor_pack:
+                    rz, rcore, rph, rrf, rrs, retrace_mean_c, retrace_actor_pack = ret_out
+                else:
+                    rz, rcore, rph, rrf, rrs, retrace_mean_c = ret_out
                 n_r = rz.shape[0]
-                for _ in range(int(args.offpol_space_epochs)):
+                n_rep_ep = (int(args.offpol_space_epochs) + 2) if is_critic_warmup else int(args.offpol_space_epochs)
+                for _ in range(n_rep_ep):
                     perm_r = torch.randperm(n_r)
                     for s in range(0, n_r, c_bs):
                         ci = perm_r[s : s + c_bs]
@@ -2064,13 +2107,12 @@ def run_phase1_ppo(
                         loss_c.backward()
                         torch.nn.utils.clip_grad_norm_(offpol_space_critic.parameters(), 2.0)
                         opt_offpol_space.step()
-                        offpol_space_critic.project_weights()
+                        offpol_space_critic.commit_morris(step_rate=notch_sr, ema_beta=0.92, mom_beta=0.75)
                         c_loss_acc += float(loss_c.item())
                         c_steps += 1
             vf_loss_cached = c_loss_acc / max(1, c_steps)
-            with torch.no_grad():
-                for pe, pl in zip(ema_offpol_space.parameters(), offpol_space_critic.parameters()):
-                    pe.mul_(0.88).add_(pl, alpha=0.12)
+            # Zero-float-2D Integer-FSM Polyak EMA!
+            ema_offpol_space.ema_update_from(offpol_space_critic, tau=0.12)
         elif z_all_cache is not None:
             trained_space_critic_cached = True
             if args.space_critic_buf > 1:
@@ -2288,10 +2330,13 @@ def run_phase1_ppo(
             for l in model.morris_layers():
                 l.accum_enabled = True
                 l.clear_grad_accum()
-            # Stage 1: Pure on-policy unclipped PG harvest (r === 1.0, unified loss w/ Stage 3 + reuses old_lg_sel!)
+            # Stage 1: Pure on-policy unclipped PG harvest (i.i.d. shuffled chunks for unbiased split-half SNR!)
+            s1_perm = torch.randperm(max_seqs)
+            s1_inv_perm = torch.empty_like(s1_perm)
+            s1_inv_perm[s1_perm] = torch.arange(max_seqs)
             s1_lg_chunks, s1_ilg_chunks, s1_tlg_chunks, s1_lp_chunks = [], [], [], []
             for s in range(0, max_seqs, mb_stage1):
-                pos = torch.arange(s, min(max_seqs, s + mb_stage1))
+                pos = s1_perm[s : min(max_seqs, s + mb_stage1)]
                 idx = sel_seqs[pos]
                 ob_d = obs_seq[idx].to(device)
                 ne_d = new_seq[idx].to(device)
@@ -2358,11 +2403,33 @@ def run_phase1_ppo(
 
                 s1_loss = pg_term.mean() - ent_coef * ent
                 s1_loss.backward()
+            # Optional Zero-IS KL-Anchored Off-Policy Flight AWR straight into 1-Bit Notch (No-PE3)!
+            if retrace_actor_pack is not None and float(args.offpol_flight_awr_coef) > 0.0:
+                n_ra = int(retrace_actor_pack["obs"].shape[0])
+                ra_bs = min(128, n_ra)
+                n_ra_batches = min(4, max(1, n_ra // max(1, ra_bs)))
+                perm_ra = torch.randperm(n_ra)
+                for rb_i in range(n_ra_batches):
+                    ri = perm_ra[rb_i * ra_bs : (rb_i + 1) * ra_bs]
+                    if ri.numel() < 16:
+                        continue
+                    ra_ob = retrace_actor_pack["obs"][ri].to(device, dtype=torch.float32)
+                    ra_ac = retrace_actor_pack["act"][ri].to(device, dtype=torch.float32)
+                    ra_ne = retrace_actor_pack["is_new"][ri].to(device)
+                    ra_anc = retrace_actor_pack["anc_lg"][ri].to(device, dtype=torch.float32)
+                    ra_adv = retrace_actor_pack["adv"][ri].to(device)
+                    ra_h0 = torch.zeros((ri.numel(), model.gru_h), device=device, dtype=torch.float32)
+                    ra_lg, _, _, _ = model.forward_flight_seq(ra_ob, ra_ne, ra_h0)
+                    l_fl_awr, _ = flight_awr_loss(
+                        ra_lg, ra_anc, ra_ac, ra_adv, turn_std, inv_bt,
+                        beta=float(args.offpol_flight_awr_beta), w_max=6.0, kl_coef=0.35,
+                    )
+                    (float(args.offpol_flight_awr_coef) * l_fl_awr).backward()
             opt_actor.zero_grad()
-            old_lg_sel = torch.cat(s1_lg_chunks, dim=0)
-            old_ilg_sel = torch.cat(s1_ilg_chunks, dim=0) if s1_ilg_chunks else None
-            old_tlg_sel = torch.cat(s1_tlg_chunks, dim=0) if s1_tlg_chunks else None
-            old_lp_sel = torch.cat(s1_lp_chunks, dim=0)
+            old_lg_sel = torch.cat(s1_lg_chunks, dim=0)[s1_inv_perm]
+            old_ilg_sel = torch.cat(s1_ilg_chunks, dim=0)[s1_inv_perm] if s1_ilg_chunks else None
+            old_tlg_sel = torch.cat(s1_tlg_chunks, dim=0)[s1_inv_perm] if s1_tlg_chunks else None
+            old_lp_sel = torch.cat(s1_lp_chunks, dim=0)[s1_inv_perm]
 
             # Stage 2: Commit discrete Morris weights FIRST with exact linear-KL backtracking!
             snaps = {l: l.snapshot_state() for l in model.morris_layers()}
@@ -2617,6 +2684,35 @@ def run_phase1_ppo(
                         kl_exceeded = True
                         break
 
+        # Stage 3b: Optional Zero-IS KL-Anchored Off-Policy Flight AWR polish on float heads/encoders!
+        if retrace_actor_pack is not None and float(args.offpol_flight_awr_coef) > 0.0 and not is_critic_warmup and not kl_exceeded:
+            n_ra = int(retrace_actor_pack["obs"].shape[0])
+            ra_bs = min(128, n_ra)
+            n_ra_batches = min(4, max(1, n_ra // max(1, ra_bs)))
+            perm_ra = torch.randperm(n_ra)
+            for rb_i in range(n_ra_batches):
+                ri = perm_ra[rb_i * ra_bs : (rb_i + 1) * ra_bs]
+                if ri.numel() < 16:
+                    continue
+                opt_actor.zero_grad()
+                ra_ob = retrace_actor_pack["obs"][ri].to(device, dtype=torch.float32)
+                ra_ac = retrace_actor_pack["act"][ri].to(device, dtype=torch.float32)
+                ra_ne = retrace_actor_pack["is_new"][ri].to(device)
+                ra_anc = retrace_actor_pack["anc_lg"][ri].to(device, dtype=torch.float32)
+                ra_adv = retrace_actor_pack["adv"][ri].to(device)
+                ra_h0 = torch.zeros((ri.numel(), model.gru_h), device=device, dtype=torch.float32)
+                ra_lg, _, _, _ = model.forward_flight_seq(ra_ob, ra_ne, ra_h0)
+                l_fl_awr, kl_fl_awr = flight_awr_loss(
+                    ra_lg, ra_anc, ra_ac, ra_adv, turn_std, inv_bt,
+                    beta=float(args.offpol_flight_awr_beta), w_max=6.0, kl_coef=0.45,
+                )
+                (float(args.offpol_flight_awr_coef) * l_fl_awr).backward()
+                torch.nn.utils.clip_grad_norm_(actor_float_params, 1.0)
+                opt_actor.step()
+                model.clamp_morris_scales(args.min_scale, max_scale, max_med_ratio)
+                if kl_fl_awr > args.target_kl:
+                    break
+
         for l in model.morris_layers():
             l.accum_enabled = True
 
@@ -2629,8 +2725,8 @@ def run_phase1_ppo(
             dk_ret_d = dk_ret_t.to(device)
             dk_phase_oh_t = F.one_hot(torch.from_numpy(dk_phase_np).long().clamp(0, 3), num_classes=4).float() if model.use_phase_critic else torch.zeros((dk_obs_t.shape[0], 4))
             with torch.no_grad():
-                if iql_critic is not None:
-                    _, v_dk0_d = iql_critic.dock_iql_advantage(
+                if iql_critic is not None and ema_iql_critic is not None:
+                    _, v_dk0_d = ema_iql_critic.dock_iql_advantage(
                         dk_obs_core_t.to(device), dk_obs_d, dk_act_d,
                         dk_phase_oh_t.to(device) if model.use_phase_critic else None,
                     )
@@ -2670,7 +2766,9 @@ def run_phase1_ppo(
                             (lq_d + 0.5 * lv_d).backward()
                             torch.nn.utils.clip_grad_norm_(iql_critic.parameters(), 2.0)
                             opt_iql_critic.step()
-                            iql_critic.project_weights()
+                        iql_critic.commit_morris(step_rate=36.0, ema_beta=0.95, mom_beta=0.85)
+                    if ema_iql_critic is not None:
+                        ema_iql_critic.ema_update_from(iql_critic, tau=0.25)
             else:
                 for _ in range(10 if model.hl_gauss else 3):
                     opt_critic.zero_grad()
@@ -2713,7 +2811,7 @@ def run_phase1_ppo(
                         da_b = dk_all_buf["act"][di].to(device)
                         dp_b = dk_all_buf["ph"][di].to(device) if model.use_phase_critic else None
                         with torch.no_grad():
-                            dk_iql_adv, _ = iql_critic.dock_iql_advantage(dc_b, do_b, da_b, dp_b)
+                            dk_iql_adv, _ = (ema_iql_critic or iql_critic).dock_iql_advantage(dc_b, do_b, da_b, dp_b)
                             dk_anc_lg = model.dock_logit(dh_b, do_b).clamp(-14.0, 14.0)
                             dk_anc_p = torch.sigmoid(dk_anc_lg)
                             adv_n = (dk_iql_adv - dk_iql_adv.mean()) / dk_iql_adv.std().clamp(min=1e-4)
@@ -2743,10 +2841,10 @@ def run_phase1_ppo(
             sh_ph_d = sh_phase_oh_t.to(device) if sh_phase_oh_t is not None else None
             sh_core_d = sh_obs_core_t.to(device)
             with torch.no_grad():
-                if iql_critic is not None:
-                    _, q_sh0_d, v_sh0_d = iql_critic.shop_iql_advantage(sh_core_d, sh_cands_d, sh_msk_d, sh_act_d, sh_ph_d)
+                if iql_critic is not None and ema_iql_critic is not None:
+                    _, q_sh0_d, v_sh0_d = ema_iql_critic.shop_iql_advantage(sh_core_d, sh_cands_d, sh_msk_d, sh_act_d, sh_ph_d)
                     v_sh0 = v_sh0_d.cpu()
-                    sh_v_np = q_sh0_d.cpu().numpy()
+                    sh_v_np = v_sh0_d.cpu().numpy()
                 else:
                     v_sh0 = model.value_shop(sh_h_d, sh_cands_d, sh_msk_d, sh_ph_d).cpu()
                     sh_v_np = v_sh0.numpy()
@@ -2779,8 +2877,9 @@ def run_phase1_ppo(
                 sh_all_buf = iql_replay.all_shop()
                 if sh_all_buf is not None:
                     n_sb = sh_all_buf["cands"].shape[0]
-                    sb_bs = min(512, n_sb)
-                    for _ in range(4):
+                    sb_bs = min(1024, n_sb)
+                    n_sh_iql_ep = 6 if is_critic_warmup else 4
+                    for _ in range(n_sh_iql_ep):
                         pb = torch.randperm(n_sb)
                         for b0 in range(0, n_sb, sb_bs):
                             bi = pb[b0 : b0 + sb_bs]
@@ -2798,7 +2897,9 @@ def run_phase1_ppo(
                             (lq_s + 0.5 * lv_s).backward()
                             torch.nn.utils.clip_grad_norm_(iql_critic.parameters(), 2.0)
                             opt_iql_critic.step()
-                            iql_critic.project_weights()
+                        iql_critic.commit_morris(step_rate=36.0, ema_beta=0.95, mom_beta=0.85)
+                    if ema_iql_critic is not None:
+                        ema_iql_critic.ema_update_from(iql_critic, tau=0.25)
             elif args.shop_critic_buf > 1:
                 sh_critic_buf.append((
                     sh_h_t.detach().clone(),
@@ -2891,7 +2992,7 @@ def run_phase1_ppo(
                         sh_b_a = sh_all_buf["act"][si].to(device)
                         sh_b_ph = sh_all_buf["ph"][si].to(device) if model.use_phase_critic else None
                         with torch.no_grad():
-                            adv_iql_sh, _, _ = iql_critic.shop_iql_advantage(sh_b_core, sh_b_c, sh_b_m, sh_b_a, sh_b_ph)
+                            adv_iql_sh, _, _ = (ema_iql_critic or iql_critic).shop_iql_advantage(sh_b_core, sh_b_c, sh_b_m, sh_b_a, sh_b_ph)
                             anc_lg_sh = model.shop_logits(sh_b_h, sh_b_c)
                         for _ in range(2):
                             opt_shop.zero_grad()
@@ -2923,10 +3024,10 @@ def run_phase1_ppo(
                 for pe, pl in zip(m_ema.parameters(), m_live.parameters()):
                     pe.mul_(0.85).add_(pl, alpha=0.15)
 
-        # Optional v20 MR.Q / REPPO Self-Predictive Multi-Horizon Latent World Model + Hazard Predictor
-        # Trained on 50/50 RLPD replay strictly into the 7 FP entity encoders (100% Notch-safe!)
+        # Optional v20 1-Bit Notch MR.Q / REPPO Multi-Horizon Latent World Model + Hazard Predictor
+        # Runs EVEN during critic_warmup with detach_encoder=True so predictor heads warm up before touching encoders!
         mrq_stats = ""
-        if mrq_model is not None and ema_enc_model is not None and opt_mrq is not None and traj_replay is not None and not is_critic_warmup:
+        if mrq_model is not None and ema_enc_model is not None and opt_mrq is not None and traj_replay is not None:
             for l in model.morris_layers():
                 l.accum_enabled = False
             mrq_chunks = traj_replay.sample_rlpd_chunks(
@@ -2952,6 +3053,7 @@ def run_phase1_ppo(
                 d_acc = r_acc = h_acc = 0.0
                 n_ms = 0
                 perm_m = torch.randperm(n_mc)
+                mrq_notch_sr = cur_notch_sr
                 for step_i in range(int(args.mrq_steps)):
                     s0 = (step_i * m_bs) % max(1, n_mc - m_bs + 1)
                     mi = perm_m[s0 : s0 + m_bs]
@@ -2969,17 +3071,21 @@ def run_phase1_ppo(
                         dyn_coef=float(args.mrq_dyn_coef),
                         rew_coef=float(args.mrq_rew_coef),
                         haz_coef=float(args.mrq_haz_coef),
+                        detach_encoder=is_critic_warmup,
                         eq_kwargs=eq_kw,
                     )
                     m_loss.backward()
-                    torch.nn.utils.clip_grad_norm_(enc_params, 1.0)
+                    if not is_critic_warmup:
+                        torch.nn.utils.clip_grad_norm_(enc_params, 1.0)
                     torch.nn.utils.clip_grad_norm_(mrq_model.parameters(), 2.0)
                     opt_mrq.step()
+                    mrq_model.commit_morris(step_rate=mrq_notch_sr, ema_beta=0.92, mom_beta=0.75)
                     d_acc += m_info["dyn"]
                     r_acc += m_info["rew"]
                     h_acc += m_info["haz"]
                     n_ms += 1
-                update_ema_encoder_weights(ema_enc_model, model, enc_prefixes, tau=float(args.mrq_ema_tau))
+                if not is_critic_warmup:
+                    update_ema_encoder_weights(ema_enc_model, model, enc_prefixes, tau=float(args.mrq_ema_tau))
                 if n_ms > 0:
                     mrq_stats = f" mrq={d_acc/n_ms:.2f}/{r_acc/n_ms:.2f}/{h_acc/n_ms:.2f}"
 
@@ -3025,6 +3131,9 @@ def run_phase1_ppo(
                         torch.nn.utils.clip_grad_norm_(critic_params, 2.0)
                         opt_actor.step()
                         opt_critic.step()
+            if isinstance(model.v_aux, PureBitLinear):
+                model.v_aux.commit_morris_step(step_rate=cur_notch_sr, ema_beta=0.95, mom_beta=0.80)
+                model.v_aux.clamp_scale(min_scale=0.002, max_scale=4.0, max_median_ratio=5.0)
             if ppg_snaps is not None and ppg_buf:
                 p_obs0, p_new0, p_h00, p_int0, _, _, _ = ppg_buf[-1]
                 k_ck = min(128, p_obs0.shape[0])
@@ -3357,7 +3466,12 @@ def main():
     ap.add_argument("--v13-col-boost", type=float, default=1.0)
     ap.add_argument("--reset-best", action="store_true")
     # v20 Modern Robotics & Off-Policy RL flags (training-only, ZERO JS export overhead!)
-    ap.add_argument("--offpol-space-critic", action="store_true", help="384-d SimBaV2+WN Twin HL-Gauss Space Critic + K-update fp16 Retrace/ReaPER replay")
+    ap.add_argument("--no-pe3", action="store_true", help="Disable Polar Express (pe3) in Notch actor & use No-PE3 per-row unit-RMS + tanh saturation everywhere")
+    ap.add_argument("--offpol-notch-sr", type=float, default=64.0, help="Notch Morris step rate for 1.58-bit/1-bit off-policy critics & world model")
+    ap.add_argument("--offpol-flight-awr-coef", type=float, default=0.0, help="Weight of Zero-IS KL-anchored Off-Policy Flight AWR into 1-bit Notch actor")
+    ap.add_argument("--offpol-flight-awr-beta", type=float, default=2.0)
+    ap.add_argument("--mrq-enc-lr-mult", type=float, default=0.25)
+    ap.add_argument("--offpol-space-critic", action="store_true", help="384-d 1-bit Notch SimBaV2 Twin HL-Gauss Space Critic + K-update fp16 Retrace/ReaPER replay")
     ap.add_argument("--offpol-space-width", type=int, default=384)
     ap.add_argument("--offpol-space-updates", type=int, default=8)
     ap.add_argument("--offpol-space-chunks", type=int, default=6144)
@@ -3416,6 +3530,7 @@ def main():
         dual_router=args.dual_router,
         router_tau=args.router_tau_start if args.dual_router else 1.0,
         target_pointer=args.target_pointer,
+        use_pe3=(not args.no_pe3),
     )
     start_update = 0
     best_score = -1e9
