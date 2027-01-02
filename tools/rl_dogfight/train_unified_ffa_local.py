@@ -1863,6 +1863,8 @@ def run_phase1_ppo(
                 import torch._inductor.config as _ind_cfg
                 if hasattr(_ind_cfg.triton, "cudagraph_trees_generation_cloning"):
                     _ind_cfg.triton.cudagraph_trees_generation_cloning = "user_visible"
+                if hasattr(_ind_cfg.triton, "cudagraph_skip_dynamic_graphs"):
+                    _ind_cfg.triton.cudagraph_skip_dynamic_graphs = True
             except Exception:
                 pass
 
@@ -2895,6 +2897,7 @@ def run_phase1_ppo(
                     db_bs = min(512, n_db)
                     for _ in range(4):
                         pb = torch.randperm(n_db)
+                        n_dk_b = 0
                         for b0 in range(0, n_db, db_bs):
                             bi = pb[b0 : b0 + db_bs]
                             if bi.numel() < 8:
@@ -2910,7 +2913,9 @@ def run_phase1_ppo(
                             (lq_d + 0.5 * lv_d).backward()
                             torch.nn.utils.clip_grad_norm_(iql_critic.parameters(), 2.0)
                             opt_iql_critic.step()
-                        iql_critic.commit_morris(step_rate=36.0, ema_beta=0.95, mom_beta=0.85)
+                            n_dk_b += 1
+                        if n_dk_b > 0:
+                            iql_critic.commit_dock_morris(step_rate=36.0, ema_beta=0.95, mom_beta=0.85, known_grad_n=n_dk_b)
                     if ema_iql_critic is not None:
                         ema_iql_critic.ema_update_from(iql_critic, tau=0.25)
             else:
@@ -3025,6 +3030,7 @@ def run_phase1_ppo(
                     n_sh_iql_ep = 6 if is_critic_warmup else 4
                     for _ in range(n_sh_iql_ep):
                         pb = torch.randperm(n_sb)
+                        n_sh_b = 0
                         for b0 in range(0, n_sb, sb_bs):
                             bi = pb[b0 : b0 + sb_bs]
                             if bi.numel() < 8:
@@ -3041,7 +3047,9 @@ def run_phase1_ppo(
                             (lq_s + 0.5 * lv_s).backward()
                             torch.nn.utils.clip_grad_norm_(iql_critic.parameters(), 2.0)
                             opt_iql_critic.step()
-                        iql_critic.commit_morris(step_rate=36.0, ema_beta=0.95, mom_beta=0.85)
+                            n_sh_b += 1
+                        if n_sh_b > 0:
+                            iql_critic.commit_shop_morris(step_rate=36.0, ema_beta=0.95, mom_beta=0.85, known_grad_n=n_sh_b)
                     if ema_iql_critic is not None:
                         ema_iql_critic.ema_update_from(iql_critic, tau=0.25)
             elif args.shop_critic_buf > 1:

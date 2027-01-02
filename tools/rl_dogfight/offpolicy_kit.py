@@ -122,17 +122,14 @@ def commit_module_notch(
     max_scale: float = 4.0,
     max_median_ratio: float = 5.0,
     known_grad_n: Optional[int] = None,
+    layers_override: Optional[list[PureBitLinear]] = None,
 ) -> tuple[int, float]:
-    """Commit ONE No-PE3 Notch conviction step across all PureBitLinear layers in `module` (zero per-layer CUDA syncs!)."""
-    layers = _collect_notch_layers(module)
+    """Commit ONE No-PE3 Notch conviction step across PureBitLinear layers in `module` (zero per-layer CUDA syncs when `known_grad_n` is given!)."""
+    layers = layers_override if layers_override is not None else _collect_notch_layers(module)
     if not layers:
         return 0, 0.0
     dev = layers[0].w_int.device
     flips_acc = torch.zeros((1,), device=dev, dtype=torch.int32) if dev.type == "cuda" else None
-    if known_grad_n is None and layers[0]._grad_accum is None:
-        known_grad_n = int(layers[0]._grad_accum_n_buf.item())
-        if known_grad_n <= 0:
-            return 0, 0.0
     flips = 0
     tot = 0
     for l in layers:
@@ -866,8 +863,50 @@ class ShopDockIQLCritic(nn.Module):
         return _collect_notch_layers(self)
 
     @torch.no_grad()
-    def commit_morris(self, step_rate: float = 36.0, ema_beta: float = 0.95, mom_beta: float = 0.85) -> tuple[int, float]:
-        return commit_module_notch(self, step_rate=step_rate, ema_beta=ema_beta, mom_beta=mom_beta)
+    def commit_morris(
+        self,
+        step_rate: float = 36.0,
+        ema_beta: float = 0.95,
+        mom_beta: float = 0.85,
+        known_grad_n: Optional[int] = None,
+    ) -> tuple[int, float]:
+        return commit_module_notch(self, step_rate=step_rate, ema_beta=ema_beta, mom_beta=mom_beta, known_grad_n=known_grad_n)
+
+    @torch.no_grad()
+    def commit_shop_morris(
+        self,
+        step_rate: float = 36.0,
+        ema_beta: float = 0.95,
+        mom_beta: float = 0.85,
+        known_grad_n: Optional[int] = None,
+    ) -> tuple[int, float]:
+        sh_layers = [m for name, m in self.named_modules() if isinstance(m, PureBitLinear) and name.startswith("sh_")]
+        return commit_module_notch(
+            self,
+            step_rate=step_rate,
+            ema_beta=ema_beta,
+            mom_beta=mom_beta,
+            known_grad_n=known_grad_n,
+            layers_override=sh_layers,
+        )
+
+    @torch.no_grad()
+    def commit_dock_morris(
+        self,
+        step_rate: float = 36.0,
+        ema_beta: float = 0.95,
+        mom_beta: float = 0.85,
+        known_grad_n: Optional[int] = None,
+    ) -> tuple[int, float]:
+        dk_layers = [m for name, m in self.named_modules() if isinstance(m, PureBitLinear) and name.startswith("dk_")]
+        return commit_module_notch(
+            self,
+            step_rate=step_rate,
+            ema_beta=ema_beta,
+            mom_beta=mom_beta,
+            known_grad_n=known_grad_n,
+            layers_override=dk_layers,
+        )
 
     @torch.no_grad()
     def ema_update_from(self, live: "ShopDockIQLCritic", tau: float = 0.25) -> None:
