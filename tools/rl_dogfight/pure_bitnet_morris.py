@@ -24,6 +24,25 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+try:
+    from notch_triton import (
+        notch_ema_update_triton,
+        notch_linear_bwd_triton,
+        notch_linear_fwd_triton,
+        notch_morris_commit_triton,
+        triton_available,
+    )
+except ImportError:  # pragma: no cover - fallback when imported as package
+    from tools.rl_dogfight.notch_triton import (
+        notch_ema_update_triton,
+        notch_linear_bwd_triton,
+        notch_linear_fwd_triton,
+        notch_morris_commit_triton,
+        triton_available,
+    )
+
+USE_TRITON_NOTCH: bool = True
+
 _PE3_COEFFS = (
     (3.9308, -6.3469, 2.5339),
     (3.7171, -5.4961, 2.2716),
@@ -108,15 +127,21 @@ class _PureBitFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, scale: torch.Tensor, bias: Optional[torch.Tensor], layer: "PureBitLinear"):
+        use_triton = USE_TRITON_NOTCH and triton_available(x.device) and x.numel() > 0
+        ctx.has_bias = bias is not None
+        ctx.layer = layer
+        ctx.time_scale = float(layer.grad_accum_time_scale)
+        ctx.use_triton = use_triton
+        if use_triton:
+            # Zero FP32 weight copy & zero x_eff allocation — reads int8 w_int directly in Triton!
+            ctx.save_for_backward(x, scale)
+            return notch_linear_fwd_triton(x, layer.w_int, scale, bias, layer.binary_act)
         w_f = layer.w_int.to(x.dtype)
         if layer.binary_act:
             x_eff = torch.where(x >= 0, torch.ones_like(x), -torch.ones_like(x))
         else:
             x_eff = x
         ctx.save_for_backward(x_eff, scale, w_f)
-        ctx.has_bias = bias is not None
-        ctx.layer = layer
-        ctx.time_scale = float(layer.grad_accum_time_scale)
         y = F.linear(x_eff, w_f) * scale
         if bias is not None:
             y = y + bias
@@ -124,22 +149,28 @@ class _PureBitFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        x_eff, scale, w_f = ctx.saved_tensors
         layer: PureBitLinear = ctx.layer
-        N = w_f.shape[0]
-        K = w_f.shape[1]
-        dy_2d = grad_output.reshape(-1, N).to(torch.float32)
-        x_2d = x_eff.reshape(-1, K).to(torch.float32)
+        if ctx.use_triton:
+            x, scale = ctx.saved_tensors
+            dx, g_unscaled, dscale, dbias = notch_linear_bwd_triton(
+                grad_output, x, layer.w_int, scale, layer.binary_act, ctx.has_bias
+            )
+        else:
+            x_eff, scale, w_f = ctx.saved_tensors
+            N = w_f.shape[0]
+            K = w_f.shape[1]
+            dy_2d = grad_output.reshape(-1, N).to(torch.float32)
+            x_2d = x_eff.reshape(-1, K).to(torch.float32)
 
-        # dx = (dy * scale) @ w_f  (exact scaled backward matmul)
-        dy_scaled = dy_2d * scale.to(torch.float32).unsqueeze(0)
-        dx = torch.matmul(dy_scaled, w_f.to(torch.float32)).reshape_as(x_eff).to(grad_output.dtype)
+            # dx = (dy * scale) @ w_f  (exact scaled backward matmul)
+            dy_scaled = dy_2d * scale.to(torch.float32).unsqueeze(0)
+            dx = torch.matmul(dy_scaled, w_f.to(torch.float32)).reshape_as(x_eff).to(grad_output.dtype)
 
-        # Exact unscaled weight gradient g_unscaled = dy^T @ x
-        g_unscaled = torch.matmul(dy_2d.t(), x_2d)
-        # Exact 1D scale gradient
-        dscale = (g_unscaled * w_f.to(torch.float32)).sum(dim=1).to(scale.dtype)
-        dbias = dy_2d.sum(dim=0).to(scale.dtype) if ctx.has_bias else None
+            # Exact unscaled weight gradient g_unscaled = dy^T @ x
+            g_unscaled = torch.matmul(dy_2d.t(), x_2d)
+            # Exact 1D scale gradient
+            dscale = (g_unscaled * w_f.to(torch.float32)).sum(dim=1).to(scale.dtype)
+            dbias = dy_2d.sum(dim=0).to(scale.dtype) if ctx.has_bias else None
 
         # Accumulate unscaled gradient for deferred PPO-safe Morris conviction step!
         if layer.training and layer.accum_enabled:
@@ -148,22 +179,23 @@ class _PureBitFunction(torch.autograd.Function):
             if ts > 1.0:
                 g_det = g_det * (1.0 / ts)
             if layer._grad_accum is None:
-                layer._grad_accum = g_det.clone()
+                layer._grad_accum = g_det if ctx.use_triton else g_det.clone()
             else:
                 layer._grad_accum.add_(g_det)
-            # Split-half buffers (even vs odd backward calls) for exact per-layer gradient cosine SNR!
-            if (layer._grad_accum_n & 1) == 0:
-                if layer._grad_accum_a is None:
-                    layer._grad_accum_a = g_det.clone()
+            # Split-half buffers only when SNR gating is explicitly enabled (avoids 2x HBM traffic!)
+            if layer.track_snr:
+                if (layer._grad_accum_n & 1) == 0:
+                    if layer._grad_accum_a is None:
+                        layer._grad_accum_a = g_det.clone()
+                    else:
+                        layer._grad_accum_a.add_(g_det)
+                    layer._grad_accum_na += 1
                 else:
-                    layer._grad_accum_a.add_(g_det)
-                layer._grad_accum_na += 1
-            else:
-                if layer._grad_accum_b is None:
-                    layer._grad_accum_b = g_det.clone()
-                else:
-                    layer._grad_accum_b.add_(g_det)
-                layer._grad_accum_nb += 1
+                    if layer._grad_accum_b is None:
+                        layer._grad_accum_b = g_det.clone()
+                    else:
+                        layer._grad_accum_b.add_(g_det)
+                    layer._grad_accum_nb += 1
             layer._grad_accum_n += 1
 
         return dx, dscale, dbias, None
@@ -205,6 +237,7 @@ class PureBitLinear(nn.Module):
         self.use_pe3 = use_pe3
         self.pe3_groups = max(1, int(pe3_groups))
         self.accum_enabled: bool = True
+        self.track_snr: bool = False
         self.grad_accum_time_scale: float = 1.0
         self.last_snr: float = 1.0
 
@@ -318,7 +351,30 @@ class PureBitLinear(nn.Module):
     @torch.no_grad()
     def ema_update_from(self, live: "PureBitLinear", tau: float = 0.12) -> None:
         """Zero-float-2D Integer-FSM Polyak EMA: tracks live int16 conviction + 1D scale/bias."""
-        s_max, _, _ = fsm_limits(self.fsm_bits)
+        s_max, z_lo, z_hi = fsm_limits(self.fsm_bits)
+        if (
+            USE_TRITON_NOTCH
+            and triton_available(self.fsm.device)
+            and live.fsm.device == self.fsm.device
+            and self.in_features <= 4096
+        ):
+            notch_ema_update_triton(
+                self.fsm,
+                live.fsm,
+                self.w_int,
+                self.scale,
+                live.scale,
+                self.bias,
+                live.bias,
+                tau=tau,
+                is_ternary=(self.mode == "ternary"),
+                morris_alpha=self.morris_alpha,
+                deadband_ratio=self.deadband_ratio,
+                s_max=s_max,
+                z_lo=z_lo,
+                z_hi=z_hi,
+            )
+            return
         sf_e = self.fsm.to(torch.float32)
         sf_l = live.fsm.to(self.fsm.device, dtype=torch.float32)
         sf_new = torch.round((1.0 - tau) * sf_e + tau * sf_l).clamp(-s_max, s_max).to(self.fsm.dtype)
@@ -357,11 +413,18 @@ class PureBitLinear(nn.Module):
             return 0, 0.0
         dev = self.w_int.device
         wdev = torch.device("cpu") if dev.type == "mps" else dev
-        g_unsc = (self._grad_accum / float(self._grad_accum_n)).detach().to(wdev, dtype=torch.float32)
+        g_acc_raw = self._grad_accum
+        grad_n = int(self._grad_accum_n)
 
         # Split-half cosine SNR across even/odd minibatches (measures signal vs RL rollout noise!)
         snr_val = 1.0
-        if self._grad_accum_a is not None and self._grad_accum_b is not None and self._grad_accum_na > 0 and self._grad_accum_nb > 0:
+        if (
+            snr_gate
+            and self._grad_accum_a is not None
+            and self._grad_accum_b is not None
+            and self._grad_accum_na > 0
+            and self._grad_accum_nb > 0
+        ):
             ga = (self._grad_accum_a / float(self._grad_accum_na)).detach().to(wdev, dtype=torch.float32)
             gb = (self._grad_accum_b / float(self._grad_accum_nb)).detach().to(wdev, dtype=torch.float32)
             denom = float(ga.norm().item() * gb.norm().item()) + 1e-12
@@ -381,6 +444,43 @@ class PureBitLinear(nn.Module):
         st = int(self.ema_step.item())
         inv_v_bc = 1.0 / max(1e-6, 1.0 - (ema_beta ** st))
         inv_mom_bc = 1.0 / max(1e-6, 1.0 - (mom_beta ** st))
+
+        # Fast single-kernel SRAM-fused Triton path on CUDA for No-PE3 Notch!
+        if (
+            USE_TRITON_NOTCH
+            and triton_available(dev)
+            and not self.use_pe3
+            and self.in_features <= 4096
+        ):
+            s_max, z_lo, z_hi = fsm_limits(self.fsm_bits)
+            flips = notch_morris_commit_triton(
+                g_acc_raw.to(dev, dtype=torch.float32),
+                grad_n,
+                self.w_int,
+                self.fsm,
+                self.mom_q,
+                self.mom_sc,
+                self.v_row,
+                self.scale,
+                is_ternary=(self.mode == "ternary"),
+                step_rate=step_rate,
+                ema_beta=ema_beta,
+                mom_beta=mom_beta,
+                inv_v_bc=inv_v_bc,
+                inv_mom_bc=inv_mom_bc,
+                noise_th=noise_th,
+                fsm_decay=fsm_decay,
+                morris_alpha=self.morris_alpha,
+                deadband_ratio=self.deadband_ratio,
+                s_max=s_max,
+                z_lo=z_lo,
+                z_hi=z_hi,
+                multi_step_max=self.multi_step_max,
+            )
+            flip_rate = flips / float(self.out_features * self.in_features)
+            return flips, flip_rate
+
+        g_unsc = (g_acc_raw / float(grad_n)).detach().to(wdev, dtype=torch.float32)
 
         w_old = self.w_int.detach().to(wdev)
         w_f = w_old.to(torch.float32)

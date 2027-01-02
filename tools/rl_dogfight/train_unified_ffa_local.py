@@ -1818,7 +1818,7 @@ def run_phase1_ppo(
             world_seed = 50000 + upd * 97 + w_i * 13
             act_seed = world_seed
             req_phases.append(phase_to_id[phase])
-            slot_paths = pfsp_pool.sample_slots(league_pool_paths, n_slots=4) if (pfsp_pool is not None and opp_m == "pure_rl_league" and league_pool_paths) else []
+            slot_paths = pfsp_pool.sample_slots(league_pool_paths, n_slots=9) if (pfsp_pool is not None and opp_m == "pure_rl_league" and league_pool_paths) else []
             cur_scratch_phi = 0.0
             if args.scratch_potential_scale > 0.0 and args.scratch_potential_decay_upd > 0:
                 cur_scratch_phi = args.scratch_potential_scale * max(0.0, 1.0 - (rel_upd - 1) / float(args.scratch_potential_decay_upd))
@@ -3325,6 +3325,16 @@ def run_phase1_ppo(
                     - 35.0 * float(ev_endg.get("portDeaths", 0)) * e_scale
                     - 2.0 * float(ev_endg.get("portAggros", 0)) * e_scale
                 )
+            if ev_undg is not None:
+                un_u = ev_undg["unified"]
+                un_scale = 4.0 / max(1, args.eval_underdog_matches)
+                metric += (
+                    0.45 * float(un_u["avgScore"])
+                    + float(un_u["avgWorth"]) / 3000.0
+                    + 260.0 * (float(un_u["wins"]) / max(1, args.eval_underdog_matches))
+                    - 35.0 * float(ev_undg.get("portDeaths", 0)) * un_scale
+                    - 2.0 * float(ev_undg.get("portAggros", 0)) * un_scale
+                )
             # Save lightweight per-eval .pt (keep latest 12) so breakout checkpoints are never lost
             eval_pt = out_dir / f"eval_u{upd:04d}.pt"
             torch.save(
@@ -3534,6 +3544,8 @@ def main():
     )
     start_update = 0
     best_score = -1e9
+    for layer in model.morris_layers():
+        layer.track_snr = bool(args.morris_snr)
     if args.resume_pt:
         ckpt = torch.load(args.resume_pt, map_location="cpu", weights_only=False)
         src_sd = ckpt["model"]

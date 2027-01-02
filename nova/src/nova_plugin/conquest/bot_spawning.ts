@@ -71,6 +71,7 @@ import {
     conquestLinksFor,
     drainConquestBotTransfers,
     enqueueConquestBotTransfer,
+    estimateHullCombatTier,
     evaluateShipCombatProfile,
     FEDERATION_GOVT,
     FEDERATION_UPGRADE_TIERS,
@@ -119,6 +120,37 @@ import {
 const pendingOutfitWarmGen = new WeakMap<Entity, number>();
 const pendingOutfitWarmHull = new WeakMap<Entity, string>();
 
+/** Radius around an inhabited hub within which a hostile T2+ warship counts as camping spawns. */
+const ANTI_CAMP_SPAWN_RADIUS = 950;
+
+export function computePlanetCamperThreatMap(
+    systemPlanets: readonly ConquestSystemPlanet[],
+    ships: ConquestShipsRows,
+): Map<string, number> {
+    const threatByPlanet = new Map<string, number>();
+    const radiusSq = ANTI_CAMP_SPAWN_RADIUS * ANTI_CAMP_SPAWN_RADIUS;
+    for (let i = 0; i < ships.length; i++) {
+        const row = ships[i]!;
+        if (row[6] || row[10] || row[11]) continue; // disabled / dying
+        const otherBot = row[7];
+        const tier = estimateHullCombatTier(row[2]?.id, otherBot?.tier);
+        if (tier < 2) continue;
+        const mov = row[1];
+        for (let p = 0; p < systemPlanets.length; p++) {
+            const planet = systemPlanets[p]!;
+            if (!planet.canLand) continue;
+            const dx = wrappedDelta(planet.position.x, mov.position.x);
+            const dy = wrappedDelta(planet.position.y, mov.position.y);
+            const dSq = dx * dx + dy * dy;
+            if (dSq > radiusSq) continue;
+            const dist = Math.max(220, Math.sqrt(dSq));
+            const weight = (tier * 1_000) / dist;
+            threatByPlanet.set(planet.id, (threatByPlanet.get(planet.id) ?? 0) + weight);
+        }
+    }
+    return threatByPlanet;
+}
+
 export function selectBotLaunchPlanet(
     systemPlanets: readonly ConquestSystemPlanet[],
     options: {
@@ -127,10 +159,43 @@ export function selectBotLaunchPlanet(
         readonly indexSeed: number;
         readonly factionGovt?: number;
         readonly botId?: string;
+        readonly planetCamperThreat?: ReadonlyMap<string, number>;
     },
 ): ConquestSystemPlanet {
     const ffaLaunchPlanets = systemPlanets.filter(p => p.canLand);
     const launchPool = ffaLaunchPlanets.length > 0 ? ffaLaunchPlanets : systemPlanets;
+    const threatOf = (planet: ConquestSystemPlanet): number =>
+        options.planetCamperThreat?.get(planet.id) ?? 0;
+
+    const pickSafeAlternativeIfCamped = (preferred: ConquestSystemPlanet): ConquestSystemPlanet => {
+        if (!options.planetCamperThreat || threatOf(preferred) <= 0 || launchPool.length <= 1) {
+            return preferred;
+        }
+        const safeMajor = launchPool.filter(p =>
+            p.id !== preferred.id
+            && p.inhabited
+            && threatOf(p) <= 0
+            && Boolean(getMegaHubSpec(p.id)?.isMajorHub),
+        );
+        if (safeMajor.length > 0) {
+            return safeMajor[Math.abs(options.indexSeed) % safeMajor.length]!;
+        }
+        const safeAny = launchPool.filter(p => p.id !== preferred.id && threatOf(p) <= 0);
+        if (safeAny.length > 0) {
+            return safeAny[Math.abs(options.indexSeed) % safeAny.length]!;
+        }
+        let safest = preferred;
+        let lowestThreat = threatOf(preferred);
+        for (const p of launchPool) {
+            const t = threatOf(p);
+            if (t < lowestThreat) {
+                lowestThreat = t;
+                safest = p;
+            }
+        }
+        return safest;
+    };
+
     if (options.isMega && launchPool.length > 0) {
         const doctrine = resolveMegaBotDoctrine(options.botId);
         if (doctrine) {
@@ -140,7 +205,7 @@ export function selectBotLaunchPlanet(
                 return hub ? hub.planetId === homeId : sameResourceId(p.id, homeId);
             });
             if (doctrineHome) {
-                return doctrineHome;
+                return pickSafeAlternativeIfCamped(doctrineHome);
             }
         }
         if (options.factionGovt !== undefined) {
@@ -151,11 +216,11 @@ export function selectBotLaunchPlanet(
                     ? launchPool.find(p => sameResourceId(p.id, 'nova:128'))
                     : undefined;
             if (preferred) {
-                return preferred;
+                return pickSafeAlternativeIfCamped(preferred);
             }
         }
     }
-    return options.isFfa && launchPool.length > 1
+    const fallback = options.isFfa && launchPool.length > 1
         ? launchPool[options.indexSeed % launchPool.length]!
         : (launchPool[0] ?? {
             id: 'origin',
@@ -168,6 +233,7 @@ export function selectBotLaunchPlanet(
             isStation: false,
             inhabited: true,
         });
+    return pickSafeAlternativeIfCamped(fallback);
 }
 
 export function resolveBotShipData(
@@ -1045,18 +1111,46 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
     // system and freshly respawning dead bots in their home system.
     matchController.stepRosterRespawns(systemId, dtSeconds);
 
+    const planetCamperThreat = isMega
+        ? computePlanetCamperThreatMap(systemPlanets, ships)
+        : undefined;
+
     const launchPlanetMetaFor = (
         indexSeed: number,
         factionGovt?: number,
         botId?: string,
     ): ConquestSystemPlanet =>
-        selectBotLaunchPlanet(systemPlanets, { isFfa, isMega, indexSeed, factionGovt, botId });
+        selectBotLaunchPlanet(systemPlanets, {
+            isFfa,
+            isMega,
+            indexSeed,
+            factionGovt,
+            botId,
+            planetCamperThreat,
+        });
 
-    const computePlanetLaunchPose = (planetMeta: ConquestSystemPlanet, indexSeed: number) => {
+    const computePlanetLaunchPose = (
+        planetMeta: ConquestSystemPlanet,
+        indexSeed: number,
+        factionGovt?: number,
+    ) => {
         const launchPlanet = planetMeta.position;
-        const launchBearing = isFfa
+        let launchBearing = isFfa
             ? ((indexSeed * (2 * Math.PI / 6)) + (Math.random() - 0.5) * 0.45 + 2 * Math.PI) % (2 * Math.PI)
             : Math.random() * 2 * Math.PI;
+        if (isFfa && factionGovt !== undefined) {
+            const safe = chooseSafeLaunchBearing(
+                launchPlanet.x,
+                launchPlanet.y,
+                ships,
+                factionGovt,
+                isFfa,
+                gameData,
+            );
+            if (safe.maxHostileRatingNearPlanet > 0) {
+                launchBearing = safe.bearing;
+            }
+        }
         const spawnRadius = isFfa ? (180 + Math.random() * 140) : 0;
         const pos = new Position(
             launchPlanet.x + Math.sin(launchBearing) * spawnRadius,
@@ -1076,7 +1170,7 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
     if (resumedBot) {
         const launchPlanetMeta = launchPlanetMetaFor(bots.length, resumedBot.factionGovt, resumedBot.botId);
         const { launchPlanet, pos, launchRotation, launchVelocity } =
-            computePlanetLaunchPose(launchPlanetMeta, bots.length);
+            computePlanetLaunchPose(launchPlanetMeta, bots.length, resumedBot.factionGovt);
         try {
             const carriedCargo = resumedBot.carriedCargo?.map(c => ({ ...c }));
             const resumedAiModel = resolveBotAiModel(undefined, resumedBot.botId, ruleset);
@@ -1155,7 +1249,7 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
         if (dueBot) {
             const launchPlanetMeta = launchPlanetMetaFor(bots.length, dueBot.factionGovt, dueBot.botId);
             const { launchPlanet, pos, launchRotation, launchVelocity } =
-                computePlanetLaunchPose(launchPlanetMeta, bots.length);
+                computePlanetLaunchPose(launchPlanetMeta, bots.length, dueBot.factionGovt);
             try {
                 const dueAiModel = resolveBotAiModel(undefined, dueBot.botId, ruleset);
                 dueBot.aiModel = dueAiModel;

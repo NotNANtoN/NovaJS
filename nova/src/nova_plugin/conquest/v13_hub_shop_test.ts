@@ -1105,5 +1105,34 @@ describe('v13 Hub-Aware Routing, Live Ammo Persistence, Cambrian Fix & Bot Outfi
         expect(packed.obs[plBase + 4 * UNIFIED_V13_PLANET_DIM + 13]).toBeGreaterThan(0);
         // Earth (slot 0) is NOT Rebel's home hub -> pl[15] = 0.6!
         expect(packed.obs[plBase + 15]).toBeCloseTo(0.6, 5);
+
+        // 4. Anti-camp spawning: if a hostile T2+ warship camps Earth, Federation bot (ffa-0) redirects to a safe major hub!
+        const earthCamped = new Map<string, number>([['nova:128', 12.5]]);
+        const redirected = selectBotLaunchPlanet(planets, {
+            isFfa: true,
+            isMega: true,
+            indexSeed: 0,
+            factionGovt: 128,
+            botId: 'ffa-0',
+            planetCamperThreat: earthCamped,
+        });
+        expect(redirected.id).not.toBe('nova:128');
+        // If all hubs are camped, picks the hub with the lowest camper threat.
+        const allCamped = new Map<string, number>([
+            ['nova:128', 20.0],
+            ['nova:158', 15.0],
+            ['nova:160', 3.0],
+            ['conquest:dwarf_ceres', 12.0],
+            ['conquest:moon_titan', 9.0],
+        ]);
+        const leastCamped = selectBotLaunchPlanet(planets, {
+            isFfa: true,
+            isMega: true,
+            indexSeed: 0,
+            factionGovt: 128,
+            botId: 'ffa-0',
+            planetCamperThreat: allCamped,
+        });
+        expect(leastCamped.id).toBe('nova:160');
     });
 });

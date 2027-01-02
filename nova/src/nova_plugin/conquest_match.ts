@@ -1822,15 +1822,16 @@ export class ConquestMatchController {
 
     refreshTopPilots(): boolean {
         const sorted = [...this.pilotStats.values()].sort((a, b) => {
+            // FFA ranks by ship progression + real hull-valuation bounties (no flat +200 per T0 shuttle farm!)
             const scoreA = isFfaRuleset(this.ruleset)
-                ? a.tier * 500 + a.kills * 200 + Math.floor(a.bountyEarned / 500)
+                ? a.tier * 500 + Math.floor(a.bountyEarned / 500)
                 : a.kills * 100 + a.captures * 250 + Math.floor(a.bountyEarned / 1000);
             const scoreB = isFfaRuleset(this.ruleset)
-                ? b.tier * 500 + b.kills * 200 + Math.floor(b.bountyEarned / 500)
+                ? b.tier * 500 + Math.floor(b.bountyEarned / 500)
                 : b.kills * 100 + b.captures * 250 + Math.floor(b.bountyEarned / 1000);
             if (scoreB !== scoreA) return scoreB - scoreA;
-            if (b.kills !== a.kills) return b.kills - a.kills;
             if (b.bountyEarned !== a.bountyEarned) return b.bountyEarned - a.bountyEarned;
+            if (b.kills !== a.kills) return b.kills - a.kills;
             if (a.isBot !== b.isBot) return a.isBot ? 1 : -1;
             return a.name.localeCompare(b.name);
         });

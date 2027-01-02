@@ -68,6 +68,10 @@ import {
 } from '../../nova/src/nova_plugin/conquest/rl_bot_config';
 import { upgradeCostForTier } from '../../nova/src/nova_plugin/conquest/runtime';
 import {
+    computeArenaHullValuation,
+    computeArenaKillBounty,
+} from '../../nova/src/nova_plugin/conquest/salvage';
+import {
     clearAllUnifiedBotCaches,
     loadUnifiedFfaWeights,
     SCRATCH_U_NAV_PROBS,
@@ -502,15 +506,15 @@ function summarizeRosterGroup(
                 outfitVal += cnt * (op && op > 0 ? op : 28_000);
             }
         }
-        const shipCost = rb.shipId ? (sim.gameData.data.Ship.getCached?.(rb.shipId)?.cost ?? 0) : 0;
-        const hullVal = shipCost > 0 ? shipCost : hullCumulativeCost(rb.tier);
+        const shipData = rb.shipId ? sim.gameData.data.Ship.getCached?.(rb.shipId) : undefined;
+        const hullVal = computeArenaHullValuation(rb.shipId, shipData, rb.tier);
         const cargo = liveMap.get(rb.botId) ?? 0;
         const worth = rb.gatheredCredits + cargo + hullVal + outfitVal;
-        const bounty = rb.bountyCredits ?? 0;
-        const score = rb.tier * 500 + kills * 200 + bounty / 500;
+        // Pure non-hackable Net-Worth score (strictly monotonic in worth; scale-invariant across Shuttles & Capitals!)
+        const score = Math.round(worthLog(worth) * 500);
         return { botId: rb.botId, score, worth, tier: rb.tier, kills, deaths };
     });
-    scored.sort((a, b) => b.score - a.score || b.worth - a.worth);
+    scored.sort((a, b) => b.worth - a.worth || b.score - a.score);
 
     let count = 0;
     let sumScore = 0;
@@ -942,7 +946,17 @@ async function runRecordDemos(
     for (const rb of rosterFinal) {
         const tr = trajs.get(rb.botId);
         if (!tr) continue;
-        const sc = rb.tier * 500 + (killCounts.get(rb.botId) ?? 0) * 200 + (rb.bountyCredits ?? 0) / 500;
+        const shipData = rb.shipId ? sim.gameData.data.Ship.getCached?.(rb.shipId) : undefined;
+        const hullVal = computeArenaHullValuation(rb.shipId, shipData, rb.tier);
+        let outfitVal = 0;
+        if (rb.ownedOutfits) {
+            for (const [oid, cnt] of Object.entries(rb.ownedOutfits)) {
+                if (cnt <= 0) continue;
+                const op = sim.gameData.data.Outfit.getCached?.(oid)?.price;
+                outfitVal += cnt * (op && op > 0 ? op : 28_000);
+            }
+        }
+        const sc = Math.round(worthLog(rb.gatheredCredits + hullVal + outfitVal) * 500);
         for (let i = 0; i < tr.flight.length; i++) tr.flight[i]!.rawLogits[2] = sc;
     }
 
@@ -1499,13 +1513,13 @@ async function runPpoRollout(
             }
         }
     } else if (oppMode === 'pure_rl_league') {
-        // Anton's 60% Self-Play (live + rolling historical league) + 40% Older/Diverse Bots (Heuristic + v3 + 3B-C5 + v8)!
-        // 16 bots: 6 live learners + 4 rolling self-play league snapshots (= 10/16 = 62.5% self-play)
-        //        + 2 Heuristic + 2 older UNI v3 + 1 3B-C5 + 1 UNI v8 (= 6/16 = 37.5% older/diverse)!
+        // High-skill anti-farming league: 15/16 (93.75%) strong Self-Play (6 live learners + 9 PFSP league snapshots)
+        // + 1/16 (6.25%) Heuristic sanity anchor (zero ancient v3/C5 fodder to farm!).
         const poolPaths = req.leaguePoolPaths ?? [];
         const slotPaths = req.leagueSlotPaths ?? [];
         const nLive = Math.max(1, Math.min(8, unifiedCount));
-        const nLeagueSnap = Math.min(slotPaths.length > 0 ? Math.max(4, slotPaths.length) : 4, Math.max(0, 10 - nLive));
+        const nHeur = 1;
+        const nLeagueSnap = Math.max(0, order.length - nLive - nHeur);
         for (let k = 0; k < order.length; k++) {
             const botId = roster[order[k]!]!.botId;
             if (k < nLive) {
@@ -1522,23 +1536,8 @@ async function runPpoRollout(
                 setBotIdUnifiedBrainOverride(botId, snapW ?? unifiedW);
                 steSet.add(botId);
             } else {
-                const rem = k - (nLive + nLeagueSnap);
-                if (rem <= 2) {
-                    setBotIdAiBackendOverride(botId, 'heuristic');
-                    heurSet.add(botId);
-                } else if (rem === 3 && baselines.v3Unified) {
-                    setBotIdUnifiedBrainOverride(botId, baselines.v3Unified);
-                    champSet.add(botId);
-                } else if (rem === 4) {
-                    setBotIdAiModelOverride(botId, 'v4');
-                    champSet.add(botId);
-                } else if (baselines.v8Unified) {
-                    setBotIdUnifiedBrainOverride(botId, baselines.v8Unified);
-                    champSet.add(botId);
-                } else {
-                    setBotIdAiBackendOverride(botId, 'heuristic');
-                    heurSet.add(botId);
-                }
+                setBotIdAiBackendOverride(botId, 'heuristic');
+                heurSet.add(botId);
             }
         }
     } else {
@@ -1655,22 +1654,30 @@ async function runPpoRollout(
         w.addSystem(new System({
             name: `UnifiedRolloutDamage_${sysId}`,
             events: [AppliedDamageEvent],
-            args: [AppliedDamageEvent, Optional(ShipComponent), Optional(AsteroidComponent), Optional(ShieldComponent), Optional(ArmorComponent)] as const,
-            step(evt, ship, ast, sh, ar) {
+            args: [AppliedDamageEvent, Optional(ShipComponent), Optional(AsteroidComponent), Optional(ShieldComponent), Optional(ArmorComponent), Optional(ConquestBotComponent)] as const,
+            step(evt, ship, ast, sh, ar, victimBot) {
                 if ((!ship && !ast) || !evt.damager) return;
                 const dealt = Math.max(0, evt.shield) + Math.max(0, evt.armor);
                 if (dealt <= 0) return;
                 const attackerBot = w.entities.get(evt.damager)?.components.get(ConquestBotComponent);
                 if (!attackerBot || !unifiedSet.has(attackerBot.botId)) return;
                 if (ship) {
+                    // Pure Net-Worth-anchored dense combat bridge: proportional ONLY to the victim's real
+                    // hull bounty relative to the attacker's current net worth. Camping T0 shuttles in a
+                    // T3+ warship yields ~0.0009 (effectively ZERO), while fighting rich warships pays cleanly!
                     const maxHp = Math.max(40, (sh?.max ?? 0) + (ar?.max ?? 0));
                     const dmgFrac = clamp(dealt / maxHp, 0, 1);
-                    pendingDmgRew.set(attackerBot.botId, (pendingDmgRew.get(attackerBot.botId) ?? 0) + dmgFrac * 1.15);
+                    const victimShipData = ship.id ? sim.gameData.data.Ship.getCached?.(ship.id) : undefined;
+                    const victimBounty = computeArenaKillBounty(ship.id, victimShipData, victimBot?.tier);
+                    const trAtt = trajs.get(attackerBot.botId);
+                    const attWorth = trAtt ? Math.max(10_000, (Math.pow(2, trAtt.lastWorthLog) - 1) * 25_000) : 10_000;
+                    const expectedWlGain = Math.max(0, worthLog(attWorth + victimBounty) - worthLog(attWorth));
+                    pendingDmgRew.set(attackerBot.botId, (pendingDmgRew.get(attackerBot.botId) ?? 0) + dmgFrac * expectedWlGain * 0.50);
                 } else if (ast) {
-                    // Dense asteroid-hit credit bridges the 4-8s ore-scatter/scoop delay for Pure RL!
+                    // Small asteroid-hit bridge to span the 3s rock-shatter-to-scoop delay
                     const maxAst = Math.max(15, ar?.max ?? 50);
                     const astFrac = clamp(dealt / maxAst, 0, 1);
-                    pendingAstDmgRew.set(attackerBot.botId, (pendingAstDmgRew.get(attackerBot.botId) ?? 0) + astFrac * 0.18);
+                    pendingAstDmgRew.set(attackerBot.botId, (pendingAstDmgRew.get(attackerBot.botId) ?? 0) + astFrac * 0.10);
                 }
             },
         }));
@@ -1687,18 +1694,22 @@ async function runPpoRollout(
                         const killedByPort = typeof lastAttacker === 'string' && lastAttacker.startsWith('port:');
                         if (killedByPort) portDeaths++;
                         const tr = trajs.get(bot.botId)!;
+                        // Exact real Net-Worth drop on death: Escape Pod preserves ~1-tier-down worth,
+                        // uninsured death crashes all the way back to T0 Shuttle (10k)!
+                        const hasPod = Boolean(bot.ownedOutfits && (bot.ownedOutfits['nova:188'] ?? 0) > 0 && bot.tier >= 1);
+                        const postDeathWl = hasPod ? Math.max(worthLog(10_000), tr.lastWorthLog * 0.55) : worthLog(10_000);
+                        const realWorthDrop = Math.max(0.25, tr.lastWorthLog - postDeathWl);
+                        const deathPen = realWorthDrop * 2.60 + 0.45 + (killedByPort ? 1.25 : 0);
                         if (tr.flatFlightCount > 0 && tr.flatFlight) {
                             const lastBase = (tr.flatFlightCount - 1) * tr.flatFlightStride;
-                            // Dying drops worth -> 0! baseDeathPen=1.35 > kill+dmg prevents Tier-0 kamikaze trading,
-                            // while portDeath +1.10 enforces ironclad pD=0 discipline without suppressing open-space combat!
-                            tr.flatFlight[lastBase + flRewOff]! -= tr.lastWorthLog * 1.2 + 1.35 + (killedByPort ? 1.10 : 0);
+                            tr.flatFlight[lastBase + flRewOff]! -= deathPen;
                             tr.flatFlight[lastBase + flDoneOff] = 1;
                         } else if (tr.flight.length > 0) {
                             const last = tr.flight[tr.flight.length - 1]!;
-                            last.rew -= tr.lastWorthLog * 1.2 + 1.35 + (killedByPort ? 1.10 : 0);
+                            last.rew -= deathPen;
                             last.done = 1;
                         }
-                        tr.lastWorthLog = 0;
+                        tr.lastWorthLog = postDeathWl;
                         tr.lastHullVal = 10_000;
                         tr.lastTier = 0;
                         tr.lastOutfits = 0;
@@ -1712,11 +1723,8 @@ async function runPpoRollout(
                     const killerBot = w.entities.get(lastAttacker)?.components.get(ConquestBotComponent);
                     if (killerBot) {
                         killCounts.set(killerBot.botId, (killCounts.get(killerBot.botId) ?? 0) + 1);
-                        if (unifiedSet.has(killerBot.botId)) {
-                            const victimTier = bot ? bot.tier : 0;
-                            const killRew = 2.15 + 0.55 * Math.min(7, Math.max(0, victimTier));
-                            pendingKillRew.set(killerBot.botId, (pendingKillRew.get(killerBot.botId) ?? 0) + killRew);
-                        }
+                        // ZERO artificial flat kill bonus! Real 35% hull bounty + 60% cargo spill flow
+                        // directly into killer's Net Worth (`dWl * 3.0`), killing shuttle-farming permanently.
                     }
                 }
             },
@@ -1898,8 +1906,8 @@ async function runPpoRollout(
                         const rb0 = sim.matchController.getRosterBot(botId);
                         if (rb0) {
                             const { cnt: outfitCnt0, val: outfitVal0 } = calcOutfitValuation(rb0.ownedOutfits, rb0.tier);
-                            const shipCost0 = rb0.shipId ? (sim.gameData.data.Ship.getCached?.(rb0.shipId)?.cost ?? 0) : 0;
-                            const hullVal0 = shipCost0 > 0 ? shipCost0 : Math.max(10_000, hullCumulativeCost(rb0.tier));
+                            const shipData0 = rb0.shipId ? sim.gameData.data.Ship.getCached?.(rb0.shipId) : undefined;
+                            const hullVal0 = computeArenaHullValuation(rb0.shipId, shipData0, rb0.tier);
                             const worth0 = rb0.gatheredCredits
                                 + (Math.pow(2, obs[20]! * 6) - 1) * 25_000 * 0.50
                                 + hullVal0
@@ -1922,40 +1930,33 @@ async function runPpoRollout(
                         const rb = sim.matchController.getRosterBot(botId);
                         if (rb) {
                             const { cnt: outfitCnt, val: outfitVal } = calcOutfitValuation(rb.ownedOutfits, rb.tier);
-                            const shipCost = rb.shipId ? (sim.gameData.data.Ship.getCached?.(rb.shipId)?.cost ?? 0) : 0;
-                            const hullVal = shipCost > 0 ? shipCost : Math.max(10_000, hullCumulativeCost(rb.tier));
+                            const shipData = rb.shipId ? sim.gameData.data.Ship.getCached?.(rb.shipId) : undefined;
+                            const hullVal = computeArenaHullValuation(rb.shipId, shipData, rb.tier);
                             const worthNow = rb.gatheredCredits
                                 + (Math.pow(2, obs[20]! * 6) - 1) * 25_000 * 0.50
                                 + hullVal
                                 + outfitVal;
                             const wlNow = worthLog(worthNow);
                             const hullUpgradedStep = hullVal > tr.lastHullVal + 500;
-                            // Forgive ONLY the unavoidable 20% hull trade-in fee, NEVER stripped Shuttle outfit waste!
+                            // Forgive ONLY the unavoidable 20% hull trade-in fee so upgrading hulls has zero friction!
                             const hullTradeTax = hullUpgradedStep ? Math.floor(0.20 * tr.lastHullVal) : 0;
-                            const dWl = clamp(worthLog(worthNow + hullTradeTax) - tr.lastWorthLog, -2.5, 2.0);
-                            const hullStepMult = tr.lastTier <= 1 ? 1.05 : 0.75;
-                            const hullStepBonus = hullUpgradedStep
-                                ? hullStepMult * Math.log2(hullVal / Math.max(10_000, tr.lastHullVal))
-                                : 0;
-                            const dTier = Math.max(0, rb.tier - tr.lastTier);
+                            const dWl = clamp(worthLog(worthNow + hullTradeTax) - tr.lastWorthLog, -2.5, 2.5);
                             const dOut = Math.max(0, outfitCnt - tr.lastOutfits);
                             const hpNow = 0.5 * (obs[3]! + obs[4]!);
                             const dHp = hpNow - tr.lastHpRatio;
                             const killBonus = pendingKillRew.get(botId) ?? 0;
                             if (killBonus > 0) pendingKillRew.set(botId, 0);
-                            const dmgBonus = Math.min(1.45, pendingDmgRew.get(botId) ?? 0);
+                            const dmgBonus = Math.min(1.0, pendingDmgRew.get(botId) ?? 0);
                             if (dmgBonus > 0) pendingDmgRew.set(botId, 0);
                             const rawAstDmg = pendingAstDmgRew.get(botId) ?? 0;
                             if (rawAstDmg > 0) pendingAstDmgRew.set(botId, 0);
                             // Only reward mining rock hits while cargo hold has room (< 95% full)
-                            const astDmgBonus = obs[19]! < 0.95 ? Math.min(0.25, rawAstDmg) : 0;
+                            const astDmgBonus = obs[19]! < 0.95 ? Math.min(0.15, rawAstDmg) : 0;
 
-                            // Exact real ArenaProtectionPlugin feedback ONLY (no open-space off-cone fire tax,
-                            // which caused 180-upd un-anchored PPO to drift into Early/Midgame pacifism!):
+                            // Exact real ArenaProtectionPlugin feedback ONLY
                             let disciplinePen = 0;
                             const prevFirePri = flat[prevBase + flActOff + 3]!;
                             const prevFireSec = flat[prevBase + flActOff + 4]!;
-                            const leadLockBonus = 0;
                             const firingAny = prevFirePri >= 0.5 || prevFireSec >= 0.5;
                             // New 3-state orbital sentry perimeter: ANY non-PD discharge inside 220u triggers
                             // Warning EMP (1s jam) -> 15s hostile defense & landing denial, even with 0 ships around!
@@ -1988,17 +1989,12 @@ async function runPpoRollout(
                                 tr.lastScratchPhi = phiNow;
                             }
 
-                            // Sharper damage-taken penalty on warships tracking incoming projectiles (obs[projCntOff] > 0)
-                            // drives true missile/bolt dodging through the boosted p1/p2 projectile encoder!
-                            const dodgeHpMult = (flat[prevBase + 16]! >= 0.25 && flat[prevBase + projCntOff]! > 0.5) ? 0.42 : 0.22;
-                            const dWlMult = rb.tier <= 1 ? 2.75 : 2.40;
-                            flat[prevBase + flRewOff]! += dWl * dWlMult
-                                + hullStepBonus
-                                + dTier * 0.40
+                            // Pure Net-Worth objective (`dWl * 3.0`) + value-proportional combat/mining bridges + rules!
+                            const dodgeHpMult = (flat[prevBase + 16]! >= 0.25 && flat[prevBase + projCntOff]! > 0.5) ? 0.38 : 0.20;
+                            flat[prevBase + flRewOff]! += dWl * 3.0
                                 + killBonus
                                 + dmgBonus
                                 + astDmgBonus
-                                + leadLockBonus
                                 + scratchPhiRew
                                 + (dHp < -0.005 ? dHp * dodgeHpMult : 0)
                                 + disciplinePen
@@ -2342,13 +2338,25 @@ async function runPpoRollout(
     const steStats = steSet.size > 0 ? summarizeRosterGroup(sim, steSet, killCounts, deathCounts) : undefined;
     const heurStats = heurSet.size > 0 ? summarizeRosterGroup(sim, heurSet, killCounts, deathCounts) : undefined;
     const liveScoreByPreset = new Map<number, { sum: number; cnt: number }>();
+    const rosterBotNetWorth = (rb: { shipId?: string; tier: number; gatheredCredits: number; ownedOutfits?: Record<string, number> }): number => {
+        const shipData = rb.shipId ? sim.gameData.data.Ship.getCached?.(rb.shipId) : undefined;
+        const hullVal = computeArenaHullValuation(rb.shipId, shipData, rb.tier);
+        let outfitVal = 0;
+        if (rb.ownedOutfits) {
+            for (const [oid, cnt] of Object.entries(rb.ownedOutfits)) {
+                if (cnt <= 0) continue;
+                const op = sim.gameData.data.Outfit.getCached?.(oid)?.price;
+                outfitVal += cnt * (op && op > 0 ? op : 28_000);
+            }
+        }
+        return rb.gatheredCredits + hullVal + outfitVal;
+    };
     for (const bId of unifiedSet) {
         const pIdx = presetIdxByBot.get(bId);
         if (pIdx === undefined) continue;
         const rb = sim.matchController.getRosterBot(bId);
         if (!rb) continue;
-        const ks = killCounts.get(bId) ?? rb.kills ?? 0;
-        const sc = rb.tier * 500 + ks * 200 + (rb.bountyCredits ?? 0) / 500;
+        const sc = Math.round(worthLog(rosterBotNetWorth(rb)) * 500);
         const acc = liveScoreByPreset.get(pIdx);
         if (acc) {
             acc.sum += sc;
@@ -2363,16 +2371,15 @@ async function runPpoRollout(
         if (!rb) continue;
         const ks = killCounts.get(bId) ?? rb.kills ?? 0;
         const ds = deathCounts.get(bId) ?? rb.deaths ?? 0;
-        const sc = rb.tier * 500 + ks * 200 + (rb.bountyCredits ?? 0) / 500;
-        const shipCost = rb.shipId ? (sim.gameData.data.Ship.getCached?.(rb.shipId)?.cost ?? 0) : 0;
-        const hullVal = shipCost > 0 ? shipCost : hullCumulativeCost(rb.tier);
+        const wTotal = rosterBotNetWorth(rb);
+        const sc = Math.round(worthLog(wTotal) * 500);
         const pIdx = presetIdxByBot.get(bId);
         const band = pIdx !== undefined ? liveScoreByPreset.get(pIdx) : undefined;
         const refScore = band && band.cnt > 0 ? band.sum / band.cnt : unifiedStats.avgScore;
         leagueResults.push({
             path: snapPath,
             score: sc,
-            worth: Math.round(rb.gatheredCredits + hullVal),
+            worth: Math.round(wTotal),
             kd: ks / Math.max(1, ds),
             beatLive: sc > refScore,
         });
